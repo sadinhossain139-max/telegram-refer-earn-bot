@@ -1,0 +1,1000 @@
+import json
+import logging
+from decimal import Decimal
+from html import escape
+from typing import Any, Optional
+
+import asyncpg
+from aiogram import Bot
+from redis.asyncio import Redis
+
+from emojis import e
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_CACHE_KEY = "bot:settings:all"
+CHANNELS_CACHE_KEY = "bot:force_channels:active"
+IP_SEEN_KEY = "ip:seen"
+IP_RL_PREFIX = "ip:rl:"
+PENDING_TASK_PREFIX = "pending:task:"
+CACHE_TTL_SECONDS = 60
+
+DEFAULT_SETTINGS: dict[str, str] = {
+    "ref_reward": "0.05",
+    "ref_condition": "BOTH",
+    "min_withdraw": "1.00",
+    "payout_channel_id": "",
+    "max_warnings_ban": "3",
+    "ip_verify_enabled": "true",
+    "task_channel": "",
+    "task_channel_enabled": "true",
+    "payout_channel_enabled": "true",
+}
+
+
+class Database:
+    """Async PostgreSQL (Supabase) + Redis caching layer."""
+
+    def __init__(self, database_url: str, redis_url: str = "") -> None:
+        self._database_url = database_url
+        self._redis_url = redis_url
+        self.pool: Optional[asyncpg.Pool] = None
+        self.redis: Optional[Redis] = None
+        self._pending_tasks_fallback: dict[int, int] = {}
+
+    async def connect(self) -> None:
+        if not self._database_url:
+            raise ValueError("DATABASE_URL is required")
+
+        # statement_cache_size=0 ensures compatibility with Supabase PgBouncer transaction pooling
+        self.pool = await asyncpg.create_pool(
+            dsn=self._database_url,
+            min_size=2,
+            max_size=10,
+            statement_cache_size=0,
+        )
+
+        if self._redis_url:
+            try:
+                self.redis = Redis.from_url(self._redis_url, decode_responses=True)
+                await self.redis.ping()
+                logger.info("Connected to Redis cache.")
+            except Exception as exc:
+                logger.warning("Redis unavailable (%s); continuing without Redis cache.", exc)
+                self.redis = None
+
+    async def close(self) -> None:
+        if self.pool:
+            await self.pool.close()
+        if self.redis:
+            await self.redis.aclose()
+
+    # ------------------------------------------------------------------
+    # Settings (Redis-cached)
+    # ------------------------------------------------------------------
+    async def get_all_settings(self) -> dict[str, str]:
+        if self.redis:
+            try:
+                cached = await self.redis.get(SETTINGS_CACHE_KEY)
+                if cached:
+                    return {**DEFAULT_SETTINGS, **json.loads(cached)}
+            except Exception:
+                pass
+
+        assert self.pool is not None
+        rows = await self.pool.fetch("SELECT key, value FROM settings")
+        result = {**DEFAULT_SETTINGS, **{r["key"]: r["value"] for r in rows}}
+
+        if self.redis:
+            try:
+                await self.redis.setex(SETTINGS_CACHE_KEY, CACHE_TTL_SECONDS, json.dumps(result))
+            except Exception:
+                pass
+        return result
+
+    async def get_setting(self, key: str, default: str = "") -> str:
+        settings = await self.get_all_settings()
+        return settings.get(key, default)
+
+    async def set_setting(self, key: str, value: str) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            INSERT INTO settings (key, value) VALUES ($1, $2)
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+            """,
+            key,
+            value,
+        )
+        await self.invalidate_settings_cache()
+
+    async def invalidate_settings_cache(self) -> None:
+        if self.redis:
+            try:
+                await self.redis.delete(SETTINGS_CACHE_KEY)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Force-Join Channels (Redis-cached)
+    # ------------------------------------------------------------------
+    async def get_active_force_channels(self) -> list[dict[str, Any]]:
+        if self.redis:
+            try:
+                cached = await self.redis.get(CHANNELS_CACHE_KEY)
+                if cached:
+                    return json.loads(cached)
+            except Exception:
+                pass
+
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT id, chat_id, title, invite_link, is_active
+            FROM force_channels
+            WHERE is_active = TRUE
+            ORDER BY id ASC
+            """
+        )
+        channels = [dict(r) for r in rows]
+
+        if self.redis:
+            try:
+                await self.redis.setex(CHANNELS_CACHE_KEY, CACHE_TTL_SECONDS, json.dumps(channels))
+            except Exception:
+                pass
+        return channels
+
+    async def invalidate_force_channels_cache(self) -> None:
+        if self.redis:
+            try:
+                await self.redis.delete(CHANNELS_CACHE_KEY)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Users
+    # ------------------------------------------------------------------
+    async def get_user(self, user_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow("SELECT * FROM users WHERE user_id = $1", user_id)
+        return dict(row) if row else None
+
+    async def register_or_update_user(
+        self,
+        user_id: int,
+        username: Optional[str],
+        full_name: str,
+        referrer_id: Optional[int] = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """
+        Insert a new user (applying valid referrer_id only on first registration)
+        or update username/full_name for an existing user.
+        Returns (user_dict, is_new_user).
+        """
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            existing = await conn.fetchrow("SELECT * FROM users WHERE user_id = $1", user_id)
+            if existing:
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE users
+                    SET username = $2, full_name = $3
+                    WHERE user_id = $1
+                    RETURNING *
+                    """,
+                    user_id,
+                    username,
+                    full_name,
+                )
+                return dict(updated), False
+
+            # Validate referrer: ignore self-referral and non-existent referrers
+            valid_referrer: Optional[int] = None
+            if referrer_id and referrer_id != user_id:
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM users WHERE user_id = $1", referrer_id
+                )
+                if exists:
+                    valid_referrer = referrer_id
+
+            created = await conn.fetchrow(
+                """
+                INSERT INTO users (user_id, username, full_name, referrer_id)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id) DO UPDATE
+                    SET username = EXCLUDED.username,
+                        full_name = EXCLUDED.full_name
+                RETURNING *
+                """,
+                user_id,
+                username,
+                full_name,
+                valid_referrer,
+            )
+            return dict(created), True
+
+    async def set_force_join_passed(self, user_id: int, passed: bool = True) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            "UPDATE users SET force_join_passed = $2 WHERE user_id = $1",
+            user_id,
+            passed,
+        )
+
+    async def get_referral_stats(self, user_id: int) -> dict[str, int]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE ip_is_duplicate = FALSE)::INT AS total_referrals,
+                COUNT(*) FILTER (WHERE referral_credited = TRUE)::INT AS credited_referrals
+            FROM users
+            WHERE referrer_id = $1
+            """,
+            user_id,
+        )
+        return {
+            "total_referrals": row["total_referrals"] if row else 0,
+            "credited_referrals": row["credited_referrals"] if row else 0,
+        }
+
+    # ------------------------------------------------------------------
+    # Configurable Referral Engine
+    # ------------------------------------------------------------------
+    async def try_credit_referral(self, user_id: int, bot: Bot) -> bool:
+        """
+        Evaluate ref_condition ('JOIN_ONLY', 'TASK_ONLY', 'BOTH') for user_id.
+        If eligible and not yet credited, atomically credit ref_reward USDT to the
+        referrer, mark referral_credited = TRUE, and notify the referrer via DM.
+        """
+        assert self.pool is not None
+        user = await self.get_user(user_id)
+        if not user or not user["referrer_id"] or user["referral_credited"]:
+            return False
+
+        settings = await self.get_all_settings()
+
+        # Strict IP Verification guard: block referral reward if unverified or duplicate IP
+        if settings.get("ip_verify_enabled", "true").lower() == "true":
+            if not user.get("ip_verified") or user.get("ip_is_duplicate"):
+                return False
+
+        condition = settings.get("ref_condition", "BOTH").upper()
+        reward = Decimal(settings.get("ref_reward", "0.05"))
+
+        join_ok = bool(user["force_join_passed"])
+        task_ok = int(user["tasks_completed_count"]) >= 1
+
+        if condition == "JOIN_ONLY":
+            eligible = join_ok
+        elif condition == "TASK_ONLY":
+            eligible = task_ok
+        else:  # BOTH (default)
+            eligible = join_ok and task_ok
+
+        if not eligible:
+            return False
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                # Atomic guard prevents race-condition double crediting
+                row = await conn.fetchrow(
+                    """
+                    UPDATE users
+                    SET referral_credited = TRUE
+                    WHERE user_id = $1
+                      AND referral_credited = FALSE
+                      AND referrer_id IS NOT NULL
+                    RETURNING referrer_id, full_name, username
+                    """,
+                    user_id,
+                )
+                if not row:
+                    return False
+
+                referrer_id: int = row["referrer_id"]
+                new_balance = await conn.fetchval(
+                    """
+                    UPDATE users
+                    SET balance = balance + $2,
+                        total_earned = total_earned + $2
+                    WHERE user_id = $1
+                    RETURNING balance
+                    """,
+                    referrer_id,
+                    reward,
+                )
+
+        # Notify referrer via DM (best-effort)
+        referred_label = (
+            f"@{row['username']}"
+            if row["username"]
+            else escape(row["full_name"] or str(user_id))
+        )
+        try:
+            await bot.send_message(
+                chat_id=referrer_id,
+                text=(
+                    f"{e('gift', '🎉')} <b>Referral Reward Credited!</b>\n\n"
+                    f"Your referral <b>{referred_label}</b> completed the requirements.\n"
+                    f"{e('usdt', '💵')} Earned: <b>+{reward:.4f} USDT</b>\n"
+                    f"{e('wallet', '💰')} New Balance: <b>{Decimal(new_balance):.4f} USDT</b>"
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Could not DM referrer %s: %s", referrer_id, exc)
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Tasks & User Tasks (Phase 2)
+    # ------------------------------------------------------------------
+    async def get_available_tasks_for_user(self, user_id: int) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT t.id, t.chat_id, t.title, t.invite_link, t.reward,
+                   t.stay_hours, t.max_users, t.current_users, t.is_active
+            FROM tasks t
+            WHERE t.is_active = TRUE
+              AND (t.max_users = 0 OR t.current_users < t.max_users)
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_tasks ut
+                  WHERE ut.user_id = $1 AND ut.task_id = t.id
+              )
+            ORDER BY t.id ASC
+            """,
+            user_id,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_task_by_id(self, task_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id)
+        return dict(row) if row else None
+
+    async def complete_task_atomic(
+        self, user_id: int, task_id: int
+    ) -> Optional[dict[str, Any]]:
+        """
+        Atomically verify capacity, insert unique user_tasks record with status='monitoring',
+        increment tasks.current_users, and credit reward to users.balance & total_earned.
+        Returns completion details or None if already attempted / full / inactive.
+        """
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                task = await conn.fetchrow(
+                    """
+                    SELECT id, chat_id, title, reward, stay_hours, max_users, current_users, channel_message_id
+                    FROM tasks
+                    WHERE id = $1 AND is_active = TRUE
+                    FOR UPDATE
+                    """,
+                    task_id,
+                )
+                if not task:
+                    return None
+                if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
+                    return None
+
+                ut_row = await conn.fetchrow(
+                    """
+                    INSERT INTO user_tasks (user_id, task_id, reward_paid, status, joined_at, expires_at)
+                    VALUES (
+                        $1,
+                        $2,
+                        $3,
+                        'monitoring',
+                        NOW(),
+                        NOW() + ($4 * INTERVAL '1 hour')
+                    )
+                    ON CONFLICT (user_id, task_id) DO NOTHING
+                    RETURNING id, joined_at, expires_at, reward_paid
+                    """,
+                    user_id,
+                    task_id,
+                    task["reward"],
+                    task["stay_hours"],
+                )
+                if not ut_row:
+                    return None
+
+                new_current = await conn.fetchval(
+                    "UPDATE tasks SET current_users = current_users + 1 WHERE id = $1 RETURNING current_users",
+                    task_id,
+                )
+
+                new_balance = await conn.fetchval(
+                    """
+                    UPDATE users
+                    SET balance = balance + $2,
+                        total_earned = total_earned + $2,
+                        tasks_completed_count = tasks_completed_count + 1
+                    WHERE user_id = $1
+                    RETURNING balance
+                    """,
+                    user_id,
+                    task["reward"],
+                )
+
+                return {
+                    "user_task_id": ut_row["id"],
+                    "id": task["id"],
+                    "task_id": task["id"],
+                    "title": task["title"],
+                    "reward": Decimal(task["reward"]),
+                    "stay_hours": int(task["stay_hours"]),
+                    "max_users": int(task["max_users"]),
+                    "current_users": int(new_current),
+                    "channel_message_id": task["channel_message_id"],
+                    "expires_at": ut_row["expires_at"],
+                    "new_balance": Decimal(new_balance),
+                }
+
+    async def get_active_monitored_tasks(self, user_id: int) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT ut.id AS user_task_id, ut.task_id, ut.reward_paid,
+                   ut.joined_at, ut.expires_at,
+                   t.title, t.invite_link, t.stay_hours
+            FROM user_tasks ut
+            JOIN tasks t ON t.id = ut.task_id
+            WHERE ut.user_id = $1
+              AND ut.status = 'monitoring'
+              AND ut.expires_at > NOW()
+            ORDER BY ut.expires_at ASC
+            """,
+            user_id,
+        )
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Leave Monitoring Engine Queries (Phase 2)
+    # ------------------------------------------------------------------
+    async def get_monitoring_record_by_user_and_chat(
+        self, user_id: int, chat_id: str, chat_username: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT ut.id AS user_task_id, ut.user_id, ut.task_id,
+                   ut.reward_paid, ut.expires_at,
+                   t.chat_id, t.title
+            FROM user_tasks ut
+            JOIN tasks t ON t.id = ut.task_id
+            WHERE ut.user_id = $1
+              AND ut.status = 'monitoring'
+              AND (
+                  t.chat_id = $2
+                  OR ($3::TEXT IS NOT NULL AND LOWER(t.chat_id) = LOWER($3))
+              )
+            LIMIT 1
+            """,
+            user_id,
+            chat_id,
+            chat_username,
+        )
+        return dict(row) if row else None
+
+    async def mark_user_task_completed_safe(self, user_task_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            """
+            UPDATE user_tasks
+            SET status = 'completed_safe'
+            WHERE id = $1 AND status = 'monitoring'
+            """,
+            user_task_id,
+        )
+        return res.endswith("1")
+
+    async def finalize_expired_user_tasks(self) -> int:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            """
+            UPDATE user_tasks
+            SET status = 'completed_safe'
+            WHERE status = 'monitoring' AND expires_at <= NOW()
+            """
+        )
+        try:
+            return int(res.split()[-1])
+        except (ValueError, IndexError):
+            return 0
+
+    async def get_all_monitoring_records(self) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT ut.id AS user_task_id, ut.user_id, ut.task_id,
+                   ut.reward_paid, ut.expires_at,
+                   t.chat_id, t.title
+            FROM user_tasks ut
+            JOIN tasks t ON t.id = ut.task_id
+            WHERE ut.status = 'monitoring' AND ut.expires_at > NOW()
+            ORDER BY ut.expires_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def penalize_user_task_atomic(
+        self, user_task_id: int, max_warnings_ban: int
+    ) -> Optional[dict[str, Any]]:
+        """
+        Atomically mark user_task as 'penalized', deduct reward_paid from users.balance
+        (allowing negative balance so abusers cannot dodge deduction), increment warnings_count,
+        and auto-ban if warnings_count >= max_warnings_ban.
+        """
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                ut_row = await conn.fetchrow(
+                    """
+                    UPDATE user_tasks
+                    SET status = 'penalized'
+                    WHERE id = $1 AND status = 'monitoring'
+                    RETURNING user_id, task_id, reward_paid
+                    """,
+                    user_task_id,
+                )
+                if not ut_row:
+                    return None
+
+                user_row = await conn.fetchrow(
+                    """
+                    UPDATE users
+                    SET balance = balance - $2,
+                        warnings_count = warnings_count + 1,
+                        is_banned = is_banned OR (warnings_count + 1 >= $3)
+                    WHERE user_id = $1
+                    RETURNING balance, warnings_count, is_banned
+                    """,
+                    ut_row["user_id"],
+                    ut_row["reward_paid"],
+                    max_warnings_ban,
+                )
+                if not user_row:
+                    return None
+
+                return {
+                    "user_id": ut_row["user_id"],
+                    "task_id": ut_row["task_id"],
+                    "reward_paid": Decimal(ut_row["reward_paid"]),
+                    "new_balance": Decimal(user_row["balance"]),
+                    "warnings_count": int(user_row["warnings_count"]),
+                    "is_banned": bool(user_row["is_banned"]),
+                }
+
+    # ------------------------------------------------------------------
+    # Withdrawals (Phase 3)
+    # ------------------------------------------------------------------
+    async def set_user_wallet(self, user_id: int, wallet_bep20: str) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            "UPDATE users SET wallet_bep20 = $2 WHERE user_id = $1",
+            user_id,
+            wallet_bep20,
+        )
+
+    async def get_user_withdrawals(self, user_id: int, limit: int = 5) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT id, amount, wallet_bep20, status, tx_hash, created_at, processed_at
+            FROM withdrawals
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            user_id,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def create_withdrawal_atomic(
+        self, user_id: int, amount: Decimal, wallet_bep20: str
+    ) -> Optional[dict[str, Any]]:
+        """Atomically verify balance, deduct USDT, and insert a pending withdrawal."""
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                user = await conn.fetchrow(
+                    """
+                    SELECT balance, total_earned, warnings_count, is_banned, username, full_name
+                    FROM users
+                    WHERE user_id = $1
+                    FOR UPDATE
+                    """,
+                    user_id,
+                )
+                if not user or user["is_banned"] or Decimal(user["balance"]) < amount:
+                    return None
+
+                new_balance = await conn.fetchval(
+                    "UPDATE users SET balance = balance - $2 WHERE user_id = $1 RETURNING balance",
+                    user_id,
+                    amount,
+                )
+                wd = await conn.fetchrow(
+                    """
+                    INSERT INTO withdrawals (user_id, amount, wallet_bep20, status)
+                    VALUES ($1, $2, $3, 'pending')
+                    RETURNING id, user_id, amount, wallet_bep20, status, created_at
+                    """,
+                    user_id,
+                    amount,
+                    wallet_bep20,
+                )
+                return {
+                    **dict(wd),
+                    "new_balance": Decimal(new_balance),
+                    "total_earned": Decimal(user["total_earned"]),
+                    "warnings_count": int(user["warnings_count"]),
+                    "username": user["username"],
+                    "full_name": user["full_name"],
+                }
+
+    async def get_withdrawal_by_id(self, wd_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count
+            FROM withdrawals w
+            JOIN users u ON u.user_id = w.user_id
+            WHERE w.id = $1
+            """,
+            wd_id,
+        )
+        return dict(row) if row else None
+
+    async def get_pending_withdrawals(self) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count
+            FROM withdrawals w
+            JOIN users u ON u.user_id = w.user_id
+            WHERE w.status = 'pending'
+            ORDER BY w.created_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def approve_withdrawal_atomic(
+        self, wd_id: int, tx_hash: Optional[str] = None
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE withdrawals
+            SET status = 'approved',
+                tx_hash = $2,
+                processed_at = NOW()
+            WHERE id = $1 AND status = 'pending'
+            RETURNING *
+            """,
+            wd_id,
+            tx_hash,
+        )
+        return dict(row) if row else None
+
+    async def reject_withdrawal_atomic(self, wd_id: int) -> Optional[dict[str, Any]]:
+        """Atomically reject pending withdrawal and refund USDT back to users.balance."""
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                wd = await conn.fetchrow(
+                    """
+                    UPDATE withdrawals
+                    SET status = 'rejected',
+                        processed_at = NOW()
+                    WHERE id = $1 AND status = 'pending'
+                    RETURNING *
+                    """,
+                    wd_id,
+                )
+                if not wd:
+                    return None
+
+                new_balance = await conn.fetchval(
+                    "UPDATE users SET balance = balance + $2 WHERE user_id = $1 RETURNING balance",
+                    wd["user_id"],
+                    wd["amount"],
+                )
+                return {**dict(wd), "new_balance": Decimal(new_balance)}
+
+    # ------------------------------------------------------------------
+    # Admin Panel Queries (Phase 3)
+    # ------------------------------------------------------------------
+    async def get_admin_stats(self) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                (SELECT COUNT(*)::INT FROM users) AS total_users,
+                (SELECT COUNT(*)::INT FROM users WHERE ip_verified = TRUE) AS verified_users,
+                (SELECT COUNT(*)::INT FROM users
+                 WHERE ip_is_duplicate = TRUE AND referrer_id IS NOT NULL) AS duplicate_ip_referrals_blocked,
+                (SELECT COUNT(*)::INT FROM user_tasks
+                 WHERE status = 'monitoring' AND expires_at > NOW()) AS active_monitored_tasks,
+                (SELECT COUNT(*)::INT FROM withdrawals WHERE status = 'pending') AS pending_wd_count,
+                (SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status = 'pending') AS pending_wd_usdt,
+                (SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status = 'approved') AS total_paid_usdt,
+                (SELECT COUNT(*)::INT FROM user_tasks WHERE status = 'penalized') AS penalized_leaves
+            """
+        )
+        return dict(row) if row else {}
+
+    async def get_all_force_channels(self) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch("SELECT * FROM force_channels ORDER BY id ASC")
+        return [dict(r) for r in rows]
+
+    async def add_force_channel(
+        self, chat_id: str, title: str, invite_link: str
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO force_channels (chat_id, title, invite_link, is_active)
+            VALUES ($1, $2, $3, TRUE)
+            ON CONFLICT (chat_id) DO UPDATE
+                SET title = EXCLUDED.title,
+                    invite_link = EXCLUDED.invite_link,
+                    is_active = TRUE
+            RETURNING *
+            """,
+            chat_id,
+            title,
+            invite_link,
+        )
+        await self.invalidate_force_channels_cache()
+        return dict(row)
+
+    async def toggle_force_channel(self, channel_id: int) -> Optional[bool]:
+        assert self.pool is not None
+        new_state = await self.pool.fetchval(
+            "UPDATE force_channels SET is_active = NOT is_active WHERE id = $1 RETURNING is_active",
+            channel_id,
+        )
+        await self.invalidate_force_channels_cache()
+        return new_state
+
+    async def delete_force_channel(self, channel_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute("DELETE FROM force_channels WHERE id = $1", channel_id)
+        await self.invalidate_force_channels_cache()
+        return res.endswith("1")
+
+    async def get_all_tasks(self) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch("SELECT * FROM tasks ORDER BY id DESC")
+        return [dict(r) for r in rows]
+
+    async def add_task(
+        self,
+        chat_id: str,
+        title: str,
+        invite_link: str,
+        reward: Decimal,
+        stay_hours: int,
+        max_users: int,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO tasks (chat_id, title, invite_link, reward, stay_hours, max_users, is_active)
+            VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+            RETURNING *
+            """,
+            chat_id,
+            title,
+            invite_link,
+            reward,
+            stay_hours,
+            max_users,
+        )
+        return dict(row)
+
+    async def toggle_task(self, task_id: int) -> Optional[bool]:
+        assert self.pool is not None
+        return await self.pool.fetchval(
+            "UPDATE tasks SET is_active = NOT is_active WHERE id = $1 RETURNING is_active",
+            task_id,
+        )
+
+    async def delete_task(self, task_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute("DELETE FROM tasks WHERE id = $1", task_id)
+        return res.endswith("1")
+
+    async def find_user(self, query: str) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        cleaned = query.strip()
+        if cleaned.isdigit():
+            row = await self.pool.fetchrow(
+                "SELECT * FROM users WHERE user_id = $1", int(cleaned)
+            )
+        else:
+            uname = cleaned.lstrip("@")
+            row = await self.pool.fetchrow(
+                "SELECT * FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1",
+                uname,
+            )
+        return dict(row) if row else None
+
+    async def adjust_user_balance(self, user_id: int, delta: Decimal) -> Optional[Decimal]:
+        assert self.pool is not None
+        val = await self.pool.fetchval(
+            "UPDATE users SET balance = balance + $2 WHERE user_id = $1 RETURNING balance",
+            user_id,
+            delta,
+        )
+        return Decimal(val) if val is not None else None
+
+    async def reset_user_warnings(self, user_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            "UPDATE users SET warnings_count = 0 WHERE user_id = $1",
+            user_id,
+        )
+        return res.endswith("1")
+
+    async def toggle_user_ban(self, user_id: int) -> Optional[bool]:
+        assert self.pool is not None
+        return await self.pool.fetchval(
+            "UPDATE users SET is_banned = NOT is_banned WHERE user_id = $1 RETURNING is_banned",
+            user_id,
+        )
+
+    async def get_all_active_user_ids(self) -> list[int]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            "SELECT user_id FROM users WHERE is_banned = FALSE ORDER BY user_id ASC"
+        )
+        return [int(r["user_id"]) for r in rows]
+
+    # ------------------------------------------------------------------
+    # IP Verification & Redis Set Management (Phase 4)
+    # ------------------------------------------------------------------
+    async def warm_ip_seen_cache(self) -> int:
+        """Load all distinct non-null ip_address values from PostgreSQL into Redis set ip:seen."""
+        if not self.redis:
+            return 0
+        assert self.pool is not None
+        try:
+            rows = await self.pool.fetch(
+                "SELECT DISTINCT ip_address FROM users WHERE ip_address IS NOT NULL AND ip_address <> ''"
+            )
+            ips = [r["ip_address"] for r in rows]
+            if ips:
+                for i in range(0, len(ips), 500):
+                    await self.redis.sadd(IP_SEEN_KEY, *ips[i : i + 500])
+            logger.info("Warmed Redis '%s' set with %d distinct IP(s).", IP_SEEN_KEY, len(ips))
+            return len(ips)
+        except Exception as exc:
+            logger.warning("Failed to warm Redis ip:seen cache: %s", exc)
+            return 0
+
+    async def check_ip_rate_limit(self, user_id: int, ttl: int = 10) -> bool:
+        """Allow at most 1 /api/verify-ip request per user every `ttl` seconds."""
+        if not self.redis:
+            return True
+        try:
+            key = f"{IP_RL_PREFIX}{user_id}"
+            acquired = await self.redis.set(key, "1", nx=True, ex=ttl)
+            return bool(acquired)
+        except Exception:
+            return True
+
+    async def is_ip_duplicate_for_user(self, user_id: int, ip_address: str) -> bool:
+        """
+        O(1) Redis SISMEMBER fast path + PostgreSQL source-of-truth confirmation
+        so retries by the same user never cause false positives.
+        """
+        if not ip_address or ip_address == "unknown":
+            return False
+
+        if self.redis:
+            try:
+                seen = await self.redis.sismember(IP_SEEN_KEY, ip_address)
+                if not seen:
+                    return False
+            except Exception:
+                pass
+
+        assert self.pool is not None
+        other = await self.pool.fetchval(
+            "SELECT 1 FROM users WHERE ip_address = $1 AND user_id <> $2 LIMIT 1",
+            ip_address,
+            user_id,
+        )
+        return bool(other)
+
+    async def mark_ip_verified(
+        self, user_id: int, ip_address: str, is_duplicate: bool
+    ) -> None:
+        assert self.pool is not None
+        reason = "duplicate_ip" if is_duplicate else None
+        await self.pool.execute(
+            """
+            UPDATE users
+            SET ip_address = $2,
+                ip_verified = TRUE,
+                ip_is_duplicate = $3,
+                referral_blocked_reason = $4
+            WHERE user_id = $1
+            """,
+            user_id,
+            ip_address,
+            is_duplicate,
+            reason,
+        )
+        if not is_duplicate and self.redis and ip_address and ip_address != "unknown":
+            try:
+                await self.redis.sadd(IP_SEEN_KEY, ip_address)
+            except Exception:
+                pass
+
+    async def reset_user_ip_verification(self, user_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            """
+            UPDATE users
+            SET ip_verified = FALSE,
+                ip_is_duplicate = FALSE,
+                ip_address = NULL,
+                referral_blocked_reason = NULL
+            WHERE user_id = $1
+            """,
+            user_id,
+        )
+        return res.endswith("1")
+
+    async def count_other_users_with_ip(self, user_id: int, ip_address: str) -> int:
+        if not ip_address:
+            return 0
+        assert self.pool is not None
+        count = await self.pool.fetchval(
+            "SELECT COUNT(*)::INT FROM users WHERE ip_address = $1 AND user_id <> $2",
+            ip_address,
+            user_id,
+        )
+        return int(count or 0)
+
+    # ------------------------------------------------------------------
+    # Task Channel Message & Deep-Link Pending Target (Phase 5)
+    # ------------------------------------------------------------------
+    async def set_task_channel_message_id(self, task_id: int, message_id: int) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            "UPDATE tasks SET channel_message_id = $2 WHERE id = $1",
+            task_id,
+            message_id,
+        )
+
+    async def set_pending_task_target(
+        self, user_id: int, task_id: int, ttl: int = 600
+    ) -> None:
+        if self.redis:
+            try:
+                await self.redis.setex(f"{PENDING_TASK_PREFIX}{user_id}", ttl, str(task_id))
+                return
+            except Exception:
+                pass
+        self._pending_tasks_fallback[user_id] = task_id
+
+    async def pop_pending_task_target(self, user_id: int) -> Optional[int]:
+        if self.redis:
+            try:
+                key = f"{PENDING_TASK_PREFIX}{user_id}"
+                val = await self.redis.get(key)
+                if val is not None:
+                    await self.redis.delete(key)
+                    return int(val) if str(val).isdigit() else None
+            except Exception:
+                pass
+        return self._pending_tasks_fallback.pop(user_id, None)

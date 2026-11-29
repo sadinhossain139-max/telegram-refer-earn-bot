@@ -1,0 +1,1146 @@
+import logging
+import re
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from html import escape
+from typing import Any, Optional
+from urllib.parse import quote
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandObject, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, WebAppInfo
+
+from channels import close_task_channel_post, parse_chat_id, resolve_channel_url
+from config import config
+from db import Database
+from emojis import btn, e
+
+logger = logging.getLogger(__name__)
+user_router = Router(name="user")
+
+JOINED_STATUSES = {
+    ChatMemberStatus.MEMBER,
+    ChatMemberStatus.ADMINISTRATOR,
+    ChatMemberStatus.CREATOR,
+}
+
+CONDITION_EXPLANATIONS: dict[str, str] = {
+    "JOIN_ONLY": "Your friend joins all required channels and passes verification.",
+    "TASK_ONLY": "Your friend completes at least 1 earning task.",
+    "BOTH": "Your friend joins all required channels AND completes at least 1 task.",
+}
+
+BEP20_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+
+
+class WithdrawStates(StatesGroup):
+    waiting_wallet = State()
+    waiting_amount = State()
+
+
+# ------------------------------------------------------------------
+# Core Helpers & Upgraded SaaS Views
+# ------------------------------------------------------------------
+async def needs_ip_verification(user: dict[str, Any], db: Database) -> bool:
+    enabled = (await db.get_setting("ip_verify_enabled", "true")).lower() == "true"
+    return enabled and not bool(user.get("ip_verified"))
+
+
+def build_ip_verify_view() -> tuple[str, InlineKeyboardMarkup]:
+    base_url = config.webhook_url.rstrip("/")
+    if base_url.startswith("https://"):
+        text = (
+            f"{e('shield')} <b>1-Tap Account Verification</b>\n\n"
+            f"<blockquote>"
+            f"{e('sparkles')} To keep rewards fair and prevent fake accounts, please complete a quick "
+            f"<b>1-tap security check</b> on your first start.\n"
+            f"{e('clock')} Takes less than <b>1 second</b> and returns you automatically."
+            f"</blockquote>"
+        )
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    btn(
+                        text="Verify Account",
+                        web_app=WebAppInfo(url=f"{base_url}/verify"),
+                        style="success",
+                        emoji_key="shield",
+                    )
+                ]
+            ]
+        )
+        return text, markup
+
+    logger.warning(
+        "Cannot build Mini App WebApp button: WEBHOOK_URL ('%s') is missing or not HTTPS.",
+        config.webhook_url,
+    )
+    text = (
+        f"{e('shield')} <b>Verification Server Unavailable</b>\n\n"
+        f"<blockquote>The Mini App URL is not configured with HTTPS yet. "
+        f"Please try again shortly or contact support.</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Retry", callback_data="menu:dashboard", style="primary", emoji_key="refresh")]
+        ]
+    )
+    return text, markup
+
+
+async def get_unjoined_channels(
+    bot: Bot, user_id: int, channels: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Return all active force-join channels the user has not yet joined."""
+    unjoined: list[dict[str, Any]] = []
+    for ch in channels:
+        chat_id = parse_chat_id(ch["chat_id"])
+        try:
+            member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+            is_member = member.status in JOINED_STATUSES or (
+                member.status == ChatMemberStatus.RESTRICTED and getattr(member, "is_member", False)
+            )
+            if not is_member:
+                unjoined.append(ch)
+        except Exception as exc:
+            logger.warning("Failed to check membership for channel %s: %s", ch["chat_id"], exc)
+            unjoined.append(ch)
+    return unjoined
+
+
+async def safe_edit(
+    message: Message, text: str, reply_markup: InlineKeyboardMarkup
+) -> None:
+    """Smooth single-message navigation with graceful fallback."""
+    try:
+        await message.edit_text(
+            text=text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        await message.answer(
+            text=text,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+
+
+def build_force_join_view(
+    unjoined: list[dict[str, Any]],
+) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"{e('lock')} <b>Channel Membership Required</b>\n\n"
+        f"<blockquote>"
+        f"Join all required partner channels below to unlock earning tasks and USDT payouts.\n"
+        f"{e('pending')} Remaining: <b>{len(unjoined)} channel(s)</b>"
+        f"</blockquote>"
+    )
+    rows = [
+        [
+            btn(
+                text=f"Join {ch['title']}",
+                url=ch["invite_link"],
+                style="primary",
+                emoji_key="channel",
+            )
+        ]
+        for ch in unjoined
+    ]
+    rows.append(
+        [
+            btn(
+                text="I Joined / Verify",
+                callback_data="verify_join",
+                style="success",
+                emoji_key="verified",
+            )
+        ]
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_dashboard_view(
+    user: dict[str, Any],
+    ref_stats: dict[str, int],
+    max_warnings: int,
+    is_admin: bool,
+    task_channel_url: Optional[str] = None,
+    payout_channel_url: Optional[str] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    name = escape(user.get("full_name") or "User")
+    balance = Decimal(user["balance"])
+    text = (
+        f"{e('dashboard')} <b>Dashboard — {name}</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Balance:</b> <code>${balance:.4f} USDT</code>\n"
+        f"{e('refer')} <b>Referrals:</b> <b>{ref_stats['total_referrals']}</b> "
+        f"(Credited: <b>{ref_stats['credited_referrals']}</b>)\n"
+        f"{e('tasks')} <b>Completed Tasks:</b> <b>{user['tasks_completed_count']}</b>\n"
+        f"{e('warning')} <b>Warnings:</b> <b>{user['warnings_count']} / {max_warnings}</b>"
+        f"</blockquote>\n\n"
+        f"Select an action below:"
+    )
+
+    rows = [
+        [
+            btn("Earn USDT Tasks", callback_data="menu:tasks", style="success", emoji_key="rocket"),
+        ],
+        [
+            btn("Refer & Earn", callback_data="menu:refer", style="primary", emoji_key="refer"),
+            btn("Wallet", callback_data="menu:wallet", style="primary", emoji_key="wallet"),
+        ],
+        [
+            btn("Profile", callback_data="menu:profile", style="primary", emoji_key="profile"),
+            btn("Monitored Tasks", callback_data="profile:monitored", style="primary", emoji_key="clock"),
+        ],
+    ]
+
+    channel_row = []
+    if task_channel_url:
+        channel_row.append(btn("Task Channel", url=task_channel_url, style="primary", emoji_key="channel"))
+    if payout_channel_url:
+        channel_row.append(btn("Live Payouts", url=payout_channel_url, style="primary", emoji_key="trophy"))
+    if channel_row:
+        rows.append(channel_row)
+
+    if is_admin:
+        rows.append(
+            [
+                btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="admin"),
+            ]
+        )
+
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def build_dashboard_view_with_channels(
+    user: dict[str, Any],
+    ref_stats: dict[str, int],
+    max_warnings: int,
+    is_admin: bool,
+    db: Database,
+    bot: Bot,
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    task_ch_url = await resolve_channel_url(bot, settings.get("task_channel", ""))
+    payout_ch_url = await resolve_channel_url(bot, settings.get("payout_channel_id", ""))
+    return build_dashboard_view(
+        user=user,
+        ref_stats=ref_stats,
+        max_warnings=max_warnings,
+        is_admin=is_admin,
+        task_channel_url=task_ch_url,
+        payout_channel_url=payout_ch_url,
+    )
+
+
+def _format_remaining(expires_at: datetime) -> str:
+    now = datetime.now(timezone.utc)
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    delta = expires_at - now
+    total_seconds = max(0, int(delta.total_seconds()))
+    hours, rem = divmod(total_seconds, 3600)
+    minutes = rem // 60
+    if hours > 0:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def build_task_card_view(
+    tasks: list[dict[str, Any]], index: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    total = len(tasks)
+    index = index % total
+    task = tasks[index]
+
+    title = escape(task["title"])
+    reward = Decimal(task["reward"])
+    stay_hours = int(task["stay_hours"])
+
+    text = (
+        f"{e('fire')} <b>Earning Task #{task['id']}</b>\n\n"
+        f"<blockquote>"
+        f"{e('channel')} <b>Channel:</b> {title}\n"
+        f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>\n"
+        f"{e('clock')} <b>Stay Duration:</b> <b>{stay_hours} Hours</b>\n"
+        f"{e('live')} <b>Status:</b> <b>Active</b>"
+        f"</blockquote>\n\n"
+        f"{e('warning')} <b>Rule:</b> Leaving before <b>{stay_hours} hours</b> "
+        f"automatically deducts your reward and adds a warning."
+    )
+
+    rows = [
+        [
+            btn(
+                text="Join Channel",
+                url=task["invite_link"],
+                style="primary",
+                emoji_key="channel",
+            ),
+        ],
+        [
+            btn(
+                text="Done / Verify",
+                callback_data=f"task_verify:{task['id']}",
+                style="success",
+                emoji_key="done",
+            ),
+        ],
+    ]
+
+    if total > 1:
+        prev_idx = (index - 1) % total
+        next_idx = (index + 1) % total
+        rows.append(
+            [
+                btn("Prev", callback_data=f"tasks:page:{prev_idx}", style="primary", emoji_key="prev"),
+                btn(f"Page {index + 1}/{total}", callback_data="noop", style="primary"),
+                btn("Next", callback_data=f"tasks:page:{next_idx}", style="primary", emoji_key="next"),
+            ]
+        )
+
+    rows.append(
+        [
+            btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ------------------------------------------------------------------
+# No-op Pagination Indicator Callback
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
+
+
+# ------------------------------------------------------------------
+# /start Command (Supports ref_{id} AND task_{id} Deep-Links)
+# ------------------------------------------------------------------
+@user_router.message(CommandStart())
+async def cmd_start(
+    message: Message, command: CommandObject, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    await state.clear()
+    if not message.from_user:
+        return
+
+    tg_user = message.from_user
+    referrer_id: Optional[int] = None
+    target_task_id: Optional[int] = None
+
+    if command.args:
+        arg = command.args.strip()
+        if arg.startswith("ref_"):
+            raw_ref = arg[4:].strip()
+            if raw_ref.isdigit():
+                referrer_id = int(raw_ref)
+        elif arg.startswith("task_"):
+            raw_tid = arg[5:].strip()
+            if raw_tid.isdigit():
+                target_task_id = int(raw_tid)
+
+    user, _ = await db.register_or_update_user(
+        user_id=tg_user.id,
+        username=tg_user.username,
+        full_name=tg_user.full_name,
+        referrer_id=referrer_id,
+    )
+
+    if user["is_banned"]:
+        await message.answer(
+            f"{e('banned')} <b>Account Suspended</b>\n\n"
+            "<blockquote>Your account has been banned for violating the rules.</blockquote>"
+        )
+        return
+
+    # Save pending deep-link task if user must pass IP verification or Force-Join first
+    if await needs_ip_verification(user, db):
+        if target_task_id:
+            await db.set_pending_task_target(tg_user.id, target_task_id, ttl=600)
+        text, markup = build_ip_verify_view()
+        await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+        return
+
+    channels = await db.get_active_force_channels()
+    unjoined = await get_unjoined_channels(bot, tg_user.id, channels)
+
+    if unjoined:
+        if target_task_id:
+            await db.set_pending_task_target(tg_user.id, target_task_id, ttl=600)
+        text, markup = build_force_join_view(unjoined)
+        await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+        return
+
+    if not user["force_join_passed"]:
+        await db.set_force_join_passed(tg_user.id, True)
+        user["force_join_passed"] = True
+
+    await db.try_credit_referral(tg_user.id, bot)
+
+    # Jump directly to deep-linked task if available
+    if not target_task_id:
+        target_task_id = await db.pop_pending_task_target(tg_user.id)
+
+    if target_task_id:
+        tasks = await db.get_available_tasks_for_user(tg_user.id)
+        match_idx = next((i for i, t in enumerate(tasks) if t["id"] == target_task_id), None)
+        if match_idx is not None:
+            text, markup = build_task_card_view(tasks, match_idx)
+            await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+            return
+
+    user = await db.get_user(tg_user.id) or user
+    ref_stats = await db.get_referral_stats(tg_user.id)
+    max_warnings = int(await db.get_setting("max_warnings_ban", "3"))
+    text, markup = await build_dashboard_view_with_channels(
+        user=user,
+        ref_stats=ref_stats,
+        max_warnings=max_warnings,
+        is_admin=tg_user.id in config.admin_ids,
+        db=db,
+        bot=bot,
+    )
+    await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+# ------------------------------------------------------------------
+# Force-Join Verification Callback
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data == "verify_join")
+async def cb_verify_join(callback: CallbackQuery, db: Database, bot: Bot) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    if not user or user["is_banned"]:
+        await callback.answer("Account unavailable.", show_alert=True)
+        return
+
+    if await needs_ip_verification(user, db):
+        text, markup = build_ip_verify_view()
+        await safe_edit(callback.message, text, markup)
+        await callback.answer("Please complete 1-tap account verification first.", show_alert=True)
+        return
+
+    channels = await db.get_active_force_channels()
+    unjoined = await get_unjoined_channels(bot, user_id, channels)
+
+    if unjoined:
+        text, markup = build_force_join_view(unjoined)
+        await safe_edit(callback.message, text, markup)
+        await callback.answer(
+            f"Please join the remaining {len(unjoined)} channel(s) first.",
+            show_alert=True,
+        )
+        return
+
+    await db.set_force_join_passed(user_id, True)
+    await db.try_credit_referral(user_id, bot)
+
+    # Check if user arrived via /start task_{id}
+    pending_task_id = await db.pop_pending_task_target(user_id)
+    if pending_task_id:
+        tasks = await db.get_available_tasks_for_user(user_id)
+        match_idx = next((i for i, t in enumerate(tasks) if t["id"] == pending_task_id), None)
+        if match_idx is not None:
+            text, markup = build_task_card_view(tasks, match_idx)
+            await safe_edit(callback.message, text, markup)
+            await callback.answer("Verified! Opening your task.")
+            return
+
+    user = await db.get_user(user_id) or user
+    ref_stats = await db.get_referral_stats(user_id)
+    max_warnings = int(await db.get_setting("max_warnings_ban", "3"))
+    text, markup = await build_dashboard_view_with_channels(
+        user=user,
+        ref_stats=ref_stats,
+        max_warnings=max_warnings,
+        is_admin=user_id in config.admin_ids,
+        db=db,
+        bot=bot,
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer("Verified! Welcome aboard.")
+
+
+# ------------------------------------------------------------------
+# Dashboard Navigation
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data == "menu:dashboard")
+async def cb_dashboard(
+    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    await state.clear()
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    if not user or user["is_banned"]:
+        await callback.answer("Account unavailable.", show_alert=True)
+        return
+
+    if await needs_ip_verification(user, db):
+        text, markup = build_ip_verify_view()
+        await safe_edit(callback.message, text, markup)
+        await callback.answer("Please complete 1-tap account verification first.", show_alert=True)
+        return
+
+    if not user["force_join_passed"]:
+        channels = await db.get_active_force_channels()
+        unjoined = await get_unjoined_channels(bot, user_id, channels)
+        if unjoined:
+            text, markup = build_force_join_view(unjoined)
+            await safe_edit(callback.message, text, markup)
+            await callback.answer()
+            return
+        await db.set_force_join_passed(user_id, True)
+        await db.try_credit_referral(user_id, bot)
+        user = await db.get_user(user_id) or user
+
+    ref_stats = await db.get_referral_stats(user_id)
+    max_warnings = int(await db.get_setting("max_warnings_ban", "3"))
+    text, markup = await build_dashboard_view_with_channels(
+        user=user,
+        ref_stats=ref_stats,
+        max_warnings=max_warnings,
+        is_admin=user_id in config.admin_ids,
+        db=db,
+        bot=bot,
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+# ------------------------------------------------------------------
+# Refer & Earn Screen
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data == "menu:refer")
+async def cb_refer(callback: CallbackQuery, db: Database, bot: Bot) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    me = await bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start=ref_{user_id}"
+
+    settings = await db.get_all_settings()
+    ref_reward = Decimal(settings.get("ref_reward", "0.05"))
+    ref_condition = settings.get("ref_condition", "BOTH").upper()
+    condition_desc = CONDITION_EXPLANATIONS.get(ref_condition, CONDITION_EXPLANATIONS["BOTH"])
+    ref_stats = await db.get_referral_stats(user_id)
+
+    share_text = quote("Earn free USDT by completing simple tasks! Join using my link:")
+    share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_text}"
+
+    text = (
+        f"{e('refer')} <b>Refer &amp; Earn Program</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Reward / Referral:</b> <code>+${ref_reward:.4f} USDT</code>\n"
+        f"{e('gift')} <b>Total Invited:</b> <b>{ref_stats['total_referrals']}</b> "
+        f"(Credited: <b>{ref_stats['credited_referrals']}</b>)\n"
+        f"{e('sparkles')} <b>Requirement:</b> {condition_desc}"
+        f"</blockquote>\n\n"
+        f"{e('link')} <b>Your Referral Link:</b>\n"
+        f"<code>{ref_link}</code>"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Copy Link", copy_text=ref_link, style="success", emoji_key="copy"),
+                btn("Share Link", url=share_url, style="primary", emoji_key="share"),
+            ],
+            [btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")],
+        ]
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+# ------------------------------------------------------------------
+# Profile & Active Monitored Tasks
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data == "menu:profile")
+async def cb_profile(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user = await db.get_user(callback.from_user.id)
+    if not user:
+        await callback.answer("User not found.", show_alert=True)
+        return
+
+    ref_stats = await db.get_referral_stats(callback.from_user.id)
+    monitored = await db.get_active_monitored_tasks(callback.from_user.id)
+    max_warnings = int(await db.get_setting("max_warnings_ban", "3"))
+    wallet = escape(user["wallet_bep20"]) if user["wallet_bep20"] else "Not set"
+    joined = user["created_at"].strftime("%Y-%m-%d")
+
+    text = (
+        f"{e('profile')} <b>Profile &amp; Account Summary</b>\n\n"
+        f"<blockquote>"
+        f"{e('user')} <b>User ID:</b> <code>{user['user_id']}</code>\n"
+        f"{e('usdt')} <b>Balance:</b> <code>${Decimal(user['balance']):.4f} USDT</code>\n"
+        f"{e('trophy')} <b>Total Earned:</b> <code>${Decimal(user['total_earned']):.4f} USDT</code>\n"
+        f"{e('withdraw')} <b>BEP-20 Wallet:</b> <code>{wallet}</code>\n"
+        f"{e('refer')} <b>Referrals:</b> <b>{ref_stats['total_referrals']}</b> "
+        f"(Credited: <b>{ref_stats['credited_referrals']}</b>)\n"
+        f"{e('tasks')} <b>Completed Tasks:</b> <b>{user['tasks_completed_count']}</b>\n"
+        f"{e('clock')} <b>Active Monitored:</b> <b>{len(monitored)}</b>\n"
+        f"{e('warning')} <b>Warnings:</b> <b>{user['warnings_count']} / {max_warnings}</b>\n"
+        f"<b>Member Since:</b> <code>{joined}</code>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(f"Monitored ({len(monitored)})", callback_data="profile:monitored", style="primary", emoji_key="clock"),
+                btn("Wallet", callback_data="menu:wallet", style="success", emoji_key="wallet"),
+            ],
+            [btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")],
+        ]
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@user_router.callback_query(F.data == "profile:monitored")
+async def cb_profile_monitored(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    monitored = await db.get_active_monitored_tasks(callback.from_user.id)
+    if not monitored:
+        text = (
+            f"{e('clock')} <b>Active Monitored Tasks</b>\n\n"
+            f"<blockquote>{e('verified')} No channels are currently under stay monitoring. "
+            f"All completed task rewards are safe!</blockquote>"
+        )
+    else:
+        items = []
+        for idx, item in enumerate(monitored, start=1):
+            title = escape(item["title"])
+            reward = Decimal(item["reward_paid"])
+            expires_at: datetime = item["expires_at"]
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            utc_str = expires_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            remaining = _format_remaining(expires_at)
+            items.append(
+                f"<b>{idx}. {title}</b>\n"
+                f"   {e('usdt')} <code>+${reward:.4f} USDT</code> | {e('clock')} <b>{remaining} left</b>\n"
+                f"   Safe after: <code>{utc_str}</code>"
+            )
+        text = (
+            f"{e('clock')} <b>Active Monitored Tasks ({len(monitored)})</b>\n\n"
+            f"Do <b>not</b> leave these channels until their timer expires:\n\n"
+            f"<blockquote>" + "\n\n".join(items) + "</blockquote>"
+        )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Refresh", callback_data="profile:monitored", style="primary", emoji_key="refresh"),
+                btn("Profile", callback_data="menu:profile", style="primary", emoji_key="profile"),
+            ],
+            [btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")],
+        ]
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+# ------------------------------------------------------------------
+# Tasks Flow (Browse, Paginate, Verify + Auto-Close Channel Post)
+# ------------------------------------------------------------------
+async def _render_tasks_screen(
+    callback: CallbackQuery, db: Database, bot: Bot, page: int = 0
+) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    if not user or user["is_banned"]:
+        await callback.answer("Account unavailable.", show_alert=True)
+        return
+
+    if await needs_ip_verification(user, db):
+        text, markup = build_ip_verify_view()
+        await safe_edit(callback.message, text, markup)
+        await callback.answer("Please complete 1-tap account verification first.", show_alert=True)
+        return
+
+    channels = await db.get_active_force_channels()
+    unjoined = await get_unjoined_channels(bot, user_id, channels)
+    if unjoined:
+        await db.set_force_join_passed(user_id, False)
+        text, markup = build_force_join_view(unjoined)
+        await safe_edit(callback.message, text, markup)
+        await callback.answer(
+            "You left a required channel. Please rejoin to access tasks.",
+            show_alert=True,
+        )
+        return
+
+    tasks = await db.get_available_tasks_for_user(user_id)
+    if not tasks:
+        text = (
+            f"{e('tasks')} <b>Available Tasks</b>\n\n"
+            f"<blockquote>{e('sparkles')} You have completed all currently available tasks!\n"
+            f"Check back later or watch our Task Channel for new drops.</blockquote>"
+        )
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Refresh Tasks", callback_data="menu:tasks", style="primary", emoji_key="refresh")],
+                [btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")],
+            ]
+        )
+        await safe_edit(callback.message, text, markup)
+        await callback.answer()
+        return
+
+    text, markup = build_task_card_view(tasks, page)
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@user_router.callback_query(F.data == "menu:tasks")
+async def cb_tasks(callback: CallbackQuery, db: Database, bot: Bot) -> None:
+    await _render_tasks_screen(callback, db, bot, page=0)
+
+
+@user_router.callback_query(F.data.startswith("tasks:page:"))
+async def cb_tasks_page(callback: CallbackQuery, db: Database, bot: Bot) -> None:
+    raw_page = callback.data.split(":")[-1]
+    page = int(raw_page) if raw_page.isdigit() else 0
+    await _render_tasks_screen(callback, db, bot, page=page)
+
+
+@user_router.callback_query(F.data.startswith("task_verify:"))
+async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    if not user or user["is_banned"]:
+        await callback.answer("Account unavailable.", show_alert=True)
+        return
+
+    raw_id = callback.data.split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid task.", show_alert=True)
+        return
+
+    task_id = int(raw_id)
+    task = await db.get_task_by_id(task_id)
+    if not task or not task["is_active"]:
+        await callback.answer("This task is no longer active.", show_alert=True)
+        await _render_tasks_screen(callback, db, bot, page=0)
+        return
+
+    if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
+        await callback.answer("This task has reached its maximum participants.", show_alert=True)
+        await _render_tasks_screen(callback, db, bot, page=0)
+        return
+
+    chat_id = parse_chat_id(task["chat_id"])
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        is_joined = member.status in JOINED_STATUSES
+    except Exception as exc:
+        logger.warning("Failed to verify task %s membership for user %s: %s", task_id, user_id, exc)
+        is_joined = False
+
+    if not is_joined:
+        await callback.answer("You have not joined this channel yet!", show_alert=True)
+        return
+
+    result = await db.complete_task_atomic(user_id=user_id, task_id=task_id)
+    if not result:
+        await callback.answer("Task already completed or no longer available.", show_alert=True)
+        await _render_tasks_screen(callback, db, bot, page=0)
+        return
+
+    # Auto-close Task Channel post if this completion filled the last slot
+    if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
+        await close_task_channel_post(bot, db, result)
+
+    await db.try_credit_referral(user_id, bot)
+
+    expires_at: datetime = result["expires_at"]
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    formatted_utc_time = expires_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    title = escape(result["title"])
+    reward = result["reward"]
+    stay_hours = result["stay_hours"]
+
+    text = (
+        f"{e('success')} <b>Task Completed!</b> <code>+${reward:.4f} USDT</code> credited.\n\n"
+        f"<blockquote>"
+        f"{e('warning')} <b>IMPORTANT:</b> Do NOT leave <b>{title}</b> before "
+        f"<b>{stay_hours} hours</b> (safe after <code>{formatted_utc_time}</code>). "
+        f"Leaving early will deduct your balance and give you a warning!"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Next Task", callback_data="menu:tasks", style="success", emoji_key="rocket")],
+            [
+                btn("Monitored Tasks", callback_data="profile:monitored", style="primary", emoji_key="clock"),
+                btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer(f"+${reward:.4f} USDT credited!")
+
+
+# ------------------------------------------------------------------
+# USDT BEP-20 Wallet & Withdrawal System
+# ------------------------------------------------------------------
+async def _build_wallet_view(
+    user: dict[str, Any], db: Database
+) -> tuple[str, InlineKeyboardMarkup]:
+    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    balance = Decimal(user["balance"])
+    wallet = escape(user["wallet_bep20"]) if user["wallet_bep20"] else "Not set"
+    recent = await db.get_user_withdrawals(user["user_id"], limit=3)
+
+    recent_block = ""
+    if recent:
+        status_icons = {"pending": e("pending"), "approved": e("success"), "rejected": e("error")}
+        rec_lines = [
+            f"{status_icons.get(w['status'], '•')} <b>#{w['id']}</b> — "
+            f"<code>${Decimal(w['amount']):.4f} USDT</code> ({w['status']})"
+            for w in recent
+        ]
+        recent_block = "\n\n<b>Recent Withdrawals:</b>\n<blockquote>" + "\n".join(rec_lines) + "</blockquote>"
+
+    text = (
+        f"{e('wallet')} <b>Wallet &amp; Withdraw (USDT BEP-20)</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Available Balance:</b> <code>${balance:.4f} USDT</code>\n"
+        f"{e('withdraw')} <b>Min Withdrawal:</b> <code>${min_withdraw:.2f} USDT</code>\n"
+        f"{e('bsc')} <b>BEP-20 Address:</b>\n<code>{wallet}</code>"
+        f"</blockquote>"
+        f"{recent_block}"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Request Withdrawal", callback_data="wallet:withdraw", style="success", emoji_key="withdraw")],
+            [
+                btn("Set / Update Wallet", callback_data="wallet:set", style="primary", emoji_key="settings"),
+                btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@user_router.callback_query(F.data == "menu:wallet")
+async def cb_wallet(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    if not callback.from_user or not callback.message:
+        return
+
+    user = await db.get_user(callback.from_user.id)
+    if not user or user["is_banned"]:
+        await callback.answer("Account unavailable.", show_alert=True)
+        return
+
+    text, markup = await _build_wallet_view(user, db)
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@user_router.callback_query(F.data == "wallet:set")
+async def cb_wallet_set(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.message:
+        return
+    await state.set_state(WithdrawStates.waiting_wallet)
+    text = (
+        f"{e('withdraw')} <b>Set BEP-20 Wallet Address</b>\n\n"
+        f"<blockquote>Send your <b>USDT (BEP-20 / BSC)</b> wallet address.\n"
+        f"Format: starts with <code>0x</code> followed by 40 hex characters.</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@user_router.message(WithdrawStates.waiting_wallet)
+async def msg_wallet_set(message: Message, db: Database, state: FSMContext) -> None:
+    if not message.from_user:
+        return
+    address = (message.text or "").strip()
+    if not BEP20_ADDRESS_RE.match(address):
+        await message.answer(
+            f"{e('error')} <b>Invalid BEP-20 Address</b>\n\n"
+            "<blockquote>Please send a valid BSC/BEP-20 address starting with <code>0x</code> "
+            "followed by exactly 40 hexadecimal characters (0-9, a-f).\n"
+            "Example: <code>0x71C7656EC7ab88b098defB751B7401B5f6d8976F</code></blockquote>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
+            ),
+        )
+        return
+
+    await db.set_user_wallet(message.from_user.id, address)
+    await state.clear()
+    user = await db.get_user(message.from_user.id)
+    if user:
+        text, markup = await _build_wallet_view(user, db)
+        await message.answer(
+            f"{e('success')} <b>BEP-20 Wallet Saved!</b>\n\n{text}",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+
+
+@user_router.callback_query(F.data == "wallet:withdraw")
+async def cb_wallet_withdraw(
+    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    if not user or user["is_banned"]:
+        await callback.answer("Your account is restricted from withdrawing.", show_alert=True)
+        return
+
+    channels = await db.get_active_force_channels()
+    unjoined = await get_unjoined_channels(bot, user_id, channels)
+    if unjoined:
+        await db.set_force_join_passed(user_id, False)
+        text, markup = build_force_join_view(unjoined)
+        await safe_edit(callback.message, text, markup)
+        await callback.answer(
+            "You must remain joined in all required channels to withdraw.",
+            show_alert=True,
+        )
+        return
+
+    if not user["wallet_bep20"]:
+        await callback.answer("Please set your BEP-20 wallet address first!", show_alert=True)
+        return
+
+    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    balance = Decimal(user["balance"])
+    if balance < min_withdraw:
+        await callback.answer(
+            f"Insufficient balance! Minimum withdrawal is ${min_withdraw:.2f} USDT.",
+            show_alert=True,
+        )
+        return
+
+    await state.set_state(WithdrawStates.waiting_amount)
+    text = (
+        f"{e('withdraw')} <b>Request Withdrawal</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Available Balance:</b> <code>${balance:.4f} USDT</code>\n"
+        f"<b>Minimum Withdrawal:</b> <code>${min_withdraw:.2f} USDT</code>"
+        f"</blockquote>\n\n"
+        "Type the USDT amount you want to withdraw, or tap <b>Withdraw All</b>:"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Withdraw All (${balance:.4f})",
+                    callback_data="wallet:withdraw_all",
+                    style="success",
+                    emoji_key="usdt",
+                )
+            ],
+            [btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")],
+        ]
+    )
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+def _build_withdraw_confirm_view(
+    amount: Decimal, wallet_bep20: str
+) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        f"{e('withdraw')} <b>Confirm Withdrawal</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Amount:</b> <code>${amount:.4f} USDT</code>\n"
+        f"{e('bsc')} <b>Network:</b> <b>USDT (BEP-20)</b>\n"
+        f"<b>Wallet Address:</b>\n<code>{escape(wallet_bep20)}</code>"
+        f"</blockquote>\n\n"
+        "Double-check your BEP-20 address before confirming."
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Confirm Withdraw", callback_data="wallet:confirm", style="success", emoji_key="success")],
+            [btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")],
+        ]
+    )
+    return text, markup
+
+
+@user_router.callback_query(F.data == "wallet:withdraw_all", WithdrawStates.waiting_amount)
+async def cb_wallet_withdraw_all(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user = await db.get_user(callback.from_user.id)
+    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    if not user or not user["wallet_bep20"] or Decimal(user["balance"]) < min_withdraw:
+        await state.clear()
+        await callback.answer("Insufficient balance or wallet not set.", show_alert=True)
+        return
+
+    amount = Decimal(user["balance"])
+    await state.update_data(wd_amount=str(amount))
+    text, markup = _build_withdraw_confirm_view(amount, user["wallet_bep20"])
+    await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@user_router.message(WithdrawStates.waiting_amount)
+async def msg_wallet_amount(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    if not message.from_user:
+        return
+
+    user = await db.get_user(message.from_user.id)
+    if not user or user["is_banned"] or not user["wallet_bep20"]:
+        await state.clear()
+        return
+
+    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    balance = Decimal(user["balance"])
+    cancel_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
+    )
+
+    try:
+        amount = Decimal((message.text or "").strip())
+    except InvalidOperation:
+        await message.answer("Please enter a valid number (e.g. <code>1.50</code>).", reply_markup=cancel_kb)
+        return
+
+    if amount < min_withdraw:
+        await message.answer(
+            f"Minimum withdrawal is <code>${min_withdraw:.2f} USDT</code>. Enter a higher amount:",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    if amount > balance:
+        await message.answer(
+            f"Amount exceeds your available balance (<code>${balance:.4f} USDT</code>). Try again:",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    await state.update_data(wd_amount=str(amount))
+    text, markup = _build_withdraw_confirm_view(amount, user["wallet_bep20"])
+    await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@user_router.callback_query(F.data == "wallet:confirm")
+async def cb_wallet_confirm(
+    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    data = await state.get_data()
+    raw_amount = data.get("wd_amount")
+    if not raw_amount:
+        await callback.answer("Withdrawal session expired. Please start again.", show_alert=True)
+        return
+
+    user_id = callback.from_user.id
+    user = await db.get_user(user_id)
+    if not user or user["is_banned"] or not user["wallet_bep20"]:
+        await state.clear()
+        await callback.answer("Unable to process withdrawal.", show_alert=True)
+        return
+
+    amount = Decimal(raw_amount)
+    wd = await db.create_withdrawal_atomic(
+        user_id=user_id,
+        amount=amount,
+        wallet_bep20=user["wallet_bep20"],
+    )
+    await state.clear()
+
+    if not wd:
+        await callback.answer("Insufficient balance or account restricted.", show_alert=True)
+        return
+
+    user_text = (
+        f"{e('success')} <b>Withdrawal Request Submitted!</b>\n\n"
+        f"<blockquote>"
+        f"<b>Ticket ID:</b> <code>#{wd['id']}</code>\n"
+        f"{e('usdt')} <b>Amount:</b> <code>${amount:.4f} USDT (BEP-20)</code>\n"
+        f"<b>Wallet:</b> <code>{escape(wd['wallet_bep20'])}</code>\n"
+        f"{e('pending')} <b>Status:</b> Pending Admin Approval"
+        f"</blockquote>\n\n"
+        "You will be notified as soon as your payout is processed."
+    )
+    user_kb = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Back to Menu", callback_data="menu:dashboard", style="primary", emoji_key="home")]]
+    )
+    await safe_edit(callback.message, user_text, user_kb)
+    await callback.answer("Withdrawal submitted!")
+
+    uname = f"@{wd['username']}" if wd.get("username") else "N/A"
+    ticket_text = (
+        f"{e('bell')} <b>New Payout Ticket #{wd['id']}</b>\n\n"
+        f"<blockquote>"
+        f"{e('user')} <b>User:</b> {escape(wd.get('full_name') or 'User')} ({escape(uname)})\n"
+        f"<b>User ID:</b> <code>{user_id}</code>\n"
+        f"<b>Remaining Balance:</b> <code>${wd['new_balance']:.4f} USDT</code>\n"
+        f"<b>Total Earned:</b> <code>${wd['total_earned']:.4f} USDT</code>\n"
+        f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
+        f"{e('money_bag')} <b>Amount:</b> <code>${amount:.4f} USDT (BEP-20)</code>\n"
+        f"<b>BEP-20 Address:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
+        f"</blockquote>"
+    )
+    ticket_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Copy BEP-20 Address", copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
+            [
+                btn("Approve & Send TxHash", callback_data=f"wd_approve:{wd['id']}", style="success", emoji_key="success"),
+                btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
+            ],
+        ]
+    )
+    for admin_id in config.admin_ids:
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=ticket_text,
+                reply_markup=ticket_kb,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("Could not send payout ticket #%s to admin %s: %s", wd["id"], admin_id, exc)
