@@ -19,6 +19,7 @@ import { BannedScreen } from "./components/BannedScreen";
 import { ForceJoinGate } from "./components/ForceJoinGate";
 import { SplashScreen } from "./components/SplashScreen";
 import { ToastProvider, useToast } from "./components/ToastProvider";
+import { XConnectModal } from "./components/XConnectModal";
 import { HomePage } from "./pages/HomePage";
 import { PayoutPage } from "./pages/PayoutPage";
 import { ProfilePage } from "./pages/ProfilePage";
@@ -35,6 +36,7 @@ function TaskMineApp({ preferences, setPreferences }) {
 
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
+  const [xAccount, setXAccount] = useState(null);
   const [settings, setSettings] = useState(null);
   const [referrals, setReferrals] = useState(null);
   const [recentPayouts, setRecentPayouts] = useState([]);
@@ -51,6 +53,7 @@ function TaskMineApp({ preferences, setPreferences }) {
 
   const [showDuplicateIpNotice, setShowDuplicateIpNotice] = useState(false);
   const [deepLinkTaskId, setDeepLinkTaskId] = useState(null);
+  const [xModalOpen, setXModalOpen] = useState(false);
 
   const [activeTab, setActiveTab] = useState("home");
   const [tasksSubTab, setTasksSubTab] = useState("available");
@@ -113,6 +116,7 @@ function TaskMineApp({ preferences, setPreferences }) {
     ]);
 
     setUser(bootRes.user);
+    setXAccount(bootRes.x_account || null);
     setSettings(bootRes.settings);
     setReferrals(bootRes.referrals);
     setRecentPayouts(bootRes.recent_payouts || []);
@@ -205,12 +209,23 @@ function TaskMineApp({ preferences, setPreferences }) {
     bootApp();
   }, [bootApp]);
 
+  const handleXAccountUpdated = useCallback(
+    (nextXAccount) => {
+      setXAccount(nextXAccount || null);
+      refreshTasks();
+    },
+    [refreshTasks]
+  );
+
   const handleRealtimeEvent = useCallback(
     (msg) => {
       const type = msg?.type;
       const payload = msg?.payload || {};
 
-      if (type === "balance_updated") {
+      if (type === "x_account_updated") {
+        setXAccount(payload);
+        refreshTasks();
+      } else if (type === "balance_updated") {
         setUser((prev) =>
           prev
             ? {
@@ -240,7 +255,10 @@ function TaskMineApp({ preferences, setPreferences }) {
           haptic("light");
           pushToast({
             type: "info",
-            title: "New Task Dropped!",
+            title:
+              payload.platform === "twitter"
+                ? "New X Task Dropped!"
+                : "New Task Dropped!",
             message: payload.title
               ? `${payload.title} (+$${formatUsdt(payload.reward || 0, 4)} USDT)`
               : "A new earning task is now live in the Tasks tab.",
@@ -268,7 +286,6 @@ function TaskMineApp({ preferences, setPreferences }) {
           setPhase("banned");
           return;
         }
-        // Optimistically move penalized task from Monitoring to History
         setTasksData((prev) => {
           const match = prev.monitoring.find(
             (m) => Number(m.task_id) === Number(payload.task_id)
@@ -423,14 +440,23 @@ function TaskMineApp({ preferences, setPreferences }) {
           }
         : prev
     );
+
+    const isInstantSafe =
+      res.monitor?.status === "completed_safe" || Number(claimedTask.stay_hours || 0) <= 0;
+
     setTasksData((prev) => ({
       ...prev,
       available: prev.available.filter((t) => t.id !== claimedTask.id),
-      monitoring: res.monitor
-        ? [res.monitor, ...prev.monitoring]
-        : prev.monitoring,
+      monitoring:
+        !isInstantSafe && res.monitor
+          ? [res.monitor, ...prev.monitoring]
+          : prev.monitoring,
+      history:
+        isInstantSafe && res.monitor
+          ? [res.monitor, ...prev.history]
+          : prev.history,
     }));
-    setTasksSubTab("monitoring");
+    setTasksSubTab(isInstantSafe ? "history" : "monitoring");
   };
 
   const handleDismissDuplicateIp = () => {
@@ -495,128 +521,146 @@ function TaskMineApp({ preferences, setPreferences }) {
   const animationsEnabled = Boolean(preferences.animations);
 
   return (
-    <AppShell
-      activeTab={activeTab}
-      onSelectTab={setActiveTab}
-      balance={user?.balance ?? 0}
-      availableTasksCount={tasksData.available.length}
-      wsStatus={wsStatus}
-      showDuplicateIpNotice={showDuplicateIpNotice}
-      onDismissDuplicateIpNotice={handleDismissDuplicateIp}
-      animationsEnabled={animationsEnabled}
-    >
-      <AnimatePresence mode="wait">
-        {activeTab === "home" && (
-          <motion.div
-            key="tab-home"
-            initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-            animate={{ opacity: 1, x: 0 }}
-            exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-            transition={{ duration: 0.18 }}
-          >
-            <HomePage
-              loading={!user}
-              user={user}
-              settings={settings}
-              referrals={referrals}
-              recentPayouts={recentPayouts}
-              monitoringTasks={tasksData.monitoring}
-              serverOffsetMs={serverOffsetMs}
-              animationsEnabled={animationsEnabled}
-              onNavigateTasks={() => {
-                setTasksSubTab("available");
-                setActiveTab("tasks");
-              }}
-              onNavigateMonitoring={() => {
-                setTasksSubTab("monitoring");
-                setActiveTab("tasks");
-              }}
-              onNavigatePayout={() => setActiveTab("payout")}
-              onToast={pushToast}
-            />
-          </motion.div>
-        )}
+    <>
+      <AppShell
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        balance={user?.balance ?? 0}
+        availableTasksCount={tasksData.available.length}
+        wsStatus={wsStatus}
+        showDuplicateIpNotice={showDuplicateIpNotice}
+        onDismissDuplicateIpNotice={handleDismissDuplicateIp}
+        animationsEnabled={animationsEnabled}
+      >
+        <AnimatePresence mode="wait">
+          {activeTab === "home" && (
+            <motion.div
+              key="tab-home"
+              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
+              animate={{ opacity: 1, x: 0 }}
+              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
+              transition={{ duration: 0.18 }}
+            >
+              <HomePage
+                loading={!user}
+                user={user}
+                settings={settings}
+                referrals={referrals}
+                xAccount={xAccount}
+                recentPayouts={recentPayouts}
+                monitoringTasks={tasksData.monitoring}
+                serverOffsetMs={serverOffsetMs}
+                animationsEnabled={animationsEnabled}
+                onNavigateTasks={() => {
+                  setTasksSubTab("available");
+                  setActiveTab("tasks");
+                }}
+                onNavigateMonitoring={() => {
+                  setTasksSubTab("monitoring");
+                  setActiveTab("tasks");
+                }}
+                onNavigatePayout={() => setActiveTab("payout")}
+                onOpenXConnect={() => setXModalOpen(true)}
+                onToast={pushToast}
+              />
+            </motion.div>
+          )}
 
-        {activeTab === "tasks" && (
-          <motion.div
-            key="tab-tasks"
-            initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-            animate={{ opacity: 1, x: 0 }}
-            exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-            transition={{ duration: 0.18 }}
-          >
-            <TasksPage
-              loading={tasksLoading}
-              subTab={tasksSubTab}
-              onSubTabChange={setTasksSubTab}
-              available={tasksData.available}
-              monitoring={tasksData.monitoring}
-              history={tasksData.history}
-              serverOffsetMs={serverOffsetMs}
-              deepLinkTaskId={deepLinkTaskId}
-              onClearDeepLink={() => setDeepLinkTaskId(null)}
-              onTaskClaimed={handleTaskClaimed}
-              onForceJoinRequired={(missing) => {
-                setMissingChannels(missing);
-                setPhase("force_join");
-              }}
-              onToast={pushToast}
-              animationsEnabled={animationsEnabled}
-            />
-          </motion.div>
-        )}
+          {activeTab === "tasks" && (
+            <motion.div
+              key="tab-tasks"
+              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
+              animate={{ opacity: 1, x: 0 }}
+              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
+              transition={{ duration: 0.18 }}
+            >
+              <TasksPage
+                loading={tasksLoading}
+                subTab={tasksSubTab}
+                onSubTabChange={setTasksSubTab}
+                available={tasksData.available}
+                monitoring={tasksData.monitoring}
+                history={tasksData.history}
+                xAccount={xAccount}
+                serverOffsetMs={serverOffsetMs}
+                deepLinkTaskId={deepLinkTaskId}
+                onClearDeepLink={() => setDeepLinkTaskId(null)}
+                onTaskClaimed={handleTaskClaimed}
+                onForceJoinRequired={(missing) => {
+                  setMissingChannels(missing);
+                  setPhase("force_join");
+                }}
+                onOpenXConnect={() => setXModalOpen(true)}
+                onXAccountUpdated={handleXAccountUpdated}
+                onToast={pushToast}
+                animationsEnabled={animationsEnabled}
+              />
+            </motion.div>
+          )}
 
-        {activeTab === "payout" && (
-          <motion.div
-            key="tab-payout"
-            initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-            animate={{ opacity: 1, x: 0 }}
-            exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-            transition={{ duration: 0.18 }}
-          >
-            <PayoutPage
-              user={user}
-              settings={settings}
-              withdrawals={withdrawals}
-              animationsEnabled={animationsEnabled}
-              onWalletUpdated={(wallet_bep20) =>
-                setUser((prev) => (prev ? { ...prev, wallet_bep20 } : prev))
-              }
-              onWithdrawalCreated={(res) => {
-                setUser((prev) =>
-                  prev ? { ...prev, balance: Number(res.balance) } : prev
-                );
-                if (res.withdrawal) {
-                  setWithdrawals((prev) => [res.withdrawal, ...prev]);
+          {activeTab === "payout" && (
+            <motion.div
+              key="tab-payout"
+              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
+              animate={{ opacity: 1, x: 0 }}
+              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
+              transition={{ duration: 0.18 }}
+            >
+              <PayoutPage
+                user={user}
+                settings={settings}
+                withdrawals={withdrawals}
+                animationsEnabled={animationsEnabled}
+                onWalletUpdated={(wallet_bep20) =>
+                  setUser((prev) => (prev ? { ...prev, wallet_bep20 } : prev))
                 }
-              }}
-              onToast={pushToast}
-            />
-          </motion.div>
-        )}
+                onWithdrawalCreated={(res) => {
+                  setUser((prev) =>
+                    prev ? { ...prev, balance: Number(res.balance) } : prev
+                  );
+                  if (res.withdrawal) {
+                    setWithdrawals((prev) => [res.withdrawal, ...prev]);
+                  }
+                }}
+                onToast={pushToast}
+              />
+            </motion.div>
+          )}
 
-        {activeTab === "profile" && (
-          <motion.div
-            key="tab-profile"
-            initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-            animate={{ opacity: 1, x: 0 }}
-            exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-            transition={{ duration: 0.18 }}
-          >
-            <ProfilePage
-              user={user}
-              settings={settings}
-              referrals={referrals}
-              preferences={preferences}
-              onPreferencesChange={setPreferences}
-              onRecheckForceJoin={handleRecheckForceJoinFromProfile}
-              onToast={pushToast}
-              animationsEnabled={animationsEnabled}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </AppShell>
+          {activeTab === "profile" && (
+            <motion.div
+              key="tab-profile"
+              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
+              animate={{ opacity: 1, x: 0 }}
+              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
+              transition={{ duration: 0.18 }}
+            >
+              <ProfilePage
+                user={user}
+                settings={settings}
+                referrals={referrals}
+                xAccount={xAccount}
+                preferences={preferences}
+                onPreferencesChange={setPreferences}
+                onRecheckForceJoin={handleRecheckForceJoinFromProfile}
+                onOpenXConnect={() => setXModalOpen(true)}
+                onXAccountUpdated={handleXAccountUpdated}
+                onToast={pushToast}
+                animationsEnabled={animationsEnabled}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </AppShell>
+
+      <XConnectModal
+        isOpen={xModalOpen}
+        onClose={() => setXModalOpen(false)}
+        onConnected={handleXAccountUpdated}
+        onToast={pushToast}
+        animationsEnabled={animationsEnabled}
+      />
+    </>
   );
 }
 

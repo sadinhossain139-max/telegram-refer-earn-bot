@@ -29,6 +29,8 @@ import {
   setHapticsEnabled,
 } from "../lib/tg";
 import { formatShortDate, formatUsdt } from "../lib/time";
+import { RollingNumber } from "../components/RollingNumber";
+import { XBrandIcon } from "../components/XConnectModal";
 
 const RULE_BADGES = {
   JOIN_ONLY: "Join Required",
@@ -36,19 +38,50 @@ const RULE_BADGES = {
   BOTH: "Join + 1 Task",
 };
 
+function formatRelativeAgo(iso) {
+  if (!iso) return "Just now";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "Just now";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "Just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+function formatNextSyncRemaining(nextSyncIso) {
+  if (!nextSyncIso) return "Synced recently";
+  const ms = Date.parse(nextSyncIso);
+  if (!Number.isFinite(ms)) return "Synced recently";
+  const remSec = Math.max(0, Math.floor((ms - Date.now()) / 1000));
+  if (remSec <= 0) return "Ready to sync";
+  const days = Math.floor(remSec / 86400);
+  const hours = Math.floor((remSec % 86400) / 3600);
+  if (days > 0) return `Next sync in ${days}d ${hours}h`;
+  const mins = Math.max(1, Math.floor((remSec % 3600) / 60));
+  return hours > 0 ? `Next sync in ${hours}h ${mins}m` : `Next sync in ${mins}m`;
+}
+
 export function ProfilePage({
   user,
   settings,
   referrals,
+  xAccount,
   preferences,
   onPreferencesChange,
   onRecheckForceJoin,
+  onOpenXConnect,
+  onXAccountUpdated,
   onToast,
   animationsEnabled = true,
 }) {
   const [copiedId, setCopiedId] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
   const [recheckingFj, setRecheckingFj] = useState(false);
+  const [syncingX, setSyncingX] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
   const tgUser = getTelegramWebApp()?.initDataUnsafe?.user;
@@ -59,6 +92,7 @@ export function ProfilePage({
   const refReward = Number(settings?.ref_reward || 0.05);
   const refCondition = (settings?.ref_condition || "BOTH").toUpperCase();
   const ruleBadge = RULE_BADGES[refCondition] || RULE_BADGES.BOTH;
+  const xTasksEnabled = settings?.x_tasks_enabled !== false;
 
   const totalInvited = Number(referrals?.total_referrals ?? 0);
   const verifiedRefs = Number(referrals?.credited_referrals ?? 0);
@@ -129,6 +163,33 @@ export function ProfilePage({
     }
   };
 
+  const handleSyncXStats = async () => {
+    if (syncingX) return;
+    setSyncingX(true);
+    haptic("medium");
+    try {
+      const res = await api.syncXAccount();
+      if (res?.ok && res?.x_account) {
+        haptic("success");
+        onXAccountUpdated?.(res.x_account);
+        onToast?.({
+          type: "success",
+          title: "X Profile Synced!",
+          message: `@${res.x_account.x_username} · ${Number(res.x_account.followers_count || 0).toLocaleString()} followers updated.`,
+        });
+      }
+    } catch (err) {
+      haptic("error");
+      onToast?.({
+        type: "error",
+        title: "Sync Unavailable",
+        message: err?.message || "Could not sync X stats right now.",
+      });
+    } finally {
+      setSyncingX(false);
+    }
+  };
+
   const prefRows = [
     {
       key: "haptics",
@@ -174,6 +235,12 @@ export function ProfilePage({
       accent: "text-emerald-300",
     },
   ].filter((item) => Boolean(item.url));
+
+  const canSyncX = Boolean(
+    xAccount &&
+      (xAccount.can_sync_now ||
+        (xAccount.next_sync_at && Date.parse(xAccount.next_sync_at) <= Date.now()))
+  );
 
   return (
     <div className="space-y-4">
@@ -284,6 +351,113 @@ export function ProfilePage({
           </p>
         </div>
       </motion.section>
+
+      {/* 1.5 Connected X (Twitter) Account Card */}
+      {xTasksEnabled && (
+        <section className="tm-card p-4">
+          {!xAccount ? (
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center text-white shrink-0">
+                  <XBrandIcon className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white">
+                    X (Twitter) Account
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-snug">
+                    Connect your X account to unlock Follow, Retweet &amp; Reply USDT tasks.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  haptic("medium");
+                  onOpenXConnect?.();
+                }}
+                className="w-full tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
+              >
+                <XBrandIcon className="w-3.5 h-3.5" />
+                <span>Connect X Account</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center text-white shrink-0">
+                    <XBrandIcon className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold text-white truncate">
+                      @{xAccount.x_username}
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate">
+                      {xAccount.display_name || "Connected X Profile"}
+                    </p>
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>Verified</span>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Followers</p>
+                  <RollingNumber
+                    value={Number(xAccount.followers_count || 0)}
+                    decimals={0}
+                    prefix=""
+                    animate={animationsEnabled}
+                    className="block text-sm font-extrabold text-white mt-0.5"
+                  />
+                </div>
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Account Age</p>
+                  <p className="font-mono text-xs font-extrabold text-gold mt-1">
+                    {Number(xAccount.account_age_days || 0)} Days
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Last Synced</p>
+                  <p className="font-mono text-xs font-bold text-emerald-200 mt-1">
+                    {formatRelativeAgo(xAccount.last_synced_at)}
+                  </p>
+                </div>
+              </div>
+
+              {canSyncX ? (
+                <button
+                  type="button"
+                  disabled={syncingX}
+                  onClick={handleSyncXStats}
+                  className="w-full py-2.5 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/45 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all disabled:opacity-60"
+                >
+                  {syncingX ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Syncing X Stats...</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Sync X Stats</span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="w-full py-2 px-3 rounded-xl bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
+                  {formatNextSyncRemaining(xAccount.next_sync_at)}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 2. Referral Hub */}
       <section className="tm-card p-4 space-y-3.5">

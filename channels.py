@@ -123,15 +123,53 @@ def _build_task_channel_post(
     stay_hours = int(task["stay_hours"])
     max_users = int(task.get("max_users", 0))
     slots = "Unlimited" if max_users == 0 else str(max_users)
+    platform = (task.get("platform") or "telegram").lower()
+    task_type = (task.get("task_type") or "tg_join").lower()
+    min_followers = int(task.get("min_followers") or 0)
+    min_age_days = int(task.get("min_account_age_days") or 0)
+
+    stay_label = "Instant Safe" if stay_hours <= 0 else f"{stay_hours} Hours"
+
+    if platform == "twitter":
+        action_labels = {
+            "x_follow": "Follow Account",
+            "x_retweet": "Retweet Post",
+            "x_reply": "Reply to Post",
+            "x_quote": "Quote Post",
+        }
+        action_label = action_labels.get(task_type, "X Action")
+        req_parts = []
+        if min_followers > 0:
+            req_parts.append(f"{min_followers}+ Followers")
+        if min_age_days > 0:
+            req_parts.append(f"{min_age_days}d+ Age")
+        req_line = (
+            f"\n{e('shield')} <b>Requirements:</b> <b>{', '.join(req_parts)}</b>"
+            if req_parts
+            else ""
+        )
+        details_block = (
+            f"{e('link')} <b>Platform:</b> <b>X (Twitter)</b>\n"
+            f"{e('tasks')} <b>Action:</b> <b>{action_label}</b>\n"
+            f"{e('channel')} <b>Task:</b> {title}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>"
+            f"{req_line}\n"
+            f"{e('clock')} <b>Stay / Hold:</b> <b>{stay_label}</b>\n"
+            f"{e('users')} <b>Slots:</b> <b>{slots}</b>"
+        )
+    else:
+        details_block = (
+            f"{e('channel')} <b>Task:</b> {title}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>\n"
+            f"{e('clock')} <b>Stay Time:</b> <b>{stay_label}</b>\n"
+            f"{e('users')} <b>Slots:</b> <b>{slots}</b>"
+        )
 
     if closed:
         text = (
             f"{e('lock')} <b>TASK COMPLETED / CLOSED</b>\n\n"
             f"<blockquote>"
-            f"{e('channel')} <b>Task:</b> {title}\n"
-            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>\n"
-            f"{e('clock')} <b>Stay Time:</b> <b>{stay_hours} Hours</b>\n"
-            f"{e('users')} <b>Slots:</b> <b>{slots}</b>\n"
+            f"{details_block}\n"
             f"{e('lock')} <b>Status:</b> <b>CLOSED</b>"
             f"</blockquote>\n\n"
             f"All slots for this campaign have been filled or closed. Check the bot for new tasks!"
@@ -153,10 +191,7 @@ def _build_task_channel_post(
     text = (
         f"{e('fire')} <b>NEW TASK AVAILABLE</b> {e('sparkles')}\n\n"
         f"<blockquote>"
-        f"{e('channel')} <b>Task:</b> {title}\n"
-        f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>\n"
-        f"{e('clock')} <b>Stay Time:</b> <b>{stay_hours} Hours</b>\n"
-        f"{e('users')} <b>Slots:</b> <b>{slots}</b>\n"
+        f"{details_block}\n"
         f"{e('live')} <b>Status:</b> <b>ACTIVE</b>"
         f"</blockquote>\n\n"
         f"Tap below to complete this task and earn instant USDT!"

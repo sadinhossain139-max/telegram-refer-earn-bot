@@ -19,6 +19,13 @@ from config import config
 from db import Database
 from emojis import btn, e
 from realtime import publish_global_event, publish_user_event
+from x_service import (
+    X_TASK_TYPE_LABELS,
+    XServiceError,
+    check_x_task_eligibility,
+    ensure_fresh_x_profile,
+    verify_x_task_action,
+)
 
 logger = logging.getLogger(__name__)
 priority_router = Router(name="priority")
@@ -282,28 +289,65 @@ def build_task_card_view(
     title = escape(task["title"])
     reward = Decimal(task["reward"])
     stay_hours = int(task["stay_hours"])
+    platform = (task.get("platform") or "telegram").lower()
+    task_type = (task.get("task_type") or "tg_join").lower()
 
-    text = (
-        f"{e('fire')} <b>Earning Task #{task['id']}</b>\n\n"
-        f"<blockquote>"
-        f"{e('channel')} <b>Channel:</b> {title}\n"
-        f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>\n"
-        f"{e('clock')} <b>Stay Duration:</b> <b>{stay_hours} Hours</b>\n"
-        f"{e('live')} <b>Status:</b> <b>Active</b>"
-        f"</blockquote>\n\n"
-        f"{e('warning')} <b>Rule:</b> Leaving before <b>{stay_hours} hours</b> "
-        f"automatically deducts your reward and adds a warning."
-    )
+    if platform == "twitter":
+        action_label = X_TASK_TYPE_LABELS.get(task_type, "X Action")
+        min_followers = int(task.get("min_followers") or 0)
+        min_age = int(task.get("min_account_age_days") or 0)
+        reqs = []
+        if min_followers > 0:
+            reqs.append(f"{min_followers}+ Followers")
+        if min_age > 0:
+            reqs.append(f"{min_age}d+ Age")
+        req_line = f"\n{e('shield')} <b>Requirements:</b> <b>{', '.join(reqs)}</b>" if reqs else ""
+        stay_line = "Instant Safe" if stay_hours <= 0 else f"{stay_hours} Hours"
+        rule_line = (
+            f"{e('verified')} <b>Instant Safe:</b> Reward is locked immediately after verification."
+            if stay_hours <= 0
+            else f"{e('warning')} <b>Rule:</b> Undoing this action before <b>{stay_hours} hours</b> "
+                 f"deducts your reward and adds a warning."
+        )
+        text = (
+            f"{e('fire')} <b>X (Twitter) Task #{task['id']}</b>\n\n"
+            f"<blockquote>"
+            f"{e('link')} <b>Action:</b> <b>{action_label}</b>\n"
+            f"{e('channel')} <b>Task:</b> {title}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>"
+            f"{req_line}\n"
+            f"{e('clock')} <b>Hold Duration:</b> <b>{stay_line}</b>\n"
+            f"{e('live')} <b>Status:</b> <b>Active</b>"
+            f"</blockquote>\n\n"
+            f"{rule_line}"
+        )
+        open_btn = btn(
+            text="Open on X",
+            url=task["invite_link"],
+            style="primary",
+            emoji_key="link",
+        )
+    else:
+        text = (
+            f"{e('fire')} <b>Earning Task #{task['id']}</b>\n\n"
+            f"<blockquote>"
+            f"{e('channel')} <b>Channel:</b> {title}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>\n"
+            f"{e('clock')} <b>Stay Duration:</b> <b>{stay_hours} Hours</b>\n"
+            f"{e('live')} <b>Status:</b> <b>Active</b>"
+            f"</blockquote>\n\n"
+            f"{e('warning')} <b>Rule:</b> Leaving before <b>{stay_hours} hours</b> "
+            f"automatically deducts your reward and adds a warning."
+        )
+        open_btn = btn(
+            text="Join Channel",
+            url=task["invite_link"],
+            style="primary",
+            emoji_key="channel",
+        )
 
     rows = [
-        [
-            btn(
-                text="Join Channel",
-                url=task["invite_link"],
-                style="primary",
-                emoji_key="channel",
-            ),
-        ],
+        [open_btn],
         [
             btn(
                 text="Done / Verify",
@@ -637,6 +681,9 @@ async def cb_profile(callback: CallbackQuery, db: Database) -> None:
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                btn("X (Twitter) Account", callback_data="profile:x", style="primary", emoji_key="link"),
+            ],
+            [
                 btn(f"Monitored ({len(monitored)})", callback_data="profile:monitored", style="primary", emoji_key="clock"),
                 btn("Wallet", callback_data="menu:wallet", style="success", emoji_key="wallet"),
             ],
@@ -644,6 +691,84 @@ async def cb_profile(callback: CallbackQuery, db: Database) -> None:
         ]
     )
     await safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@user_router.callback_query(F.data == "profile:x")
+async def cb_profile_x(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    x_row = None
+    try:
+        x_row = await db.get_user_x_account(user_id)
+    except Exception as exc:
+        logger.warning("Could not load X account for user %s: %s", user_id, exc)
+
+    base_url = config.webhook_url.rstrip("/")
+    rows = []
+
+    if x_row:
+        username = escape(str(x_row["x_username"]))
+        display_name = escape(str(x_row.get("display_name") or x_row["x_username"]))
+        followers = int(x_row.get("followers_count", 0))
+        following = int(x_row.get("following_count", 0))
+        created_at = x_row.get("account_created_at")
+        age_days = 0
+        if isinstance(created_at, datetime):
+            dt_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+            age_days = max(0, int((datetime.now(timezone.utc) - dt_utc).total_seconds() // 86400))
+        synced_at = x_row.get("last_synced_at")
+        synced_str = (
+            synced_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if isinstance(synced_at, datetime)
+            else "N/A"
+        )
+        text = (
+            f"{e('verified')} <b>X (Twitter) Account Linked</b>\n\n"
+            f"<blockquote>"
+            f"{e('user')} <b>Handle:</b> <code>@{username}</code> ({display_name})\n"
+            f"{e('users')} <b>Followers:</b> <b>{followers:,}</b> | <b>Following:</b> <b>{following:,}</b>\n"
+            f"{e('clock')} <b>Account Age:</b> <b>{age_days} days</b>\n"
+            f"<b>Last Synced:</b> <code>{synced_str}</code>"
+            f"</blockquote>\n\n"
+            "Open the Task Mine Mini App to sync your X stats (once every 7 days) or complete X tasks!"
+        )
+        if base_url.startswith("https://"):
+            rows.append(
+                [
+                    btn(
+                        "Sync / Manage in Mini App",
+                        web_app=WebAppInfo(url=f"{base_url}/app"),
+                        style="success",
+                        emoji_key="rocket",
+                    )
+                ]
+            )
+    else:
+        text = (
+            f"{e('link')} <b>Connect X (Twitter) Account</b>\n\n"
+            f"<blockquote>"
+            "Link your X account using our 1-tap Bio-Code verification in the Task Mine Mini App "
+            "to unlock high-paying X Follow, Retweet, Reply, and Quote tasks!\n\n"
+            f"{e('shield')} <b>Limit:</b> 1 X account per Telegram user (permanently bound by X ID)."
+            f"</blockquote>"
+        )
+        if base_url.startswith("https://"):
+            rows.append(
+                [
+                    btn(
+                        "Connect X in Task Mine App",
+                        web_app=WebAppInfo(url=f"{base_url}/app"),
+                        style="success",
+                        emoji_key="rocket",
+                    )
+                ]
+            )
+
+    rows.append([btn("Back to Profile", callback_data="menu:profile", style="danger", emoji_key="back")])
+    await safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=rows))
     await callback.answer()
 
 
@@ -777,94 +902,142 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
         return
 
     task_id = int(raw_id)
-    task = await db.get_task_by_id(task_id)
-    if not task or not task["is_active"]:
-        await callback.answer("This task is no longer active.", show_alert=True)
-        await _render_tasks_screen(callback, db, bot, page=0)
+    lock_key = f"lock:task:{user_id}:{task_id}"
+    if not await db.acquire_lock(lock_key, ttl=5):
+        await callback.answer("Verification already in progress. Please wait.", show_alert=True)
         return
 
-    if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
-        await callback.answer("This task has reached its maximum participants.", show_alert=True)
-        await _render_tasks_screen(callback, db, bot, page=0)
-        return
-
-    chat_id = parse_chat_id(task["chat_id"])
     try:
-        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-        is_joined = member.status in JOINED_STATUSES
-    except Exception as exc:
-        logger.warning("Failed to verify task %s membership for user %s: %s", task_id, user_id, exc)
-        is_joined = False
+        task = await db.get_task_by_id(task_id)
+        if not task or not task["is_active"]:
+            await callback.answer("This task is no longer active.", show_alert=True)
+            await _render_tasks_screen(callback, db, bot, page=0)
+            return
 
-    if not is_joined:
-        await callback.answer("You have not joined this channel yet!", show_alert=True)
-        return
+        if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
+            await callback.answer("This task has reached its maximum participants.", show_alert=True)
+            await _render_tasks_screen(callback, db, bot, page=0)
+            return
 
-    result = await db.complete_task_atomic(user_id=user_id, task_id=task_id)
-    if not result:
-        await callback.answer("Task already completed or no longer available.", show_alert=True)
-        await _render_tasks_screen(callback, db, bot, page=0)
-        return
+        platform = (task.get("platform") or "telegram").lower()
 
-    # Auto-close Task Channel post if this completion filled the last slot
-    if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
-        await close_task_channel_post(bot, db, result)
+        if platform == "twitter":
+            if (await db.get_setting("x_tasks_enabled", "true")).lower() != "true":
+                await callback.answer("X (Twitter) tasks are currently paused.", show_alert=True)
+                return
+
+            cd_rem = await db.check_and_set_cooldown(f"x:cd:{user_id}:{task_id}", ttl=15)
+            if cd_rem > 0:
+                await callback.answer(
+                    f"Please wait {cd_rem}s before retrying X verification.",
+                    show_alert=True,
+                )
+                return
+
+            x_account = await ensure_fresh_x_profile(db, user_id)
+            elig = check_x_task_eligibility(x_account, task)
+            if not elig["eligible"]:
+                await callback.answer(elig["reasons"][0][:195], show_alert=True)
+                return
+
+            assert x_account is not None
+            try:
+                verified, fail_msg = await verify_x_task_action(x_account, task)
+            except XServiceError as exc:
+                await callback.answer(exc.message[:195], show_alert=True)
+                return
+
+            if not verified:
+                await callback.answer(fail_msg[:195], show_alert=True)
+                return
+        else:
+            chat_id = parse_chat_id(task["chat_id"])
+            try:
+                member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+                is_joined = member.status in JOINED_STATUSES
+            except Exception as exc:
+                logger.warning("Failed to verify task %s membership for user %s: %s", task_id, user_id, exc)
+                is_joined = False
+
+            if not is_joined:
+                await callback.answer("You have not joined this channel yet!", show_alert=True)
+                return
+
+        result = await db.complete_task_atomic(user_id=user_id, task_id=task_id)
+        if not result:
+            await callback.answer("Task already completed or no longer available.", show_alert=True)
+            await _render_tasks_screen(callback, db, bot, page=0)
+            return
+
+        # Auto-close Task Channel post if this completion filled the last slot
+        if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
+            await close_task_channel_post(bot, db, result)
+            try:
+                await publish_global_event(
+                    "task_updated",
+                    {
+                        "action": "closed",
+                        "task_id": task_id,
+                        "title": result["title"],
+                        "is_active": False,
+                    },
+                )
+            except Exception as exc:
+                logger.debug("Could not publish task_updated auto-close event: %s", exc)
+
         try:
-            await publish_global_event(
-                "task_updated",
+            await publish_user_event(
+                user_id,
+                "balance_updated",
                 {
-                    "action": "closed",
+                    "balance": float(result["new_balance"]),
+                    "reason": "task",
+                    "amount": float(result["reward"]),
                     "task_id": task_id,
-                    "title": result["title"],
-                    "is_active": False,
                 },
             )
         except Exception as exc:
-            logger.debug("Could not publish task_updated auto-close event: %s", exc)
+            logger.debug("Could not publish task balance_updated event: %s", exc)
 
-    try:
-        await publish_user_event(
-            user_id,
-            "balance_updated",
-            {
-                "balance": float(result["new_balance"]),
-                "reason": "task",
-                "amount": float(result["reward"]),
-                "task_id": task_id,
-            },
+        await db.try_credit_referral(user_id, bot)
+
+        expires_at: datetime = result["expires_at"]
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        formatted_utc_time = expires_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        title = escape(result["title"])
+        reward = result["reward"]
+        stay_hours = result["stay_hours"]
+
+        if stay_hours <= 0:
+            text = (
+                f"{e('success')} <b>Task Completed!</b> <code>+${reward:.4f} USDT</code> credited.\n\n"
+                f"<blockquote>"
+                f"{e('verified')} <b>Instant Safe:</b> Your reward for <b>{title}</b> is permanently locked!"
+                f"</blockquote>"
+            )
+        else:
+            text = (
+                f"{e('success')} <b>Task Completed!</b> <code>+${reward:.4f} USDT</code> credited.\n\n"
+                f"<blockquote>"
+                f"{e('warning')} <b>IMPORTANT:</b> Do NOT undo/leave <b>{title}</b> before "
+                f"<b>{stay_hours} hours</b> (safe after <code>{formatted_utc_time}</code>). "
+                f"Leaving early will deduct your balance and give you a warning!"
+                f"</blockquote>"
+            )
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Next Task", callback_data="menu:tasks", style="success", emoji_key="rocket")],
+                [
+                    btn("Monitored Tasks", callback_data="profile:monitored", style="primary", emoji_key="clock"),
+                    btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
+                ],
+            ]
         )
-    except Exception as exc:
-        logger.debug("Could not publish task balance_updated event: %s", exc)
-
-    await db.try_credit_referral(user_id, bot)
-
-    expires_at: datetime = result["expires_at"]
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-    formatted_utc_time = expires_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    title = escape(result["title"])
-    reward = result["reward"]
-    stay_hours = result["stay_hours"]
-
-    text = (
-        f"{e('success')} <b>Task Completed!</b> <code>+${reward:.4f} USDT</code> credited.\n\n"
-        f"<blockquote>"
-        f"{e('warning')} <b>IMPORTANT:</b> Do NOT leave <b>{title}</b> before "
-        f"<b>{stay_hours} hours</b> (safe after <code>{formatted_utc_time}</code>). "
-        f"Leaving early will deduct your balance and give you a warning!"
-        f"</blockquote>"
-    )
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [btn("Next Task", callback_data="menu:tasks", style="success", emoji_key="rocket")],
-            [
-                btn("Monitored Tasks", callback_data="profile:monitored", style="primary", emoji_key="clock"),
-                btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
-            ],
-        ]
-    )
-    await safe_edit(callback.message, text, markup)
-    await callback.answer(f"+${reward:.4f} USDT credited!")
+        await safe_edit(callback.message, text, markup)
+        await callback.answer(f"+${reward:.4f} USDT credited!")
+    finally:
+        await db.release_lock(lock_key)
 
 
 # ------------------------------------------------------------------

@@ -1,5 +1,7 @@
 import json
 import logging
+import time
+from datetime import datetime
 from decimal import Decimal
 from html import escape
 from typing import Any, Optional
@@ -19,6 +21,8 @@ IP_SEEN_KEY = "ip:seen"
 IP_RL_PREFIX = "ip:rl:"
 PENDING_TASK_PREFIX = "pending:task:"
 PREFS_PREFIX = "prefs:"
+X_VERIFY_PREFIX = "x:verify:"
+X_RL_PREFIX = "rl:xconnect:"
 CACHE_TTL_SECONDS = 60
 
 DEFAULT_USER_PREFS: dict[str, bool] = {
@@ -37,6 +41,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "task_channel": "",
     "task_channel_enabled": "true",
     "payout_channel_enabled": "true",
+    "x_tasks_enabled": "true",
+    "x_sync_interval_days": "7",
 }
 
 
@@ -51,6 +57,8 @@ class Database:
         self._pending_tasks_fallback: dict[int, int] = {}
         self._locks_fallback: set[str] = set()
         self._prefs_fallback: dict[int, dict[str, bool]] = {}
+        self._x_verify_fallback: dict[int, tuple[dict[str, str], float]] = {}
+        self._x_rl_fallback: dict[int, list[float]] = {}
 
     async def connect(self) -> None:
         if not self._database_url:
@@ -356,14 +364,23 @@ class Database:
     # ------------------------------------------------------------------
     # Tasks & User Tasks (Phase 2)
     # ------------------------------------------------------------------
-    async def get_available_tasks_for_user(self, user_id: int) -> list[dict[str, Any]]:
+    async def get_available_tasks_for_user(
+        self, user_id: int, include_x: bool = True
+    ) -> list[dict[str, Any]]:
         assert self.pool is not None
         rows = await self.pool.fetch(
             """
             SELECT t.id, t.chat_id, t.title, t.invite_link, t.reward,
-                   t.stay_hours, t.max_users, t.current_users, t.is_active
+                   t.stay_hours, t.max_users, t.current_users, t.is_active,
+                   COALESCE(t.platform, 'telegram') AS platform,
+                   COALESCE(t.task_type, 'tg_join') AS task_type,
+                   t.target_x_handle,
+                   t.target_tweet_id,
+                   COALESCE(t.min_followers, 0) AS min_followers,
+                   COALESCE(t.min_account_age_days, 0) AS min_account_age_days
             FROM tasks t
             WHERE t.is_active = TRUE
+              AND ($2::BOOLEAN OR COALESCE(t.platform, 'telegram') = 'telegram')
               AND (t.max_users = 0 OR t.current_users < t.max_users)
               AND NOT EXISTS (
                   SELECT 1 FROM user_tasks ut
@@ -372,6 +389,7 @@ class Database:
             ORDER BY t.id ASC
             """,
             user_id,
+            include_x,
         )
         return [dict(r) for r in rows]
 
@@ -384,7 +402,8 @@ class Database:
         self, user_id: int, task_id: int
     ) -> Optional[dict[str, Any]]:
         """
-        Atomically verify capacity, insert unique user_tasks record with status='monitoring',
+        Atomically verify capacity, insert unique user_tasks record
+        ('completed_safe' if stay_hours == 0 else 'monitoring'),
         increment tasks.current_users, and credit reward to users.balance & total_earned.
         Returns completion details or None if already attempted / full / inactive.
         """
@@ -393,7 +412,14 @@ class Database:
             async with conn.transaction():
                 task = await conn.fetchrow(
                     """
-                    SELECT id, chat_id, title, reward, stay_hours, max_users, current_users, channel_message_id
+                    SELECT id, chat_id, title, reward, stay_hours, max_users, current_users,
+                           channel_message_id,
+                           COALESCE(platform, 'telegram') AS platform,
+                           COALESCE(task_type, 'tg_join') AS task_type,
+                           target_x_handle,
+                           target_tweet_id,
+                           COALESCE(min_followers, 0) AS min_followers,
+                           COALESCE(min_account_age_days, 0) AS min_account_age_days
                     FROM tasks
                     WHERE id = $1 AND is_active = TRUE
                     FOR UPDATE
@@ -405,6 +431,9 @@ class Database:
                 if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
                     return None
 
+                stay_hours = int(task["stay_hours"] or 0)
+                initial_status = "completed_safe" if stay_hours <= 0 else "monitoring"
+
                 ut_row = await conn.fetchrow(
                     """
                     INSERT INTO user_tasks (user_id, task_id, reward_paid, status, joined_at, expires_at)
@@ -412,17 +441,18 @@ class Database:
                         $1,
                         $2,
                         $3,
-                        'monitoring',
+                        $4,
                         NOW(),
-                        NOW() + ($4 * INTERVAL '1 hour')
+                        NOW() + ($5 * INTERVAL '1 hour')
                     )
                     ON CONFLICT (user_id, task_id) DO NOTHING
-                    RETURNING id, joined_at, expires_at, reward_paid
+                    RETURNING id, status, joined_at, expires_at, reward_paid
                     """,
                     user_id,
                     task_id,
                     task["reward"],
-                    task["stay_hours"],
+                    initial_status,
+                    max(0, stay_hours),
                 )
                 if not ut_row:
                     return None
@@ -450,8 +480,15 @@ class Database:
                     "id": task["id"],
                     "task_id": task["id"],
                     "title": task["title"],
+                    "platform": task["platform"],
+                    "task_type": task["task_type"],
+                    "target_x_handle": task["target_x_handle"],
+                    "target_tweet_id": task["target_tweet_id"],
+                    "min_followers": int(task["min_followers"]),
+                    "min_account_age_days": int(task["min_account_age_days"]),
+                    "status": ut_row["status"],
                     "reward": Decimal(task["reward"]),
-                    "stay_hours": int(task["stay_hours"]),
+                    "stay_hours": stay_hours,
                     "max_users": int(task["max_users"]),
                     "current_users": int(new_current),
                     "channel_message_id": task["channel_message_id"],
@@ -465,7 +502,9 @@ class Database:
             """
             SELECT ut.id AS user_task_id, ut.task_id, ut.reward_paid,
                    ut.joined_at, ut.expires_at,
-                   t.title, t.invite_link, t.stay_hours
+                   t.title, t.invite_link, t.stay_hours,
+                   COALESCE(t.platform, 'telegram') AS platform,
+                   COALESCE(t.task_type, 'tg_join') AS task_type
             FROM user_tasks ut
             JOIN tasks t ON t.id = ut.task_id
             WHERE ut.user_id = $1
@@ -522,18 +561,24 @@ class Database:
         return len(rows)
 
     async def finalize_expired_user_tasks_returning(self) -> list[dict[str, Any]]:
+        """Auto-finalize expired Telegram monitoring tasks only (X tasks are verified once at expiry)."""
         assert self.pool is not None
         rows = await self.pool.fetch(
             """
-            UPDATE user_tasks
+            UPDATE user_tasks ut
             SET status = 'completed_safe'
-            WHERE status = 'monitoring' AND expires_at <= NOW()
-            RETURNING id AS user_task_id, user_id, task_id
+            FROM tasks t
+            WHERE ut.task_id = t.id
+              AND ut.status = 'monitoring'
+              AND ut.expires_at <= NOW()
+              AND COALESCE(t.platform, 'telegram') = 'telegram'
+            RETURNING ut.id AS user_task_id, ut.user_id, ut.task_id
             """
         )
         return [dict(r) for r in rows]
 
     async def get_all_monitoring_records(self) -> list[dict[str, Any]]:
+        """Return active Telegram monitoring records for the 10-minute Telegram getChatMember sweeper."""
         assert self.pool is not None
         rows = await self.pool.fetch(
             """
@@ -542,7 +587,33 @@ class Database:
                    t.chat_id, t.title
             FROM user_tasks ut
             JOIN tasks t ON t.id = ut.task_id
-            WHERE ut.status = 'monitoring' AND ut.expires_at > NOW()
+            WHERE ut.status = 'monitoring'
+              AND ut.expires_at > NOW()
+              AND COALESCE(t.platform, 'telegram') = 'telegram'
+            ORDER BY ut.expires_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def get_expired_x_monitoring_records(self) -> list[dict[str, Any]]:
+        """Return expired X (Twitter) monitoring records ready for their single end-of-stay verification."""
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT ut.id AS user_task_id, ut.user_id, ut.task_id,
+                   ut.reward_paid, ut.expires_at,
+                   t.title,
+                   COALESCE(t.task_type, 'x_follow') AS task_type,
+                   t.target_x_handle,
+                   t.target_tweet_id,
+                   ux.x_username,
+                   ux.x_user_id
+            FROM user_tasks ut
+            JOIN tasks t ON t.id = ut.task_id
+            LEFT JOIN user_x_accounts ux ON ux.user_id = ut.user_id
+            WHERE ut.status = 'monitoring'
+              AND ut.expires_at <= NOW()
+              AND COALESCE(t.platform, 'telegram') = 'twitter'
             ORDER BY ut.expires_at ASC
             """
         )
@@ -810,12 +881,22 @@ class Database:
         reward: Decimal,
         stay_hours: int,
         max_users: int,
+        platform: str = "telegram",
+        task_type: str = "tg_join",
+        target_x_handle: Optional[str] = None,
+        target_tweet_id: Optional[str] = None,
+        min_followers: int = 0,
+        min_account_age_days: int = 0,
     ) -> dict[str, Any]:
         assert self.pool is not None
         row = await self.pool.fetchrow(
             """
-            INSERT INTO tasks (chat_id, title, invite_link, reward, stay_hours, max_users, is_active)
-            VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+            INSERT INTO tasks (
+                chat_id, title, invite_link, reward, stay_hours, max_users, is_active,
+                platform, task_type, target_x_handle, target_tweet_id,
+                min_followers, min_account_age_days
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9, $10, $11, $12)
             RETURNING *
             """,
             chat_id,
@@ -824,6 +905,12 @@ class Database:
             reward,
             stay_hours,
             max_users,
+            platform,
+            task_type,
+            target_x_handle,
+            target_tweet_id,
+            int(min_followers),
+            int(min_account_age_days),
         )
         return dict(row)
 
@@ -1073,7 +1160,9 @@ class Database:
             """
             SELECT ut.id AS user_task_id, ut.task_id, ut.reward_paid,
                    ut.status, ut.joined_at, ut.expires_at,
-                   t.title, t.invite_link, t.stay_hours
+                   t.title, t.invite_link, t.stay_hours,
+                   COALESCE(t.platform, 'telegram') AS platform,
+                   COALESCE(t.task_type, 'tg_join') AS task_type
             FROM user_tasks ut
             JOIN tasks t ON t.id = ut.task_id
             WHERE ut.user_id = $1
@@ -1141,4 +1230,211 @@ class Database:
                 logger.debug("Redis set_user_preferences(%s) failed: %s", user_id, exc)
         self._prefs_fallback[user_id] = dict(current)
         return current
+
+    # ------------------------------------------------------------------
+    # X (Twitter) Accounts & Verification Helpers (Phase X-1)
+    # ------------------------------------------------------------------
+    async def get_user_x_account(self, user_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM user_x_accounts WHERE user_id = $1",
+            user_id,
+        )
+        return dict(row) if row else None
+
+    async def get_x_account_owner(self, x_user_id: str) -> Optional[int]:
+        """Return the Telegram user_id that currently owns x_user_id, or None."""
+        assert self.pool is not None
+        owner = await self.pool.fetchval(
+            "SELECT user_id FROM user_x_accounts WHERE x_user_id = $1",
+            str(x_user_id),
+        )
+        return int(owner) if owner is not None else None
+
+    async def upsert_user_x_account(
+        self,
+        user_id: int,
+        x_user_id: str,
+        x_username: str,
+        display_name: Optional[str],
+        followers_count: int,
+        following_count: int,
+        account_created_at: Optional[datetime],
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO user_x_accounts (
+                user_id, x_user_id, x_username, display_name,
+                followers_count, following_count, account_created_at,
+                verified_at, last_synced_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+            ON CONFLICT (user_id) DO UPDATE
+                SET x_user_id = EXCLUDED.x_user_id,
+                    x_username = EXCLUDED.x_username,
+                    display_name = EXCLUDED.display_name,
+                    followers_count = EXCLUDED.followers_count,
+                    following_count = EXCLUDED.following_count,
+                    account_created_at = COALESCE(EXCLUDED.account_created_at, user_x_accounts.account_created_at),
+                    verified_at = NOW(),
+                    last_synced_at = NOW()
+            RETURNING *
+            """,
+            user_id,
+            str(x_user_id),
+            x_username.lower(),
+            display_name,
+            int(followers_count),
+            int(following_count),
+            account_created_at,
+        )
+        return dict(row)
+
+    async def update_user_x_sync(
+        self,
+        user_id: int,
+        x_username: str,
+        display_name: Optional[str],
+        followers_count: int,
+        following_count: int,
+        account_created_at: Optional[datetime] = None,
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE user_x_accounts
+            SET x_username = $2,
+                display_name = $3,
+                followers_count = $4,
+                following_count = $5,
+                account_created_at = COALESCE($6, account_created_at),
+                last_synced_at = NOW()
+            WHERE user_id = $1
+            RETURNING *
+            """,
+            user_id,
+            x_username.lower(),
+            display_name,
+            int(followers_count),
+            int(following_count),
+            account_created_at,
+        )
+        return dict(row) if row else None
+
+    async def set_x_verify_pending(
+        self, user_id: int, username: str, code: str, ttl: int = 900
+    ) -> None:
+        payload = {"username": username.lower(), "code": code}
+        if self.redis:
+            try:
+                await self.redis.setex(
+                    f"{X_VERIFY_PREFIX}{user_id}",
+                    ttl,
+                    json.dumps(payload),
+                )
+                return
+            except Exception as exc:
+                logger.debug("Redis set_x_verify_pending(%s) failed: %s", user_id, exc)
+        self._x_verify_fallback[user_id] = (payload, time.time() + ttl)
+
+    async def get_x_verify_pending(self, user_id: int) -> Optional[dict[str, str]]:
+        if self.redis:
+            try:
+                raw = await self.redis.get(f"{X_VERIFY_PREFIX}{user_id}")
+                if raw:
+                    data = json.loads(raw)
+                    if isinstance(data, dict) and data.get("username") and data.get("code"):
+                        return {
+                            "username": str(data["username"]),
+                            "code": str(data["code"]),
+                        }
+                return None
+            except Exception as exc:
+                logger.debug("Redis get_x_verify_pending(%s) failed: %s", user_id, exc)
+        entry = self._x_verify_fallback.get(user_id)
+        if not entry:
+            return None
+        payload, exp = entry
+        if time.time() > exp:
+            self._x_verify_fallback.pop(user_id, None)
+            return None
+        return payload
+
+    async def delete_x_verify_pending(self, user_id: int) -> None:
+        if self.redis:
+            try:
+                await self.redis.delete(f"{X_VERIFY_PREFIX}{user_id}")
+            except Exception:
+                pass
+        self._x_verify_fallback.pop(user_id, None)
+
+    async def check_x_connect_rate_limit(
+        self, user_id: int, max_requests: int = 5, window_seconds: int = 600
+    ) -> bool:
+        """Allow at most `max_requests` X connect start calls per `window_seconds` per user."""
+        if self.redis:
+            try:
+                key = f"{X_RL_PREFIX}{user_id}"
+                count = await self.redis.incr(key)
+                if count == 1:
+                    await self.redis.expire(key, window_seconds)
+                return int(count) <= max_requests
+            except Exception as exc:
+                logger.debug("Redis check_x_connect_rate_limit(%s) failed: %s", user_id, exc)
+
+        now = time.time()
+        cutoff = now - window_seconds
+        timestamps = [ts for ts in self._x_rl_fallback.get(user_id, []) if ts > cutoff]
+        if len(timestamps) >= max_requests:
+            self._x_rl_fallback[user_id] = timestamps
+            return False
+        timestamps.append(now)
+        self._x_rl_fallback[user_id] = timestamps
+        return True
+
+    async def get_stale_x_accounts(
+        self, interval_days: int = 7, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Return up to `limit` X accounts whose last_synced_at is older than `interval_days`."""
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id, x_user_id, x_username, last_synced_at
+            FROM user_x_accounts
+            WHERE last_synced_at <= NOW() - ($1 * INTERVAL '1 day')
+            ORDER BY last_synced_at ASC
+            LIMIT $2
+            """,
+            max(1, int(interval_days)),
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def check_and_set_cooldown(self, key: str, ttl: int = 15) -> int:
+        """
+        Enforce a per-key cooldown (`SET key 1 NX EX ttl`).
+        Returns 0 if acquired cleanly, or remaining cooldown seconds (>0) if active.
+        """
+        if self.redis:
+            try:
+                acquired = await self.redis.set(key, "1", nx=True, ex=ttl)
+                if acquired:
+                    return 0
+                rem = await self.redis.ttl(key)
+                return max(1, int(rem)) if rem and rem > 0 else ttl
+            except Exception as exc:
+                logger.debug("Redis check_and_set_cooldown(%s) failed: %s", key, exc)
+
+        # In-memory fallback
+        now = time.time()
+        if not hasattr(self, "_cooldowns_fallback"):
+            self._cooldowns_fallback: dict[str, float] = {}
+        exp = self._cooldowns_fallback.get(key, 0.0)
+        if exp > now:
+            return max(1, int(exp - now))
+        self._cooldowns_fallback[key] = now + ttl
+        return 0
+
+
 

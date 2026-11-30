@@ -28,6 +28,12 @@ from config import config
 from db import Database
 from emojis import btn, e
 from realtime import publish_global_event, publish_user_event
+from x_service import (
+    X_TASK_TYPE_LABELS,
+    XServiceError,
+    extract_tweet_id,
+    extract_x_handle,
+)
 
 logger = logging.getLogger(__name__)
 admin_router = Router(name="admin")
@@ -61,6 +67,13 @@ class AdminStates(StatesGroup):
     task_reward = State()
     task_stay_hours = State()
     task_max_users = State()
+    x_task_target = State()
+    x_task_title = State()
+    x_task_reward = State()
+    x_task_min_followers = State()
+    x_task_min_age = State()
+    x_task_stay_hours = State()
+    x_task_max_users = State()
     edit_setting = State()
     edit_channel = State()
     user_lookup = State()
@@ -872,17 +885,424 @@ async def cb_admin_task_del(callback: CallbackQuery, db: Database, bot: Bot) -> 
 
 @admin_router.callback_query(F.data == "admin:task:add")
 async def cb_admin_task_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('rocket')} <b>Add New Task — Select Platform</b>\n\n"
+            "<blockquote>Choose whether to create a <b>Telegram Channel Task</b> "
+            "or an <b>X (Twitter) Task</b>:</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        btn(
+                            "Telegram Channel Task",
+                            callback_data="admin:task:add:tg",
+                            style="primary",
+                            emoji_key="channel",
+                        )
+                    ],
+                    [
+                        btn(
+                            "X (Twitter) Task",
+                            callback_data="admin:task:add:x",
+                            style="success",
+                            emoji_key="link",
+                        )
+                    ],
+                    [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:task:add:tg")
+async def cb_admin_task_add_tg(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AdminStates.task_chat_id)
     if callback.message:
         await _safe_edit(
             callback.message,
-            f"{e('rocket')} <b>Add New Task (Step 1/6)</b>\n\n"
+            f"{e('rocket')} <b>Add Telegram Task (Step 1/6)</b>\n\n"
             "<blockquote>Forward a message from the target channel OR send its "
             "<b>Channel ID / @username</b>.\n"
             "The bot must be an Administrator so real-time leave monitoring works.</blockquote>",
-            _cancel_kb("admin:tasks"),
+            _cancel_kb(),
         )
     await callback.answer()
+
+
+# ------------------------------------------------------------------
+# X (Twitter) Task Creation FSM (Phase X-2)
+# ------------------------------------------------------------------
+def _x_followers_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0 (Any)", callback_data="admin:xtask:followers:0", style="primary"),
+                btn("10+", callback_data="admin:xtask:followers:10", style="primary"),
+                btn("50+", callback_data="admin:xtask:followers:50", style="primary"),
+                btn("100+", callback_data="admin:xtask:followers:100", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+def _x_age_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0d (Any)", callback_data="admin:xtask:age:0", style="primary"),
+                btn("7d+", callback_data="admin:xtask:age:7", style="primary"),
+                btn("30d+", callback_data="admin:xtask:age:30", style="primary"),
+                btn("90d+", callback_data="admin:xtask:age:90", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+def _x_stay_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0h (Instant)", callback_data="admin:xtask:stay:0", style="success"),
+                btn("24h", callback_data="admin:xtask:stay:24", style="primary"),
+                btn("72h", callback_data="admin:xtask:stay:72", style="primary"),
+                btn("168h (7d)", callback_data="admin:xtask:stay:168", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+@admin_router.callback_query(F.data == "admin:task:add:x")
+async def cb_admin_task_add_x(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('link')} <b>Add X (Twitter) Task (Step 1/8)</b>\n\n"
+            "<blockquote>Select the required <b>X Action Type</b>:</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        btn("Follow Account", callback_data="admin:xtask:type:x_follow", style="success", emoji_key="user"),
+                        btn("Retweet Post", callback_data="admin:xtask:type:x_retweet", style="primary", emoji_key="share"),
+                    ],
+                    [
+                        btn("Reply to Post", callback_data="admin:xtask:type:x_reply", style="primary", emoji_key="megaphone"),
+                        btn("Quote Post", callback_data="admin:xtask:type:x_quote", style="primary", emoji_key="sparkles"),
+                    ],
+                    [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:xtask:type:"))
+async def cb_admin_xtask_type(callback: CallbackQuery, state: FSMContext) -> None:
+    task_type = callback.data.split(":")[-1]
+    if task_type not in X_TASK_TYPE_LABELS:
+        await callback.answer("Invalid X action type.", show_alert=True)
+        return
+
+    await state.update_data(x_task_type=task_type)
+    await state.set_state(AdminStates.x_task_target)
+
+    if task_type == "x_follow":
+        prompt = (
+            f"{e('link')} <b>Add X Task — {X_TASK_TYPE_LABELS[task_type]} (Step 2/8)</b>\n\n"
+            "<blockquote>Send the target X <b>@username</b> or profile URL "
+            "(e.g. <code>@ProjectX</code> or <code>https://x.com/ProjectX</code>):</blockquote>"
+        )
+    else:
+        prompt = (
+            f"{e('link')} <b>Add X Task — {X_TASK_TYPE_LABELS[task_type]} (Step 2/8)</b>\n\n"
+            "<blockquote>Send the full <b>X / Twitter Post URL</b> "
+            "(e.g. <code>https://x.com/user/status/1234567890123456789</code>):</blockquote>"
+        )
+
+    if callback.message:
+        await _safe_edit(callback.message, prompt, _cancel_kb())
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.x_task_target)
+async def msg_x_task_target(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    task_type = data.get("x_task_type", "x_follow")
+    raw = (message.text or "").strip()
+
+    if task_type == "x_follow":
+        try:
+            handle = extract_x_handle(raw)
+        except XServiceError:
+            await message.answer(
+                f"{e('error')} <b>Invalid X Handle</b>\n"
+                "Send a valid <code>@username</code> or <code>https://x.com/handle</code>.",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        invite_link = f"https://x.com/{handle}"
+        default_title = f"Follow @{handle}"
+        await state.update_data(
+            x_target_handle=handle,
+            x_target_tweet_id=None,
+            x_invite_link=invite_link,
+            x_default_title=default_title,
+        )
+    else:
+        tweet_id = extract_tweet_id(raw)
+        if not tweet_id:
+            await message.answer(
+                f"{e('error')} <b>Invalid X Post URL</b>\n"
+                "Please send a valid post URL matching <code>https://x.com/user/status/123456...</code>",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        default_title = f"{X_TASK_TYPE_LABELS.get(task_type, 'X Task')} #{tweet_id[-4:]}"
+        await state.update_data(
+            x_target_handle=None,
+            x_target_tweet_id=tweet_id,
+            x_invite_link=raw,
+            x_default_title=default_title,
+        )
+
+    await state.set_state(AdminStates.x_task_title)
+    await message.answer(
+        f"{e('success')} Target saved!\n\n"
+        f"<b>Step 3/8:</b> Enter the <b>Task Title</b> "
+        f"(or send <code>.</code> to use <b>{escape(default_title)}</b>):",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.x_task_title)
+async def msg_x_task_title(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    raw = (message.text or "").strip()
+    title = data.get("x_default_title", "") if raw == "." else raw
+    if not title:
+        await message.answer("Title cannot be empty.", reply_markup=_cancel_kb())
+        return
+    await state.update_data(x_title=title)
+    await state.set_state(AdminStates.x_task_reward)
+    await message.answer(
+        "<b>Step 4/8:</b> Enter the <b>Reward in USDT</b> (e.g. <code>0.05</code>):",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.x_task_reward)
+async def msg_x_task_reward(message: Message, state: FSMContext) -> None:
+    try:
+        reward = Decimal((message.text or "").strip())
+        if reward <= 0:
+            raise InvalidOperation
+    except InvalidOperation:
+        await message.answer(
+            "Please enter a positive decimal number (e.g. <code>0.05</code>).",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    await state.update_data(x_reward=str(reward))
+    await state.set_state(AdminStates.x_task_min_followers)
+    await message.answer(
+        "<b>Step 5/8:</b> Select or type <b>Minimum X Followers Required</b> (<code>0</code> for any):",
+        reply_markup=_x_followers_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.x_task_min_followers, F.data.startswith("admin:xtask:followers:")
+)
+async def cb_x_task_min_followers(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(x_min_followers=val)
+    await state.set_state(AdminStates.x_task_min_age)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('success')} Min Followers: <b>{val}</b>\n\n"
+            "<b>Step 6/8:</b> Select or type <b>Minimum X Account Age (Days)</b> (<code>0</code> for any):",
+            _x_age_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.x_task_min_followers)
+async def msg_x_task_min_followers(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Please enter a non-negative integer (e.g. <code>0</code>, <code>25</code>, <code>100</code>).",
+            reply_markup=_x_followers_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(x_min_followers=val)
+    await state.set_state(AdminStates.x_task_min_age)
+    await message.answer(
+        f"{e('success')} Min Followers: <b>{val}</b>\n\n"
+        "<b>Step 6/8:</b> Select or type <b>Minimum X Account Age (Days)</b> (<code>0</code> for any):",
+        reply_markup=_x_age_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.x_task_min_age, F.data.startswith("admin:xtask:age:")
+)
+async def cb_x_task_min_age(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(x_min_age=val)
+    await state.set_state(AdminStates.x_task_stay_hours)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('success')} Min Account Age: <b>{val} days</b>\n\n"
+            "<b>Step 7/8:</b> Select or type <b>Stay / Hold Hours</b> "
+            "(<code>0</code> = Instant Safe, or <code>24</code>–<code>180</code> for hold check):",
+            _x_stay_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.x_task_min_age)
+async def msg_x_task_min_age(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Please enter a non-negative integer in days (e.g. <code>0</code>, <code>7</code>, <code>30</code>).",
+            reply_markup=_x_age_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(x_min_age=val)
+    await state.set_state(AdminStates.x_task_stay_hours)
+    await message.answer(
+        f"{e('success')} Min Account Age: <b>{val} days</b>\n\n"
+        "<b>Step 7/8:</b> Select or type <b>Stay / Hold Hours</b> "
+        "(<code>0</code> = Instant Safe, or <code>24</code>–<code>180</code> for hold check):",
+        reply_markup=_x_stay_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.x_task_stay_hours, F.data.startswith("admin:xtask:stay:")
+)
+async def cb_x_task_stay_hours(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(x_stay_hours=val)
+    await state.set_state(AdminStates.x_task_max_users)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('success')} Hold Duration: <b>{'Instant Safe' if val == 0 else f'{val}h'}</b>\n\n"
+            "<b>Step 8/8:</b> Enter <b>Max Users</b> (enter <code>0</code> for unlimited):",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.x_task_stay_hours)
+async def msg_x_task_stay_hours(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) > 720:
+        await message.answer(
+            "Please enter an integer between <code>0</code> (instant safe) and <code>720</code>.",
+            reply_markup=_x_stay_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(x_stay_hours=val)
+    await state.set_state(AdminStates.x_task_max_users)
+    await message.answer(
+        f"{e('success')} Hold Duration: <b>{'Instant Safe' if val == 0 else f'{val}h'}</b>\n\n"
+        "<b>Step 8/8:</b> Enter <b>Max Users</b> (enter <code>0</code> for unlimited):",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.x_task_max_users)
+async def msg_x_task_max_users(
+    message: Message, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Please enter a non-negative integer (<code>0</code> for unlimited).",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    task_type = data.get("x_task_type", "x_follow")
+    target_handle = data.get("x_target_handle")
+    target_tweet_id = data.get("x_target_tweet_id")
+    synthetic_chat_id = f"x:{target_handle or target_tweet_id or 'task'}"
+
+    task = await db.add_task(
+        chat_id=synthetic_chat_id,
+        title=data["x_title"],
+        invite_link=data["x_invite_link"],
+        reward=Decimal(data["x_reward"]),
+        stay_hours=int(data.get("x_stay_hours", 0)),
+        max_users=int(raw),
+        platform="twitter",
+        task_type=task_type,
+        target_x_handle=target_handle,
+        target_tweet_id=target_tweet_id,
+        min_followers=int(data.get("x_min_followers", 0)),
+        min_account_age_days=int(data.get("x_min_age", 0)),
+    )
+    await state.clear()
+
+    posted_msg_id = await post_new_task_to_channel(bot, db, task)
+    try:
+        await publish_global_event(
+            "task_updated",
+            {
+                "action": "created",
+                "task_id": task["id"],
+                "platform": "twitter",
+                "task_type": task_type,
+                "title": task["title"],
+                "reward": float(Decimal(task["reward"])),
+                "stay_hours": int(task["stay_hours"]),
+                "max_users": int(task["max_users"]),
+                "is_active": bool(task["is_active"]),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish X task_updated create event: %s", exc)
+
+    ch_note = f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!" if posted_msg_id else ""
+    cap = "Unlimited" if task["max_users"] == 0 else str(task["max_users"])
+    stay_label = "Instant Safe" if int(task["stay_hours"]) <= 0 else f"{task['stay_hours']}h"
+
+    await message.answer(
+        f"{e('success')} <b>X Task #{task['id']} Created!</b>\n\n"
+        f"<blockquote>"
+        f"{e('link')} <b>Platform:</b> <b>X (Twitter) — {X_TASK_TYPE_LABELS.get(task_type, task_type)}</b>\n"
+        f"<b>Title:</b> {escape(task['title'])}\n"
+        f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
+        f"{e('shield')} <b>Min Followers:</b> <b>{task['min_followers']}</b> | <b>Min Age:</b> <b>{task['min_account_age_days']}d</b>\n"
+        f"{e('clock')} <b>Hold:</b> <b>{stay_label}</b> | <b>Cap:</b> <b>{cap}</b>"
+        f"{ch_note}"
+        f"</blockquote>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    btn("Manage Tasks", callback_data="admin:tasks", style="primary", emoji_key="tasks"),
+                    btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
+                ]
+            ]
+        ),
+    )
 
 
 @admin_router.message(AdminStates.task_chat_id)
@@ -1065,6 +1485,7 @@ async def _render_settings(message: Message, db: Database) -> None:
     s = await db.get_all_settings()
     cond = s.get("ref_condition", "BOTH").upper()
     ip_on = s.get("ip_verify_enabled", "true").lower() == "true"
+    x_on = s.get("x_tasks_enabled", "true").lower() == "true"
     task_ch = s.get("task_channel", "").strip() or "Not set"
     payout_ch = s.get("payout_channel_id", "").strip() or "Not set"
 
@@ -1076,6 +1497,8 @@ async def _render_settings(message: Message, db: Database) -> None:
         f"{e('withdraw')} <b>Min Withdrawal:</b> <code>${Decimal(s.get('min_withdraw', '1.00')):.2f} USDT</code>\n"
         f"{e('warning')} <b>Max Warnings (Ban):</b> <b>{s.get('max_warnings_ban', '3')}</b>\n"
         f"{e('shield')} <b>IP Verification:</b> <b>{'ON' if ip_on else 'OFF'}</b>\n"
+        f"{e('link')} <b>X (Twitter) Tasks:</b> <b>{'ON' if x_on else 'OFF'}</b> "
+        f"(Provider: <code>{escape(config.x_provider)}</code>)\n"
         f"{e('channel')} <b>Task Channel:</b> <code>{escape(task_ch)}</code>\n"
         f"{e('trophy')} <b>Payout Channel:</b> <code>{escape(payout_ch)}</code>"
         f"</blockquote>\n\n"
@@ -1095,6 +1518,12 @@ async def _render_settings(message: Message, db: Database) -> None:
                     callback_data="admin:toggle_ip_verify",
                     style="success" if ip_on else "danger",
                     emoji_key="shield",
+                ),
+                btn(
+                    f"X Tasks: {'ON' if x_on else 'OFF'}",
+                    callback_data="admin:toggle_x_tasks",
+                    style="success" if x_on else "danger",
+                    emoji_key="link",
                 ),
             ],
             [
@@ -1297,6 +1726,20 @@ async def cb_admin_toggle_ip_verify(callback: CallbackQuery, db: Database) -> No
     if callback.message:
         await _render_settings(callback.message, db)
     await callback.answer(f"IP Verification turned {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data == "admin:toggle_x_tasks")
+async def cb_admin_toggle_x_tasks(callback: CallbackQuery, db: Database) -> None:
+    current = (await db.get_setting("x_tasks_enabled", "true")).lower() == "true"
+    new_val = "false" if current else "true"
+    await db.set_setting("x_tasks_enabled", new_val)
+    try:
+        await publish_global_event("task_updated", {"action": "updated", "x_tasks_enabled": new_val == "true"})
+    except Exception:
+        pass
+    if callback.message:
+        await _render_settings(callback.message, db)
+    await callback.answer(f"X (Twitter) Tasks turned {'ON' if new_val == 'true' else 'OFF'}.")
 
 
 @admin_router.callback_query(F.data.startswith("admin:setcond:"))

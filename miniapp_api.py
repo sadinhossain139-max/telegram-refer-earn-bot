@@ -33,6 +33,16 @@ from realtime import (
     user_channel,
 )
 from verify_web import extract_client_ip, validate_telegram_init_data
+from x_service import (
+    XServiceError,
+    check_x_task_eligibility,
+    ensure_fresh_x_profile,
+    serialize_x_account,
+    start_x_connect,
+    sync_x_account,
+    verify_x_connect,
+    verify_x_task_action,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +151,9 @@ def _serialize_channel(ch: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _serialize_available_task(t: dict[str, Any]) -> dict[str, Any]:
+def _serialize_available_task(
+    t: dict[str, Any], eligibility: Optional[dict[str, Any]] = None
+) -> dict[str, Any]:
     return {
         "id": int(t["id"]),
         "chat_id": t["chat_id"],
@@ -152,6 +164,13 @@ def _serialize_available_task(t: dict[str, Any]) -> dict[str, Any]:
         "max_users": int(t["max_users"]),
         "current_users": int(t["current_users"]),
         "is_active": bool(t["is_active"]),
+        "platform": (t.get("platform") or "telegram").lower(),
+        "task_type": (t.get("task_type") or "tg_join").lower(),
+        "target_x_handle": t.get("target_x_handle"),
+        "target_tweet_id": t.get("target_tweet_id"),
+        "min_followers": int(t.get("min_followers") or 0),
+        "min_account_age_days": int(t.get("min_account_age_days") or 0),
+        "eligibility": eligibility if eligibility is not None else {"eligible": True, "reasons": []},
     }
 
 
@@ -163,6 +182,8 @@ def _serialize_monitored_task(item: dict[str, Any]) -> dict[str, Any]:
         "invite_link": item.get("invite_link"),
         "reward_paid": float(Decimal(item["reward_paid"])),
         "stay_hours": int(item["stay_hours"]),
+        "platform": (item.get("platform") or "telegram").lower(),
+        "task_type": (item.get("task_type") or "tg_join").lower(),
         "status": item.get("status", "monitoring"),
         "joined_at": _iso_utc(item.get("joined_at")),
         "expires_at": _iso_utc(item.get("expires_at")),
@@ -219,6 +240,10 @@ class PreferencesRequest(BaseModel):
     toasts: Optional[bool] = None
 
 
+class XConnectStartRequest(BaseModel):
+    username: str
+
+
 # ------------------------------------------------------------------
 # Router Factory
 # ------------------------------------------------------------------
@@ -245,12 +270,18 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         task_ch_url = await resolve_channel_url(bot, settings.get("task_channel", ""))
         payout_ch_url = await resolve_channel_url(bot, settings.get("payout_channel_id", ""))
         bot_username = await _get_bot_username()
+        try:
+            x_sync_days = max(1, int(settings.get("x_sync_interval_days", "7")))
+        except (TypeError, ValueError):
+            x_sync_days = 7
         return {
             "ref_reward": float(Decimal(settings.get("ref_reward", "0.05"))),
             "ref_condition": settings.get("ref_condition", "BOTH").upper(),
             "min_withdraw": float(Decimal(settings.get("min_withdraw", "1.00"))),
             "max_warnings_ban": int(settings.get("max_warnings_ban", "3")),
             "ip_verify_enabled": settings.get("ip_verify_enabled", "true").lower() == "true",
+            "x_tasks_enabled": settings.get("x_tasks_enabled", "true").lower() == "true",
+            "x_sync_interval_days": x_sync_days,
             "task_channel_url": task_ch_url,
             "payout_channel_url": payout_ch_url,
             "bot_username": bot_username,
@@ -365,12 +396,27 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
 
-        ref_stats, recent_refs, public_settings, force_join, recent_payouts = await asyncio.gather(
+        async def _safe_get_x_account() -> Optional[dict[str, Any]]:
+            try:
+                return await db.get_user_x_account(user_id)
+            except Exception as exc:
+                logger.warning("Could not fetch user_x_accounts for %s: %s", user_id, exc)
+                return None
+
+        (
+            ref_stats,
+            recent_refs,
+            public_settings,
+            force_join,
+            recent_payouts,
+            x_account_row,
+        ) = await asyncio.gather(
             db.get_referral_stats(user_id),
             db.get_recent_referrals(user_id, limit=20),
             _build_public_settings(),
             _check_force_join(user_id),
             db.get_recent_approved_payouts(limit=10),
+            _safe_get_x_account(),
         )
 
         bot_username = public_settings.get("bot_username", "")
@@ -403,11 +449,17 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             for p in recent_payouts
         ]
 
+        x_account = serialize_x_account(
+            x_account_row,
+            sync_interval_days=int(public_settings.get("x_sync_interval_days", 7)),
+        )
+
         return {
             "user": _serialize_user(user),
             "balance": float(Decimal(user["balance"])),
             "warnings": int(user.get("warnings_count", 0)),
             "wallet_bep20": user.get("wallet_bep20"),
+            "x_account": x_account,
             "referrals": {
                 "total_referrals": ref_stats["total_referrals"],
                 "credited_referrals": ref_stats["credited_referrals"],
@@ -445,13 +497,27 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
-        available, monitoring, history = await asyncio.gather(
-            db.get_available_tasks_for_user(user_id),
+        x_enabled = (await db.get_setting("x_tasks_enabled", "true")).lower() == "true"
+
+        async def _safe_get_x_account() -> Optional[dict[str, Any]]:
+            try:
+                return await db.get_user_x_account(user_id)
+            except Exception:
+                return None
+
+        available, monitoring, history, x_account = await asyncio.gather(
+            db.get_available_tasks_for_user(user_id, include_x=x_enabled),
             db.get_active_monitored_tasks(user_id),
             db.get_user_task_history(user_id, limit=50),
+            _safe_get_x_account(),
         )
         return {
-            "available": [_serialize_available_task(t) for t in available],
+            "available": [
+                _serialize_available_task(
+                    t, eligibility=check_x_task_eligibility(x_account, t)
+                )
+                for t in available
+            ],
             "monitoring": [_serialize_monitored_task(m) for m in monitoring],
             "history": [_serialize_monitored_task(h) for h in history],
             "server_now": _server_now_iso(),
@@ -508,28 +574,79 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     content={"joined": False, "message": "This task has reached its maximum participants."},
                 )
 
-            # 3. Live Telegram membership check
-            chat_id = parse_chat_id(task["chat_id"])
-            try:
-                member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-                is_joined = member.status in JOINED_STATUSES or (
-                    member.status == ChatMemberStatus.RESTRICTED
-                    and getattr(member, "is_member", False)
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Mini App task %s membership check failed for user %s: %s",
-                    task_id,
-                    user_id,
-                    exc,
-                )
-                is_joined = False
+            platform = (task.get("platform") or "telegram").lower()
 
-            if not is_joined:
-                return JSONResponse(
-                    status_code=400,
-                    content={"joined": False, "message": "Please join the channel first!"},
+            # 3. Platform-specific live verification
+            if platform == "twitter":
+                if (await db.get_setting("x_tasks_enabled", "true")).lower() != "true":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"joined": False, "message": "X (Twitter) tasks are currently paused."},
+                    )
+
+                # Per-user X verify cooldown (15s) to prevent API credit spam
+                cd_remaining = await db.check_and_set_cooldown(
+                    f"x:cd:{user_id}:{task_id}", ttl=15
                 )
+                if cd_remaining > 0:
+                    return JSONResponse(
+                        status_code=429,
+                        content={
+                            "joined": False,
+                            "cooldown_seconds": cd_remaining,
+                            "message": f"Please wait {cd_remaining}s before retrying verification.",
+                        },
+                    )
+
+                x_account = await ensure_fresh_x_profile(db, user_id)
+                elig = check_x_task_eligibility(x_account, task)
+                if not elig["eligible"]:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "joined": False,
+                            "eligible": False,
+                            "reasons": elig["reasons"],
+                            "message": elig["reasons"][0],
+                        },
+                    )
+
+                assert x_account is not None
+                try:
+                    verified, fail_msg = await verify_x_task_action(x_account, task)
+                except XServiceError as exc:
+                    return JSONResponse(
+                        status_code=exc.status_code,
+                        content={"joined": False, "message": exc.message, **exc.extra},
+                    )
+
+                if not verified:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"joined": False, "message": fail_msg},
+                    )
+            else:
+                chat_id = parse_chat_id(task["chat_id"])
+                try:
+                    member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+                    is_joined = member.status in JOINED_STATUSES or (
+                        member.status == ChatMemberStatus.RESTRICTED
+                        and getattr(member, "is_member", False)
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Mini App task %s membership check failed for user %s: %s",
+                        task_id,
+                        user_id,
+                        exc,
+                    )
+                    is_joined = False
+
+                if not is_joined:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"joined": False, "message": "Please join the channel first!"},
+                    )
 
             # 4. Atomic claim & reward credit
             result = await db.complete_task_atomic(user_id=user_id, task_id=task_id)
@@ -573,7 +690,9 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 "invite_link": task.get("invite_link"),
                 "reward_paid": float(result["reward"]),
                 "stay_hours": int(result["stay_hours"]),
-                "status": "monitoring",
+                "platform": result.get("platform", platform),
+                "task_type": result.get("task_type", task.get("task_type", "tg_join")),
+                "status": result.get("status", "monitoring"),
                 "joined_at": now_iso,
                 "expires_at": _iso_utc(result["expires_at"]),
             }
@@ -741,6 +860,57 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         if body.toasts is not None:
             updates["toasts"] = body.toasts
         return await db.set_user_preferences(int(user["user_id"]), updates)
+
+    # --------------------------------------------------------------
+    # X (Twitter) Bio-Code Linking & 7-Day Profile Sync (Phase X-1)
+    # --------------------------------------------------------------
+    @api_router.post("/x/connect/start")
+    async def api_x_connect_start(
+        body: XConnectStartRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await start_x_connect(db, int(user["user_id"]), body.username)
+            return JSONResponse(status_code=200, content=res)
+        except XServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message, **exc.extra},
+            )
+
+    @api_router.post("/x/connect/verify")
+    async def api_x_connect_verify(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            account = await verify_x_connect(db, int(user["user_id"]))
+            return JSONResponse(
+                status_code=200,
+                content={"ok": True, "x_account": account},
+            )
+        except XServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message, **exc.extra},
+            )
+
+    @api_router.post("/x/sync")
+    async def api_x_sync(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            account = await sync_x_account(
+                db, int(user["user_id"]), enforce_cooldown=True
+            )
+            return JSONResponse(
+                status_code=200,
+                content={"ok": True, "x_account": account},
+            )
+        except XServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message, **exc.extra},
+            )
 
     # --------------------------------------------------------------
     # WS /ws/app?token=<jwt>

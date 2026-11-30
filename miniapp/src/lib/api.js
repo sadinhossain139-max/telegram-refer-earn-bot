@@ -37,10 +37,25 @@ async function request(path, options = {}) {
     headers.Authorization = `Bearer ${_authToken}`;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs || 12000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new ApiError("Request timed out. Please try again.", 408);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 
   const data = await res.json().catch(() => ({}));
 
@@ -108,6 +123,25 @@ export const api = {
     return request("/settings/preferences", {
       method: "POST",
       body: JSON.stringify(prefs),
+    });
+  },
+
+  startXConnect(username) {
+    return request("/x/connect/start", {
+      method: "POST",
+      body: JSON.stringify({ username }),
+    });
+  },
+
+  verifyXConnect() {
+    return request("/x/connect/verify", {
+      method: "POST",
+    });
+  },
+
+  syncXAccount() {
+    return request("/x/sync", {
+      method: "POST",
     });
   },
 };

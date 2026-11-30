@@ -7,7 +7,6 @@ import {
   Check,
   Clock,
   Copy,
-  ExternalLink,
   Gift,
   Rocket,
   Send,
@@ -15,10 +14,12 @@ import {
   Sparkles,
   Trophy,
   Wallet,
+  X,
 } from "lucide-react";
 import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatUsdt, getCountdownState } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
+import { XBrandIcon } from "../components/XConnectModal";
 
 const CONDITION_LABELS = {
   JOIN_ONLY: "Your friend joins all required partner channels.",
@@ -55,6 +56,7 @@ export function HomePage({
   user,
   settings,
   referrals,
+  xAccount,
   recentPayouts = [],
   monitoringTasks = [],
   serverOffsetMs = 0,
@@ -62,10 +64,14 @@ export function HomePage({
   onNavigateTasks,
   onNavigateMonitoring,
   onNavigatePayout,
+  onOpenXConnect,
   onToast,
 }) {
   const [nowTick, setNowTick] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [xPromptDismissed, setXPromptDismissed] = useState(
+    () => typeof sessionStorage !== "undefined" && Boolean(sessionStorage.getItem("tm_home_x_dismissed"))
+  );
 
   // Tick every second only when there are active monitored tasks
   useEffect(() => {
@@ -145,6 +151,9 @@ export function HomePage({
   const tickerItems =
     recentPayouts.length > 0 ? [...recentPayouts, ...recentPayouts] : [];
 
+  const showXPrompt =
+    settings?.x_tasks_enabled !== false && !xAccount && !xPromptDismissed;
+
   return (
     <div className="space-y-4">
       {/* 1. Hero Balance Card */}
@@ -212,6 +221,44 @@ export function HomePage({
           </div>
         </div>
       </motion.section>
+
+      {/* Dismissible Connect X Prompt */}
+      {showXPrompt && (
+        <div className="tm-card p-3.5 border-emerald-400/25 bg-gradient-to-r from-[#111C21] via-[#122629] to-[#111C21] flex items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              haptic("light");
+              onOpenXConnect?.();
+            }}
+            className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+          >
+            <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center text-white shrink-0">
+              <XBrandIcon className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-white truncate">
+                Connect X to unlock extra USDT tasks &rarr;
+              </p>
+              <p className="text-[10px] text-emerald-200/75 truncate">
+                Follow, Retweet &amp; Reply campaigns with 1-tap auto-verify
+              </p>
+            </div>
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss X prompt"
+            onClick={() => {
+              haptic("light");
+              setXPromptDismissed(true);
+              sessionStorage.setItem("tm_home_x_dismissed", "1");
+            }}
+            className="p-1 text-slate-400 hover:text-slate-200 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* 2. Live Payouts Ticker */}
       {tickerItems.length > 0 && (

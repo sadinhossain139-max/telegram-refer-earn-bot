@@ -109,3 +109,33 @@ INSERT INTO settings (key, value) VALUES
     ('task_channel_enabled', 'true'),
     ('payout_channel_enabled', 'true')
 ON CONFLICT (key) DO NOTHING;
+
+-- ------------------------------------------------------------------
+-- Phase X-1 Migration: X (Twitter) Account Linking & Task Columns
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_x_accounts (
+    user_id            BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    x_user_id          TEXT UNIQUE NOT NULL,
+    x_username         TEXT NOT NULL,
+    display_name       TEXT,
+    followers_count    INT NOT NULL DEFAULT 0,
+    following_count    INT NOT NULL DEFAULT 0,
+    account_created_at TIMESTAMPTZ,
+    verified_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_synced_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_x_accounts_username ON user_x_accounts (LOWER(x_username));
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS platform TEXT DEFAULT 'telegram';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS task_type TEXT DEFAULT 'tg_join';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_x_handle TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tweet_id TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS min_followers INT DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS min_account_age_days INT DEFAULT 0;
+
+INSERT INTO settings (key, value) VALUES
+    ('x_tasks_enabled', 'true'),
+    ('x_sync_interval_days', '7')
+ON CONFLICT (key) DO NOTHING;
+

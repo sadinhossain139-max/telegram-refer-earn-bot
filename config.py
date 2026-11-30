@@ -28,6 +28,20 @@ class Config:
     host: str = field(default_factory=lambda: os.getenv("HOST", "0.0.0.0").strip())
     port: int = field(default_factory=lambda: int(os.getenv("PORT", "8000")))
 
+    # X (Twitter) Task Provider (Phase X-1)
+    x_provider: str = field(
+        default_factory=lambda: os.getenv("X_PROVIDER", "twitterapi_io").strip().lower() or "twitterapi_io"
+    )
+    x_api_key: str = field(default_factory=lambda: os.getenv("X_API_KEY", "").strip())
+    x_api_base_url: str = field(
+        default_factory=lambda: (
+            os.getenv("X_API_BASE_URL", "https://api.twitterapi.io/twitter").strip().rstrip("/")
+            or "https://api.twitterapi.io/twitter"
+        )
+    )
+    x_cookie_auth_token: str = field(default_factory=lambda: os.getenv("X_COOKIE_AUTH_TOKEN", "").strip())
+    x_cookie_ct0: str = field(default_factory=lambda: os.getenv("X_COOKIE_CT0", "").strip())
+
     @property
     def use_webhook(self) -> bool:
         return bool(self.webhook_url)
