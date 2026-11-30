@@ -145,6 +145,25 @@ export const api = {
     });
   },
 
+  startTikTokConnect(username) {
+    return request("/tiktok/connect/start", {
+      method: "POST",
+      body: JSON.stringify({ username }),
+    });
+  },
+
+  verifyTikTokConnect() {
+    return request("/tiktok/connect/verify", {
+      method: "POST",
+    });
+  },
+
+  syncTikTokAccount() {
+    return request("/tiktok/sync", {
+      method: "POST",
+    });
+  },
+
   getRewards() {
     return request("/rewards", { method: "GET" });
   },

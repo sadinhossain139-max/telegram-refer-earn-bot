@@ -19,6 +19,7 @@ import {
 import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatUsdt, getCountdownState } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
+import { TikTokLogo } from "../components/BrandIcons";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const CONDITION_LABELS = {
@@ -57,6 +58,7 @@ export function HomePage({
   settings,
   referrals,
   xAccount,
+  tiktokAccount = null,
   rewardsSummary = null,
   recentPayouts = [],
   monitoringTasks = [],
@@ -67,12 +69,16 @@ export function HomePage({
   onNavigatePayout,
   onNavigateRewards,
   onOpenXConnect,
+  onOpenTikTokConnect,
   onToast,
 }) {
   const [nowTick, setNowTick] = useState(0);
   const [copied, setCopied] = useState(false);
   const [xPromptDismissed, setXPromptDismissed] = useState(
     () => typeof sessionStorage !== "undefined" && Boolean(sessionStorage.getItem("tm_home_x_dismissed"))
+  );
+  const [ttPromptDismissed, setTtPromptDismissed] = useState(
+    () => typeof sessionStorage !== "undefined" && Boolean(sessionStorage.getItem("tm_home_tt_dismissed"))
   );
 
   // Tick every second only when there are active monitored tasks
@@ -158,6 +164,8 @@ export function HomePage({
 
   const showXPrompt =
     settings?.x_tasks_enabled !== false && !xAccount && !xPromptDismissed;
+  const showTikTokPrompt =
+    settings?.tt_tasks_enabled !== false && !tiktokAccount && !ttPromptDismissed;
 
   return (
     <div className="space-y-4">
@@ -308,6 +316,44 @@ export function HomePage({
         </div>
       )}
 
+      {/* Dismissible Connect TikTok Prompt */}
+      {showTikTokPrompt && (
+        <div className="tm-card p-3.5 border-emerald-400/25 bg-gradient-to-r from-[#111C21] via-[#161B26] to-[#111C21] flex items-center justify-between gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              haptic("light");
+              onOpenTikTokConnect?.();
+            }}
+            className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+          >
+            <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
+              <TikTokLogo className="w-7 h-7" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-white truncate">
+                Connect TikTok to unlock USDT tasks &rarr;
+              </p>
+              <p className="text-[10px] text-emerald-200/75 truncate">
+                Follow, Comment &amp; Like campaigns with 1-tap auto-verify
+              </p>
+            </div>
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss TikTok prompt"
+            onClick={() => {
+              haptic("light");
+              setTtPromptDismissed(true);
+              sessionStorage.setItem("tm_home_tt_dismissed", "1");
+            }}
+            className="p-1 text-slate-400 hover:text-slate-200 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* 2. Live Payouts Ticker */}
       {tickerItems.length > 0 && (
         <section className="overflow-hidden rounded-2xl bg-[#111C21]/75 border border-emerald-400/15 py-2.5">
@@ -363,6 +409,7 @@ export function HomePage({
         ) : (
           <div className="space-y-2.5" data-tick={nowTick}>
             {topMonitored.map((item) => {
+              const plat = (item.platform || "telegram").toLowerCase();
               const cd = getCountdownState(
                 item.expires_at,
                 item.stay_hours,
@@ -378,9 +425,17 @@ export function HomePage({
                   className="p-3 rounded-xl bg-[#0B1215]/75 border border-emerald-400/15 cursor-pointer hover:border-emerald-400/30 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-2 mb-1.5">
-                    <p className="text-xs font-bold text-slate-100 truncate">
-                      {item.title}
-                    </p>
+                    <div className="flex items-center gap-2 min-w-0">
+                      {plat === "tiktok" && (
+                        <TikTokLogo className="w-5 h-5 shrink-0" />
+                      )}
+                      {plat === "twitter" && (
+                        <XBrandIcon className="w-3.5 h-3.5 text-white shrink-0" />
+                      )}
+                      <p className="text-xs font-bold text-slate-100 truncate">
+                        {item.title}
+                      </p>
+                    </div>
                     <span className="font-mono text-xs font-bold text-mint shrink-0">
                       {cd.formatted}
                     </span>

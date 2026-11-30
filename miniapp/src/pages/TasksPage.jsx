@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Film,
+  Heart,
   History,
   Loader2,
   Lock,
@@ -19,6 +21,7 @@ import {
 import { api } from "../lib/api";
 import { haptic, openExternalLink, openTelegramLink } from "../lib/tg";
 import { formatShortDate, formatUsdt, getCountdownState } from "../lib/time";
+import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const X_ACTION_TAGS = {
@@ -26,6 +29,12 @@ const X_ACTION_TAGS = {
   x_retweet: "Retweet",
   x_reply: "Reply",
   x_quote: "Quote",
+};
+
+const TT_ACTION_TAGS = {
+  tt_follow: "Follow",
+  tt_comment: "Comment",
+  tt_like: "Like",
 };
 
 function TasksSkeleton() {
@@ -59,6 +68,7 @@ export function TasksPage({
   monitoring = [],
   history = [],
   xAccount = null,
+  tiktokAccount = null,
   serverOffsetMs = 0,
   deepLinkTaskId = null,
   onClearDeepLink,
@@ -66,13 +76,18 @@ export function TasksPage({
   onForceJoinRequired,
   onOpenXConnect,
   onXAccountUpdated,
+  onOpenTikTokConnect,
+  onTikTokAccountUpdated,
   onToast,
   animationsEnabled = true,
 }) {
-  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter
+  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter | tiktok
 
   useEffect(() => {
-    if (initialPlatformFilter && ["all", "telegram", "twitter"].includes(initialPlatformFilter)) {
+    if (
+      initialPlatformFilter &&
+      ["all", "telegram", "twitter", "tiktok"].includes(initialPlatformFilter)
+    ) {
       setPlatformFilter(initialPlatformFilter);
     }
   }, [initialPlatformFilter]);
@@ -80,13 +95,14 @@ export function TasksPage({
   const [verifyingId, setVerifyingId] = useState(null);
   const [shakingId, setShakingId] = useState(null);
   const [syncingX, setSyncingX] = useState(false);
+  const [syncingTikTok, setSyncingTikTok] = useState(false);
   const [cooldowns, setCooldowns] = useState({}); // { [taskId]: expiryTimestampMs }
   const [nowTick, setNowTick] = useState(0);
   const deepLinkRef = useRef(null);
 
   const hasActiveCooldowns = Object.keys(cooldowns).length > 0;
 
-  // Live 1s ticker when viewing Monitoring tab or when any X cooldown is active
+  // Live 1s ticker when viewing Monitoring tab or when any cooldown is active
   useEffect(() => {
     const needMonitoringTick = subTab === "monitoring" && monitoring.length > 0;
     if (!needMonitoringTick && !hasActiveCooldowns) return undefined;
@@ -157,7 +173,8 @@ export function TasksPage({
   const handleOpenTaskLink = (task) => {
     haptic("light");
     setReadyIds((prev) => new Set(prev).add(task.id));
-    if ((task.platform || "telegram").toLowerCase() === "twitter") {
+    const plat = (task.platform || "telegram").toLowerCase();
+    if (plat === "twitter" || plat === "tiktok") {
       openExternalLink(task.invite_link);
     } else {
       openTelegramLink(task.invite_link);
@@ -195,6 +212,33 @@ export function TasksPage({
       });
     } finally {
       setSyncingX(false);
+    }
+  };
+
+  const handleQuickSyncTikTok = async () => {
+    if (syncingTikTok) return;
+    setSyncingTikTok(true);
+    haptic("medium");
+    try {
+      const res = await api.syncTikTokAccount();
+      if (res?.ok && res?.tiktok_account) {
+        haptic("success");
+        onTikTokAccountUpdated?.(res.tiktok_account);
+        onToast?.({
+          type: "success",
+          title: "TikTok Profile Synced!",
+          message: "Task eligibility has been refreshed.",
+        });
+      }
+    } catch (err) {
+      haptic("error");
+      onToast?.({
+        type: "error",
+        title: "Sync Failed",
+        message: err?.message || "Could not sync TikTok profile.",
+      });
+    } finally {
+      setSyncingTikTok(false);
     }
   };
 
@@ -240,10 +284,15 @@ export function TasksPage({
         onForceJoinRequired?.(err.data.missing);
       }
 
+      const rawMsg = err?.message || "Could not verify task yet. Please try again.";
+      const isPrivateLikesErr =
+        (task.task_type || "").toLowerCase() === "tt_like" &&
+        rawMsg.toLowerCase().includes("private");
+
       onToast?.({
-        type: "error",
-        title: "Verification Failed",
-        message: err?.message || "Could not verify task yet. Please try again.",
+        type: isPrivateLikesErr ? "warning" : "error",
+        title: isPrivateLikesErr ? "Liked Videos Privacy Hint" : "Verification Failed",
+        message: rawMsg,
       });
     } finally {
       setVerifyingId(null);
@@ -259,13 +308,21 @@ export function TasksPage({
   const platformPills = [
     { id: "all", label: "All" },
     { id: "telegram", label: "Telegram" },
-    { id: "twitter", label: "X (Twitter)" },
+    { id: "twitter", label: "X" },
+    { id: "tiktok", label: "TikTok" },
   ];
 
   const canSyncXNow = Boolean(
     xAccount &&
       (xAccount.can_sync_now ||
         (xAccount.next_sync_at && Date.parse(xAccount.next_sync_at) <= Date.now()))
+  );
+
+  const canSyncTikTokNow = Boolean(
+    tiktokAccount &&
+      (tiktokAccount.can_sync_now ||
+        (tiktokAccount.next_sync_at &&
+          Date.parse(tiktokAccount.next_sync_at) <= Date.now()))
   );
 
   return (
@@ -315,7 +372,7 @@ export function TasksPage({
       </div>
 
       {/* Platform Filter Pills */}
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
         {platformPills.map((pill) => {
           const active = platformFilter === pill.id;
           return (
@@ -328,14 +385,15 @@ export function TasksPage({
                   setPlatformFilter(pill.id);
                 }
               }}
-              className={`relative px-3 py-1.5 rounded-full text-[11px] font-bold border transition-colors flex items-center gap-1.5 ${
+              className={`relative shrink-0 px-3 py-1.5 rounded-full text-[11px] font-bold border transition-colors flex items-center gap-1.5 whitespace-nowrap ${
                 active
                   ? "text-mint border-mint/45 bg-emeraldBrand/15"
                   : "text-slate-400 border-white/10 bg-[#111C21]/70 hover:text-slate-200"
               }`}
             >
+              {pill.id === "telegram" && <TelegramLogo className="w-3.5 h-3.5" />}
               {pill.id === "twitter" && <XBrandIcon className="w-3 h-3" />}
-              {pill.id === "telegram" && <Radio className="w-3 h-3" />}
+              {pill.id === "tiktok" && <TikTokLogo className="w-3.5 h-3.5" />}
               <span>{pill.label}</span>
             </button>
           );
@@ -368,6 +426,8 @@ export function TasksPage({
                     No available{" "}
                     {platformFilter === "twitter"
                       ? "X (Twitter)"
+                      : platformFilter === "tiktok"
+                      ? "TikTok"
                       : platformFilter === "telegram"
                       ? "Telegram"
                       : ""}{" "}
@@ -376,7 +436,9 @@ export function TasksPage({
                 </div>
               ) : (
                 filteredAvailable.map((task) => {
-                  const isX = (task.platform || "telegram").toLowerCase() === "twitter";
+                  const platform = (task.platform || "telegram").toLowerCase();
+                  const isX = platform === "twitter";
+                  const isTikTok = platform === "tiktok";
                   const isDeepLinked = deepLinkTaskId === task.id;
                   const isReady = readyIds.has(task.id);
                   const isVerifying = verifyingId === task.id;
@@ -395,20 +457,54 @@ export function TasksPage({
 
                   const minFollowers = Number(task.min_followers || 0);
                   const minAgeDays = Number(task.min_account_age_days || 0);
-                  const userFollowers = Number(xAccount?.followers_count || 0);
-                  const userAgeDays = Number(xAccount?.account_age_days || 0);
-                  const meetsFollowers = !isX || minFollowers <= 0 || (xAccount && userFollowers >= minFollowers);
-                  const meetsAge = !isX || minAgeDays <= 0 || (xAccount && userAgeDays >= minAgeDays);
+                  const minLikes = Number(task.min_likes || 0);
+                  const minVideos = Number(task.min_videos || 0);
+
+                  const userXFollowers = Number(xAccount?.followers_count || 0);
+                  const userXAgeDays = Number(xAccount?.account_age_days || 0);
+                  const meetsXFollowers =
+                    !isX || minFollowers <= 0 || (xAccount && userXFollowers >= minFollowers);
+                  const meetsXAge =
+                    !isX || minAgeDays <= 0 || (xAccount && userXAgeDays >= minAgeDays);
+
+                  const userTtFollowers = Number(tiktokAccount?.followers_count || 0);
+                  const userTtLikes = Number(tiktokAccount?.likes_count || 0);
+                  const userTtVideos = Number(tiktokAccount?.video_count || 0);
+                  const meetsTtFollowers =
+                    !isTikTok ||
+                    minFollowers <= 0 ||
+                    (tiktokAccount && userTtFollowers >= minFollowers);
+                  const meetsTtLikes =
+                    !isTikTok ||
+                    minLikes <= 0 ||
+                    (tiktokAccount && userTtLikes >= minLikes);
+                  const meetsTtVideos =
+                    !isTikTok ||
+                    minVideos <= 0 ||
+                    (tiktokAccount && userTtVideos >= minVideos);
 
                   const eligibility = task.eligibility || { eligible: true, reasons: [] };
                   const isEligible = isX
-                    ? Boolean(xAccount) && Boolean(eligibility.eligible) && meetsFollowers && meetsAge
+                    ? Boolean(xAccount) &&
+                      Boolean(eligibility.eligible) &&
+                      meetsXFollowers &&
+                      meetsXAge
+                    : isTikTok
+                    ? Boolean(tiktokAccount) &&
+                      Boolean(eligibility.eligible) &&
+                      meetsTtFollowers &&
+                      meetsTtLikes &&
+                      meetsTtVideos
                     : true;
 
                   const cdExp = cooldowns[task.id] || 0;
                   const cdSec = cdExp > Date.now() ? Math.ceil((cdExp - Date.now()) / 1000) : 0;
 
-                  const actionTag = X_ACTION_TAGS[task.task_type] || "Action";
+                  const actionTag = isX
+                    ? X_ACTION_TAGS[task.task_type] || "Action"
+                    : isTikTok
+                    ? TT_ACTION_TAGS[task.task_type] || "Action"
+                    : "";
 
                   return (
                     <motion.div
@@ -438,7 +534,11 @@ export function TasksPage({
 
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-center gap-3 min-w-0">
-                          {isX ? (
+                          {isTikTok ? (
+                            <div className="w-11 h-11 rounded-2xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
+                              <TikTokLogo className="w-9 h-9" />
+                            </div>
+                          ) : isX ? (
                             <div className="w-11 h-11 rounded-2xl bg-[#0B1215] border border-white/15 flex items-center justify-center text-white shrink-0">
                               <XBrandIcon className="w-5 h-5" />
                             </div>
@@ -453,7 +553,7 @@ export function TasksPage({
                               {task.title}
                             </h3>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                              {isX && (
+                              {(isX || isTikTok) && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/10 border border-white/15 text-[10px] font-bold text-slate-100">
                                   {actionTag}
                                 </span>
@@ -497,7 +597,7 @@ export function TasksPage({
                           {minFollowers > 0 && (
                             <span
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
-                                meetsFollowers
+                                meetsXFollowers
                                   ? "bg-emeraldBrand/15 border-mint/30 text-mint"
                                   : "bg-red-500/10 border-red-500/30 text-red-300"
                               }`}
@@ -509,13 +609,55 @@ export function TasksPage({
                           {minAgeDays > 0 && (
                             <span
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
-                                meetsAge
+                                meetsXAge
                                   ? "bg-emeraldBrand/15 border-mint/30 text-mint"
                                   : "bg-gold/10 border-gold/30 text-gold"
                               }`}
                             >
                               <Clock className="w-3 h-3" />
                               <span>{minAgeDays}+ Days Old</span>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* TikTok Requirement Pills */}
+                      {isTikTok && (minFollowers > 0 || minLikes > 0 || minVideos > 0) && (
+                        <div className="mt-2.5 flex flex-wrap gap-1.5">
+                          {minFollowers > 0 && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                                meetsTtFollowers
+                                  ? "bg-emeraldBrand/15 border-mint/30 text-mint"
+                                  : "bg-red-500/10 border-red-500/30 text-red-300"
+                              }`}
+                            >
+                              <Users className="w-3 h-3" />
+                              <span>{minFollowers}+ Followers</span>
+                            </span>
+                          )}
+                          {minLikes > 0 && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                                meetsTtLikes
+                                  ? "bg-emeraldBrand/15 border-mint/30 text-mint"
+                                  : "bg-gold/10 border-gold/30 text-gold"
+                              }`}
+                            >
+                              <Heart className="w-3 h-3" />
+                              <span>{minLikes}+ Likes</span>
+                            </span>
+                          )}
+                          {minVideos > 0 && (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                                meetsTtVideos
+                                  ? "bg-emeraldBrand/15 border-mint/30 text-mint"
+                                  : "bg-gold/10 border-gold/30 text-gold"
+                              }`}
+                            >
+                              <Film className="w-3 h-3" />
+                              <span>{minVideos}+ Videos</span>
                             </span>
                           )}
                         </div>
@@ -559,14 +701,26 @@ export function TasksPage({
                           <XBrandIcon className="w-3.5 h-3.5" />
                           <span>Connect X Account to Unlock</span>
                         </button>
+                      ) : isTikTok && !tiktokAccount ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptic("medium");
+                            onOpenTikTokConnect?.();
+                          }}
+                          className="mt-4 w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#26A17B]/30 via-[#34D399]/20 to-[#F3BA2F]/20 border border-mint/45 text-xs font-extrabold text-mint shadow-mint-glow flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
+                        >
+                          <TikTokLogo className="w-4 h-4" />
+                          <span>Connect TikTok to Unlock</span>
+                        </button>
                       ) : isX && !isEligible ? (
                         <div className="mt-4 space-y-2">
                           <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 flex items-start gap-2 text-[11px] text-red-200">
                             <Lock className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
                             <span>
                               {eligibility.reasons?.[0] ||
-                                (!meetsFollowers
-                                  ? `Requires ${minFollowers}+ Followers (You have ${userFollowers})`
+                                (!meetsXFollowers
+                                  ? `Requires ${minFollowers}+ Followers (You have ${userXFollowers})`
                                   : `Account must be ${minAgeDays}+ days old`)}
                             </span>
                           </div>
@@ -596,6 +750,45 @@ export function TasksPage({
                             )}
                           </div>
                         </div>
+                      ) : isTikTok && !isEligible ? (
+                        <div className="mt-4 space-y-2">
+                          <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 flex items-start gap-2 text-[11px] text-red-200">
+                            <Lock className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                            <span>
+                              {eligibility.reasons?.[0] ||
+                                (!meetsTtFollowers
+                                  ? `Requires ${minFollowers}+ Followers (You have ${userTtFollowers})`
+                                  : !meetsTtLikes
+                                  ? `Requires ${minLikes}+ Likes (You have ${userTtLikes})`
+                                  : `Requires ${minVideos}+ Videos (You have ${userTtVideos})`)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled
+                              className="flex-1 py-2.5 px-3 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-500 flex items-center justify-center gap-1.5 cursor-not-allowed"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              <span>Locked</span>
+                            </button>
+                            {canSyncTikTokNow && (
+                              <button
+                                type="button"
+                                disabled={syncingTikTok}
+                                onClick={handleQuickSyncTikTok}
+                                className="px-3 py-2.5 rounded-xl bg-emeraldBrand/15 border border-mint/35 text-xs font-bold text-mint flex items-center gap-1.5"
+                              >
+                                {syncingTikTok ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                )}
+                                <span>Sync TikTok</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       ) : (
                         <div className="mt-4 grid grid-cols-2 gap-2.5">
                           <button
@@ -603,7 +796,13 @@ export function TasksPage({
                             onClick={() => handleOpenTaskLink(task)}
                             className="py-2.5 px-3 rounded-xl bg-[#0B1215]/90 border border-emerald-400/25 hover:border-emerald-400/45 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
                           >
-                            <span>{isX ? "Open on X" : "Join Channel"}</span>
+                            <span>
+                              {isTikTok
+                                ? "Open on TikTok"
+                                : isX
+                                ? "Open on X"
+                                : "Join Channel"}
+                            </span>
                             <ExternalLink className="w-3.5 h-3.5 text-mint" />
                           </button>
 
@@ -662,7 +861,9 @@ export function TasksPage({
                 </div>
               ) : (
                 filteredMonitoring.map((item) => {
-                  const isX = (item.platform || "telegram").toLowerCase() === "twitter";
+                  const plat = (item.platform || "telegram").toLowerCase();
+                  const isX = plat === "twitter";
+                  const isTikTok = plat === "tiktok";
                   const cd = getCountdownState(
                     item.expires_at,
                     item.stay_hours,
@@ -677,7 +878,14 @@ export function TasksPage({
                               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-mint opacity-75" />
                               <span className="relative inline-flex rounded-full h-2 w-2 bg-mint" />
                             </span>
-                            <span>{isX ? "X Hold Active" : "24/7 Protected"}</span>
+                            {isTikTok && <TikTokLogo className="w-3.5 h-3.5" />}
+                            <span>
+                              {isTikTok
+                                ? "TikTok Hold Active"
+                                : isX
+                                ? "X Hold Active"
+                                : "24/7 Protected"}
+                            </span>
                           </div>
                           <h3 className="text-sm font-bold text-white truncate">
                             {item.title}
@@ -710,7 +918,9 @@ export function TasksPage({
                       <div className="flex items-start gap-2 p-2.5 rounded-xl bg-[#F3BA2F]/10 border border-[#F3BA2F]/25 text-[11px] text-amber-100/90 leading-snug">
                         <AlertTriangle className="w-3.5 h-3.5 text-gold shrink-0 mt-0.5" />
                         <span>
-                          {isX
+                          {isTikTok
+                            ? "Do not unfollow or undo this TikTok action before the timer reaches "
+                            : isX
                             ? "Do not unfollow or undo this X action before the timer reaches "
                             : "Do not leave this channel before the timer reaches "}
                           <strong className="font-mono text-gold">00:00:00</strong>{" "}

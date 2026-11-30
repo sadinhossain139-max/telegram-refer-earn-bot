@@ -24,6 +24,7 @@ import {
 import { api } from "../lib/api";
 import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatShortDate } from "../lib/time";
+import { TikTokLogo } from "../components/BrandIcons";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const SUB_TABS = [
@@ -293,6 +294,14 @@ export function RewardsPage({
         </span>
       );
     }
+    if (p === "tiktok") {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0B1215] border border-white/20 text-[10px] font-bold text-white">
+          <TikTokLogo className="w-3.5 h-3.5" />
+          <span>TikTok</span>
+        </span>
+      );
+    }
     if (p === "telegram") {
       return (
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/30 text-[10px] font-bold text-sky-300">
@@ -475,7 +484,9 @@ export function RewardsPage({
                         haptic("light");
                         const pf = (quest.platform_filter || "any").toLowerCase();
                         onGoToTasks?.(
-                          pf === "twitter" || pf === "telegram" ? pf : "all"
+                          pf === "twitter" || pf === "telegram" || pf === "tiktok"
+                            ? pf
+                            : "all"
                         );
                       }}
                       className="w-full py-2.5 px-4 rounded-xl bg-[#0B1215]/80 border border-emerald-400/20 hover:border-mint/45 text-xs font-bold text-emerald-100 flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
@@ -653,6 +664,12 @@ export function RewardsPage({
                             <span>Connect X (Twitter) account</span>
                           </div>
                         )}
+                        {advRef.rules?.require_tt_connect && (
+                          <div className="flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-mint shrink-0" />
+                            <span>Connect TikTok account</span>
+                          </div>
+                        )}
                         {Number(advRef.rules?.min_tasks || 0) > 0 && (
                           <div className="flex items-center gap-1.5">
                             <CheckCircle2 className="w-3.5 h-3.5 text-mint shrink-0" />
@@ -662,6 +679,8 @@ export function RewardsPage({
                                 ? "X (Twitter)"
                                 : advRef.rules.task_platform === "telegram"
                                 ? "Telegram"
+                                : advRef.rules.task_platform === "tiktok"
+                                ? "TikTok"
                                 : "Any"}{" "}
                               task(s)
                             </span>

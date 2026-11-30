@@ -49,6 +49,12 @@ from x_service import (
     extract_tweet_id,
     extract_x_handle,
 )
+from tiktok_provider import TikTokProviderError, get_tiktok_provider
+from tiktok_service import (
+    TT_TASK_TYPE_LABELS,
+    TikTokServiceError,
+    extract_tiktok_handle,
+)
 
 logger = logging.getLogger(__name__)
 admin_router = Router(name="admin")
@@ -89,6 +95,14 @@ class AdminStates(StatesGroup):
     x_task_min_age = State()
     x_task_stay_hours = State()
     x_task_max_users = State()
+    tt_task_target = State()
+    tt_task_title = State()
+    tt_task_reward = State()
+    tt_task_min_followers = State()
+    tt_task_min_likes = State()
+    tt_task_min_videos = State()
+    tt_task_stay_hours = State()
+    tt_task_max_users = State()
     edit_setting = State()
     edit_channel = State()
     user_lookup = State()
@@ -922,8 +936,8 @@ async def cb_admin_task_add(callback: CallbackQuery, state: FSMContext) -> None:
         await _safe_edit(
             callback.message,
             f"{e('rocket')} <b>Add New Task — Select Platform</b>\n\n"
-            "<blockquote>Choose whether to create a <b>Telegram Channel Task</b> "
-            "or an <b>X (Twitter) Task</b>:</blockquote>",
+            "<blockquote>Choose whether to create a <b>Telegram Channel Task</b>, "
+            "an <b>X (Twitter) Task</b>, or a <b>TikTok Task</b>:</blockquote>",
             InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
@@ -940,6 +954,14 @@ async def cb_admin_task_add(callback: CallbackQuery, state: FSMContext) -> None:
                             callback_data="admin:task:add:x",
                             style="success",
                             emoji_key="link",
+                        )
+                    ],
+                    [
+                        btn(
+                            "TikTok Task",
+                            callback_data="admin:task:add:tt",
+                            style="primary",
+                            emoji_key="fire",
                         )
                     ],
                     [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
@@ -1337,6 +1359,471 @@ async def msg_x_task_max_users(
     )
 
 
+# ------------------------------------------------------------------
+# TikTok Task Creation FSM (Phase TT-2)
+# ------------------------------------------------------------------
+def _tt_followers_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0 (Any)", callback_data="admin:tttask:followers:0", style="primary"),
+                btn("10+", callback_data="admin:tttask:followers:10", style="primary"),
+                btn("50+", callback_data="admin:tttask:followers:50", style="primary"),
+                btn("100+", callback_data="admin:tttask:followers:100", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+def _tt_likes_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0 (Any)", callback_data="admin:tttask:likes:0", style="primary"),
+                btn("50+", callback_data="admin:tttask:likes:50", style="primary"),
+                btn("200+", callback_data="admin:tttask:likes:200", style="primary"),
+                btn("1000+", callback_data="admin:tttask:likes:1000", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+def _tt_videos_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0 (Any)", callback_data="admin:tttask:videos:0", style="primary"),
+                btn("1+", callback_data="admin:tttask:videos:1", style="primary"),
+                btn("3+", callback_data="admin:tttask:videos:3", style="primary"),
+                btn("5+", callback_data="admin:tttask:videos:5", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+def _tt_stay_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0h (Instant)", callback_data="admin:tttask:stay:0", style="success"),
+                btn("24h", callback_data="admin:tttask:stay:24", style="primary"),
+                btn("72h", callback_data="admin:tttask:stay:72", style="primary"),
+                btn("168h (7d)", callback_data="admin:tttask:stay:168", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+        ]
+    )
+
+
+@admin_router.callback_query(F.data == "admin:task:add:tt")
+async def cb_admin_task_add_tt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('fire')} <b>Add TikTok Task (Step 1/9)</b>\n\n"
+            "<blockquote>Select the required <b>TikTok Action Type</b>:</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        btn("Follow Account", callback_data="admin:tttask:type:tt_follow", style="success", emoji_key="user"),
+                    ],
+                    [
+                        btn("Comment on Video", callback_data="admin:tttask:type:tt_comment", style="primary", emoji_key="megaphone"),
+                        btn("Like Video", callback_data="admin:tttask:type:tt_like", style="primary", emoji_key="fire"),
+                    ],
+                    [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:tttask:type:"))
+async def cb_admin_tttask_type(callback: CallbackQuery, state: FSMContext) -> None:
+    task_type = callback.data.split(":")[-1]
+    if task_type not in TT_TASK_TYPE_LABELS:
+        await callback.answer("Invalid TikTok action type.", show_alert=True)
+        return
+
+    await state.update_data(tt_task_type=task_type)
+    await state.set_state(AdminStates.tt_task_target)
+
+    if task_type == "tt_follow":
+        prompt = (
+            f"{e('fire')} <b>Add TikTok Task — {TT_TASK_TYPE_LABELS[task_type]} (Step 2/9)</b>\n\n"
+            "<blockquote>Send the target TikTok <b>@username</b> or profile URL "
+            "(e.g. <code>@brandname</code> or <code>https://www.tiktok.com/@brandname</code>):</blockquote>"
+        )
+    else:
+        prompt = (
+            f"{e('fire')} <b>Add TikTok Task — {TT_TASK_TYPE_LABELS[task_type]} (Step 2/9)</b>\n\n"
+            "<blockquote>Send any full or short <b>TikTok Video URL</b> "
+            "(e.g. <code>https://www.tiktok.com/@user/video/1234567890</code>, "
+            "<code>https://vm.tiktok.com/...</code>, or <code>https://vt.tiktok.com/...</code>):</blockquote>"
+        )
+
+    if callback.message:
+        await _safe_edit(callback.message, prompt, _cancel_kb())
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_task_target)
+async def msg_tt_task_target(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    task_type = data.get("tt_task_type", "tt_follow")
+    raw = (message.text or "").strip()
+    provider = get_tiktok_provider()
+
+    if task_type == "tt_follow":
+        try:
+            handle = extract_tiktok_handle(raw)
+        except TikTokServiceError as exc:
+            await message.answer(
+                f"{e('error')} {escape(exc.message)}\n"
+                "Send a valid TikTok <code>@username</code> or profile URL:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+
+        sec_uid: Optional[str] = None
+        try:
+            profile = await provider.get_user_profile(handle)
+            sec_uid = (profile.sec_uid or "").strip() or None
+            if profile.username:
+                handle = profile.username.lower()
+        except Exception as exc:
+            logger.info("Could not pre-cache TikTok secUid for @%s (%s); continuing.", handle, exc)
+
+        invite_link = f"https://www.tiktok.com/@{handle}"
+        await state.update_data(
+            tt_target_handle=handle,
+            tt_target_sec_uid=sec_uid,
+            tt_target_video_id=None,
+            tt_invite_link=invite_link,
+        )
+        default_hint = f"Follow @{handle} on TikTok"
+    else:
+        if not raw.startswith(("http://", "https://")) and "tiktok.com" not in raw.lower():
+            await message.answer(
+                f"{e('error')} Please send a valid TikTok video URL "
+                "(e.g. <code>https://www.tiktok.com/@user/video/...</code> or <code>https://vm.tiktok.com/...</code>):",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        try:
+            video_id = await provider.resolve_video_id(raw)
+        except TikTokProviderError as exc:
+            await message.answer(
+                f"{e('error')} {escape(str(exc))}\n"
+                "Please double-check the TikTok video URL and send it again:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+
+        invite_link = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+        await state.update_data(
+            tt_target_handle=None,
+            tt_target_sec_uid=None,
+            tt_target_video_id=video_id,
+            tt_invite_link=invite_link,
+        )
+        default_hint = f"{TT_TASK_TYPE_LABELS[task_type]} (#{video_id[-6:]})"
+
+    await state.set_state(AdminStates.tt_task_title)
+    await message.answer(
+        f"{e('fire')} <b>Add TikTok Task (Step 3/9)</b>\n\n"
+        f"<blockquote>Target saved!\n"
+        f"Enter the <b>Task Title</b> (e.g. <code>{escape(default_hint)}</code>):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.tt_task_title)
+async def msg_tt_task_title(message: Message, state: FSMContext) -> None:
+    title = (message.text or "").strip()
+    if not title or len(title) > 120:
+        await message.answer(
+            "Title must be 1–120 characters. Please try again:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await state.update_data(tt_title=title)
+    await state.set_state(AdminStates.tt_task_reward)
+    await message.answer(
+        f"{e('usdt')} <b>Add TikTok Task (Step 4/9)</b>\n\n"
+        "<blockquote>Enter the <b>Reward in USDT</b> (e.g. <code>0.05</code>):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.tt_task_reward)
+async def msg_tt_task_reward(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip().replace("$", "")
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val <= 0:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            "Please enter a valid positive USDT amount (e.g. <code>0.05</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    await state.update_data(tt_reward=str(val))
+    await state.set_state(AdminStates.tt_task_min_followers)
+    await message.answer(
+        f"{e('shield')} <b>Add TikTok Task (Step 5/9)</b>\n\n"
+        "<blockquote>Select or type <b>Minimum Followers Required</b> "
+        "(<code>0</code> for any TikTok account):</blockquote>",
+        reply_markup=_tt_followers_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.tt_task_min_followers, F.data.startswith("admin:tttask:followers:")
+)
+async def cb_tt_task_min_followers(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(tt_min_followers=val)
+    await state.set_state(AdminStates.tt_task_min_likes)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('fire')} <b>Add TikTok Task (Step 6/9)</b>\n\n"
+            f"<blockquote>Min Followers: <b>{val}</b>\n"
+            "Select or type <b>Minimum Total Likes Required</b> "
+            "(<code>0</code> for any):</blockquote>",
+            _tt_likes_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_task_min_followers)
+async def msg_tt_task_min_followers(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Enter a non-negative integer for minimum followers (e.g. <code>0</code> or <code>50</code>):",
+            reply_markup=_tt_followers_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(tt_min_followers=val)
+    await state.set_state(AdminStates.tt_task_min_likes)
+    await message.answer(
+        f"{e('fire')} <b>Add TikTok Task (Step 6/9)</b>\n\n"
+        f"<blockquote>Min Followers: <b>{val}</b>\n"
+        "Select or type <b>Minimum Total Likes Required</b> "
+        "(<code>0</code> for any):</blockquote>",
+        reply_markup=_tt_likes_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.tt_task_min_likes, F.data.startswith("admin:tttask:likes:")
+)
+async def cb_tt_task_min_likes(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(tt_min_likes=val)
+    await state.set_state(AdminStates.tt_task_min_videos)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('tasks')} <b>Add TikTok Task (Step 7/9)</b>\n\n"
+            f"<blockquote>Min Likes: <b>{val}</b>\n"
+            "Select or type <b>Minimum Videos Posted</b> "
+            "(<code>0</code> for any):</blockquote>",
+            _tt_videos_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_task_min_likes)
+async def msg_tt_task_min_likes(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Enter a non-negative integer for minimum total likes (e.g. <code>0</code> or <code>200</code>):",
+            reply_markup=_tt_likes_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(tt_min_likes=val)
+    await state.set_state(AdminStates.tt_task_min_videos)
+    await message.answer(
+        f"{e('tasks')} <b>Add TikTok Task (Step 7/9)</b>\n\n"
+        f"<blockquote>Min Likes: <b>{val}</b>\n"
+        "Select or type <b>Minimum Videos Posted</b> "
+        "(<code>0</code> for any):</blockquote>",
+        reply_markup=_tt_videos_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.tt_task_min_videos, F.data.startswith("admin:tttask:videos:")
+)
+async def cb_tt_task_min_videos(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(tt_min_videos=val)
+    await state.set_state(AdminStates.tt_task_stay_hours)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('clock')} <b>Add TikTok Task (Step 8/9)</b>\n\n"
+            f"<blockquote>Min Videos: <b>{val}</b>\n"
+            "Select or type <b>Stay / Hold Hours</b> "
+            "(<code>0</code> for instant safe completion, or <code>24</code>–<code>180</code> hours for follow hold monitoring):</blockquote>",
+            _tt_stay_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_task_min_videos)
+async def msg_tt_task_min_videos(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Enter a non-negative integer for minimum videos posted (e.g. <code>0</code> or <code>3</code>):",
+            reply_markup=_tt_videos_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(tt_min_videos=val)
+    await state.set_state(AdminStates.tt_task_stay_hours)
+    await message.answer(
+        f"{e('clock')} <b>Add TikTok Task (Step 8/9)</b>\n\n"
+        f"<blockquote>Min Videos: <b>{val}</b>\n"
+        "Select or type <b>Stay / Hold Hours</b> "
+        "(<code>0</code> for instant safe completion, or <code>24</code>–<code>180</code> hours for follow hold monitoring):</blockquote>",
+        reply_markup=_tt_stay_kb(),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.tt_task_stay_hours, F.data.startswith("admin:tttask:stay:")
+)
+async def cb_tt_task_stay_hours(callback: CallbackQuery, state: FSMContext) -> None:
+    val = int(callback.data.split(":")[-1])
+    await state.update_data(tt_stay_hours=val)
+    await state.set_state(AdminStates.tt_task_max_users)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('users')} <b>Add TikTok Task (Step 9/9)</b>\n\n"
+            f"<blockquote>Stay / Hold: <b>{'Instant Safe' if val == 0 else f'{val}h'}</b>\n"
+            "Enter <b>Max Users</b> (<code>0</code> for unlimited):</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_task_stay_hours)
+async def msg_tt_task_stay_hours(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) > 180:
+        await message.answer(
+            "Enter a whole number of hours between <code>0</code> and <code>180</code>:",
+            reply_markup=_tt_stay_kb(),
+        )
+        return
+    val = int(raw)
+    await state.update_data(tt_stay_hours=val)
+    await state.set_state(AdminStates.tt_task_max_users)
+    await message.answer(
+        f"{e('users')} <b>Add TikTok Task (Step 9/9)</b>\n\n"
+        f"<blockquote>Stay / Hold: <b>{'Instant Safe' if val == 0 else f'{val}h'}</b>\n"
+        "Enter <b>Max Users</b> (<code>0</code> for unlimited):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.tt_task_max_users)
+async def msg_tt_task_max_users(
+    message: Message, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer(
+            "Please enter a non-negative integer (<code>0</code> for unlimited).",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    task_type = data.get("tt_task_type", "tt_follow")
+    target_handle = data.get("tt_target_handle")
+    target_sec_uid = data.get("tt_target_sec_uid")
+    target_video_id = data.get("tt_target_video_id")
+    synthetic_chat_id = f"tt:{target_handle or target_video_id or 'task'}"
+
+    task = await db.add_task(
+        chat_id=synthetic_chat_id,
+        title=data["tt_title"],
+        invite_link=data["tt_invite_link"],
+        reward=Decimal(data["tt_reward"]),
+        stay_hours=int(data.get("tt_stay_hours", 0)),
+        max_users=int(raw),
+        platform="tiktok",
+        task_type=task_type,
+        min_followers=int(data.get("tt_min_followers", 0)),
+        target_tt_handle=target_handle,
+        target_tt_sec_uid=target_sec_uid,
+        target_tt_video_id=target_video_id,
+        min_likes=int(data.get("tt_min_likes", 0)),
+        min_videos=int(data.get("tt_min_videos", 0)),
+    )
+    await state.clear()
+
+    posted_msg_id = await post_new_task_to_channel(bot, db, task)
+    try:
+        await publish_global_event(
+            "task_updated",
+            {
+                "action": "created",
+                "task_id": task["id"],
+                "platform": "tiktok",
+                "task_type": task_type,
+                "title": task["title"],
+                "reward": float(Decimal(task["reward"])),
+                "stay_hours": int(task["stay_hours"]),
+                "max_users": int(task["max_users"]),
+                "is_active": bool(task["is_active"]),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish TikTok task_updated create event: %s", exc)
+
+    ch_note = f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!" if posted_msg_id else ""
+    cap = "Unlimited" if task["max_users"] == 0 else str(task["max_users"])
+    stay_label = "Instant Safe" if int(task["stay_hours"]) <= 0 else f"{task['stay_hours']}h"
+
+    await message.answer(
+        f"{e('success')} <b>TikTok Task #{task['id']} Created!</b>\n\n"
+        f"<blockquote>"
+        f"{e('fire')} <b>Platform:</b> <b>TikTok — {TT_TASK_TYPE_LABELS.get(task_type, task_type)}</b>\n"
+        f"<b>Title:</b> {escape(task['title'])}\n"
+        f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
+        f"{e('shield')} <b>Min Followers:</b> <b>{task['min_followers']}</b> | "
+        f"<b>Min Likes:</b> <b>{task['min_likes']}</b> | <b>Min Videos:</b> <b>{task['min_videos']}</b>\n"
+        f"{e('clock')} <b>Hold:</b> <b>{stay_label}</b> | <b>Cap:</b> <b>{cap}</b>"
+        f"{ch_note}"
+        f"</blockquote>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    btn("Manage Tasks", callback_data="admin:tasks", style="primary", emoji_key="tasks"),
+                    btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
+                ]
+            ]
+        ),
+    )
+
+
 @admin_router.message(AdminStates.task_chat_id)
 async def msg_task_chat_id(message: Message, bot: Bot, state: FSMContext) -> None:
     try:
@@ -1518,6 +2005,12 @@ async def _render_settings(message: Message, db: Database) -> None:
     cond = s.get("ref_condition", "BOTH").upper()
     ip_on = s.get("ip_verify_enabled", "true").lower() == "true"
     x_on = s.get("x_tasks_enabled", "true").lower() == "true"
+    tt_on = s.get("tt_tasks_enabled", "true").lower() == "true"
+    tt_provider_label = (
+        "socially + tiktok-private-api"
+        if config.tiktok_profile_source == "socially"
+        else "tiktok-private-api"
+    )
     task_ch = s.get("task_channel", "").strip() or "Not set"
     payout_ch = s.get("payout_channel_id", "").strip() or "Not set"
 
@@ -1531,6 +2024,8 @@ async def _render_settings(message: Message, db: Database) -> None:
         f"{e('shield')} <b>IP Verification:</b> <b>{'ON' if ip_on else 'OFF'}</b>\n"
         f"{e('link')} <b>X (Twitter) Tasks:</b> <b>{'ON' if x_on else 'OFF'}</b> "
         f"(Provider: <code>{escape(config.x_provider)}</code>)\n"
+        f"{e('fire')} <b>TikTok Tasks:</b> <b>{'ON' if tt_on else 'OFF'}</b> "
+        f"(Provider: <code>{escape(tt_provider_label)}</code>)\n"
         f"{e('channel')} <b>Task Channel:</b> <code>{escape(task_ch)}</code>\n"
         f"{e('trophy')} <b>Payout Channel:</b> <code>{escape(payout_ch)}</code>"
         f"</blockquote>\n\n"
@@ -1556,6 +2051,14 @@ async def _render_settings(message: Message, db: Database) -> None:
                     callback_data="admin:toggle_x_tasks",
                     style="success" if x_on else "danger",
                     emoji_key="link",
+                ),
+            ],
+            [
+                btn(
+                    f"TikTok Tasks: {'ON' if tt_on else 'OFF'}",
+                    callback_data="admin:toggle_tt_tasks",
+                    style="success" if tt_on else "danger",
+                    emoji_key="fire",
                 ),
             ],
             [
@@ -1772,6 +2275,20 @@ async def cb_admin_toggle_x_tasks(callback: CallbackQuery, db: Database) -> None
     if callback.message:
         await _render_settings(callback.message, db)
     await callback.answer(f"X (Twitter) Tasks turned {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data == "admin:toggle_tt_tasks")
+async def cb_admin_toggle_tt_tasks(callback: CallbackQuery, db: Database) -> None:
+    current = (await db.get_setting("tt_tasks_enabled", "true")).lower() == "true"
+    new_val = "false" if current else "true"
+    await db.set_setting("tt_tasks_enabled", new_val)
+    try:
+        await publish_global_event("task_updated", {"action": "updated", "tt_tasks_enabled": new_val == "true"})
+    except Exception:
+        pass
+    if callback.message:
+        await _render_settings(callback.message, db)
+    await callback.answer(f"TikTok Tasks turned {'ON' if new_val == 'true' else 'OFF'}.")
 
 
 @admin_router.callback_query(F.data.startswith("admin:setcond:"))
@@ -2170,6 +2687,7 @@ PLATFORM_LABELS: dict[str, str] = {
     "any": "Any Task",
     "twitter": "X (Twitter)",
     "telegram": "Telegram",
+    "tiktok": "TikTok",
 }
 
 COMMISSION_MODE_LABELS: dict[str, str] = {
@@ -2194,6 +2712,7 @@ async def _render_rr_hub(
 
     req_fj = s.get("adv_ref_require_force_join", "true").lower() == "true"
     req_x = s.get("adv_ref_require_x_connect", "true").lower() == "true"
+    req_tt = s.get("adv_ref_require_tt_connect", "false").lower() == "true"
     min_tasks = int(s.get("adv_ref_min_tasks", "1") or 0)
     plat = (s.get("adv_ref_task_platform", "twitter") or "any").lower()
     plat_label = PLATFORM_LABELS.get(plat, "Any Task")
@@ -2209,6 +2728,8 @@ async def _render_rr_hub(
         adv_parts.append("Force-Join")
     if req_x:
         adv_parts.append("X Connect")
+    if req_tt:
+        adv_parts.append("TikTok Connect")
     if min_tasks > 0:
         adv_parts.append(f"{min_tasks}+ {plat_label}")
     adv_summary = ", ".join(adv_parts) if adv_parts else "No rules"
@@ -2424,6 +2945,7 @@ async def _render_adv_rules_menu(
     s = await db.get_all_settings()
     req_fj = s.get("adv_ref_require_force_join", "true").lower() == "true"
     req_x = s.get("adv_ref_require_x_connect", "true").lower() == "true"
+    req_tt = s.get("adv_ref_require_tt_connect", "false").lower() == "true"
     min_tasks = max(0, int(s.get("adv_ref_min_tasks", "1") or 0))
     plat = (s.get("adv_ref_task_platform", "twitter") or "any").lower()
     if plat not in PLATFORM_LABELS:
@@ -2435,6 +2957,7 @@ async def _render_adv_rules_menu(
         f"A referred friend counts as a <b>Qualified Referral</b> (for Tiers &amp; Qualified Commission) once they satisfy:\n\n"
         f"• <b>Force-Join Required:</b> <b>{'ON' if req_fj else 'OFF'}</b>\n"
         f"• <b>X Account Connect Required:</b> <b>{'ON' if req_x else 'OFF'}</b>\n"
+        f"• <b>TikTok Connect Required:</b> <b>{'ON' if req_tt else 'OFF'}</b>\n"
         f"• <b>Min Valid Tasks:</b> <code>{min_tasks}</code>\n"
         f"• <b>Task Platform Filter:</b> <b>{PLATFORM_LABELS[plat]}</b>"
         f"</blockquote>"
@@ -2469,19 +2992,34 @@ async def _render_adv_rules_menu(
             ],
             [
                 btn(
+                    f"Require TikTok Connect: {'ON' if req_tt else 'OFF'}",
+                    callback_data="admin:rr:adv:toggle:tt",
+                    style="success" if req_tt else "danger",
+                    emoji_key="fire",
+                ),
+            ],
+            [
+                btn(
                     "Any Task",
                     callback_data="admin:rr:adv:plat:any",
                     style="success" if plat == "any" else "primary",
                 ),
                 btn(
-                    "X (Twitter) Only",
+                    "X (Twitter)",
                     callback_data="admin:rr:adv:plat:twitter",
                     style="success" if plat == "twitter" else "primary",
                 ),
+            ],
+            [
                 btn(
-                    "Telegram Only",
+                    "Telegram",
                     callback_data="admin:rr:adv:plat:telegram",
                     style="success" if plat == "telegram" else "primary",
+                ),
+                btn(
+                    "TikTok",
+                    callback_data="admin:rr:adv:plat:tiktok",
+                    style="success" if plat == "tiktok" else "primary",
                 ),
             ],
             preset_row,
@@ -2507,14 +3045,17 @@ async def cb_admin_rr_adv(
     await callback.answer()
 
 
-@admin_router.callback_query(F.data.in_({"admin:rr:adv:toggle:fj", "admin:rr:adv:toggle:x"}))
+@admin_router.callback_query(
+    F.data.in_({"admin:rr:adv:toggle:fj", "admin:rr:adv:toggle:x", "admin:rr:adv:toggle:tt"})
+)
 async def cb_admin_rr_adv_toggle(callback: CallbackQuery, db: Database) -> None:
-    key = (
-        "adv_ref_require_force_join"
-        if callback.data.endswith(":fj")
-        else "adv_ref_require_x_connect"
-    )
-    cur = (await db.get_setting(key, "true")).lower() == "true"
+    if callback.data.endswith(":fj"):
+        key, default = "adv_ref_require_force_join", "true"
+    elif callback.data.endswith(":tt"):
+        key, default = "adv_ref_require_tt_connect", "false"
+    else:
+        key, default = "adv_ref_require_x_connect", "true"
+    cur = (await db.get_setting(key, default)).lower() == "true"
     new_val = "false" if cur else "true"
     await db.set_setting(key, new_val)
     await invalidate_rewards_caches(db, broadcast=True)
@@ -3184,7 +3725,7 @@ async def cb_admin_rr_quest_cycle_platform(callback: CallbackQuery, db: Database
     if not quest:
         await callback.answer("Quest not found.", show_alert=True)
         return
-    order = ["any", "twitter", "telegram"]
+    order = ["any", "twitter", "telegram", "tiktok"]
     cur = (quest.get("platform_filter") or "any").lower()
     nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "any"
     await update_reward_quest(db, quest_id, platform_filter=nxt)
@@ -3340,7 +3881,10 @@ async def msg_quest_add_title(message: Message, state: FSMContext) -> None:
                 [
                     btn("Any Task", callback_data="admin:rr:quest:addplat:any", style="primary"),
                     btn("X (Twitter)", callback_data="admin:rr:quest:addplat:twitter", style="primary"),
+                ],
+                [
                     btn("Telegram", callback_data="admin:rr:quest:addplat:telegram", style="primary"),
+                    btn("TikTok", callback_data="admin:rr:quest:addplat:tiktok", style="primary"),
                 ],
                 [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
             ]

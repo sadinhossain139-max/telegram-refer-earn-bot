@@ -53,6 +53,16 @@ from x_service import (
     verify_x_connect,
     verify_x_task_action,
 )
+from tiktok_service import (
+    TikTokServiceError,
+    check_tiktok_task_eligibility,
+    ensure_fresh_tiktok_profile,
+    serialize_tiktok_account,
+    start_tiktok_connect,
+    sync_tiktok_account,
+    verify_tiktok_connect,
+    verify_tiktok_task_action,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -178,8 +188,13 @@ def _serialize_available_task(
         "task_type": (t.get("task_type") or "tg_join").lower(),
         "target_x_handle": t.get("target_x_handle"),
         "target_tweet_id": t.get("target_tweet_id"),
+        "target_tt_handle": t.get("target_tt_handle"),
+        "target_tt_sec_uid": t.get("target_tt_sec_uid"),
+        "target_tt_video_id": t.get("target_tt_video_id"),
         "min_followers": int(t.get("min_followers") or 0),
         "min_account_age_days": int(t.get("min_account_age_days") or 0),
+        "min_likes": int(t.get("min_likes") or 0),
+        "min_videos": int(t.get("min_videos") or 0),
         "eligibility": eligibility if eligibility is not None else {"eligible": True, "reasons": []},
     }
 
@@ -254,6 +269,10 @@ class XConnectStartRequest(BaseModel):
     username: str
 
 
+class TikTokConnectStartRequest(BaseModel):
+    username: str
+
+
 # ------------------------------------------------------------------
 # Router Factory
 # ------------------------------------------------------------------
@@ -284,6 +303,10 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             x_sync_days = max(1, int(settings.get("x_sync_interval_days", "7")))
         except (TypeError, ValueError):
             x_sync_days = 7
+        try:
+            tt_sync_days = max(1, int(settings.get("tt_sync_interval_days", "7")))
+        except (TypeError, ValueError):
+            tt_sync_days = 7
         return {
             "ref_reward": float(Decimal(settings.get("ref_reward", "0.05"))),
             "ref_condition": settings.get("ref_condition", "BOTH").upper(),
@@ -292,6 +315,8 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "ip_verify_enabled": settings.get("ip_verify_enabled", "true").lower() == "true",
             "x_tasks_enabled": settings.get("x_tasks_enabled", "true").lower() == "true",
             "x_sync_interval_days": x_sync_days,
+            "tt_tasks_enabled": settings.get("tt_tasks_enabled", "true").lower() == "true",
+            "tt_sync_interval_days": tt_sync_days,
             "task_channel_url": task_ch_url,
             "payout_channel_url": payout_ch_url,
             "bot_username": bot_username,
@@ -414,6 +439,13 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 logger.warning("Could not fetch user_x_accounts for %s: %s", user_id, exc)
                 return None
 
+        async def _safe_get_tiktok_account() -> Optional[dict[str, Any]]:
+            try:
+                return await db.get_user_tiktok_account(user_id)
+            except Exception as exc:
+                logger.warning("Could not fetch user_tiktok_accounts for %s: %s", user_id, exc)
+                return None
+
         async def _safe_get_rewards_summary() -> dict[str, Any]:
             try:
                 return await get_rewards_summary(db, user_id)
@@ -434,6 +466,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             force_join,
             recent_payouts,
             x_account_row,
+            tiktok_account_row,
             rewards_summary,
         ) = await asyncio.gather(
             db.get_referral_stats(user_id),
@@ -442,6 +475,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             _check_force_join(user_id),
             db.get_recent_approved_payouts(limit=10),
             _safe_get_x_account(),
+            _safe_get_tiktok_account(),
             _safe_get_rewards_summary(),
         )
 
@@ -479,6 +513,10 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             x_account_row,
             sync_interval_days=int(public_settings.get("x_sync_interval_days", 7)),
         )
+        tiktok_account = serialize_tiktok_account(
+            tiktok_account_row,
+            sync_interval_days=int(public_settings.get("tt_sync_interval_days", 7)),
+        )
 
         return {
             "user": _serialize_user(user),
@@ -486,6 +524,8 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "warnings": int(user.get("warnings_count", 0)),
             "wallet_bep20": user.get("wallet_bep20"),
             "x_account": x_account,
+            "tiktok_account": tiktok_account,
+            "tt_tasks_enabled": bool(public_settings.get("tt_tasks_enabled", True)),
             "referrals": {
                 "total_referrals": ref_stats["total_referrals"],
                 "credited_referrals": ref_stats["credited_referrals"],
@@ -526,6 +566,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
         x_enabled = (await db.get_setting("x_tasks_enabled", "true")).lower() == "true"
+        tt_enabled = (await db.get_setting("tt_tasks_enabled", "true")).lower() == "true"
 
         async def _safe_get_x_account() -> Optional[dict[str, Any]]:
             try:
@@ -533,17 +574,33 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             except Exception:
                 return None
 
-        available, monitoring, history, x_account = await asyncio.gather(
-            db.get_available_tasks_for_user(user_id, include_x=x_enabled),
+        async def _safe_get_tt_account() -> Optional[dict[str, Any]]:
+            try:
+                return await db.get_user_tiktok_account(user_id)
+            except Exception:
+                return None
+
+        available, monitoring, history, x_account, tt_account = await asyncio.gather(
+            db.get_available_tasks_for_user(
+                user_id, include_x=x_enabled, include_tiktok=tt_enabled
+            ),
             db.get_active_monitored_tasks(user_id),
             db.get_user_task_history(user_id, limit=50),
             _safe_get_x_account(),
+            _safe_get_tt_account(),
         )
+
+        def _compute_elig(t: dict[str, Any]) -> dict[str, Any]:
+            plat = (t.get("platform") or "telegram").lower()
+            if plat == "twitter":
+                return check_x_task_eligibility(x_account, t)
+            if plat == "tiktok":
+                return check_tiktok_task_eligibility(tt_account, t)
+            return {"eligible": True, "reasons": []}
+
         return {
             "available": [
-                _serialize_available_task(
-                    t, eligibility=check_x_task_eligibility(x_account, t)
-                )
+                _serialize_available_task(t, eligibility=_compute_elig(t))
                 for t in available
             ],
             "monitoring": [_serialize_monitored_task(m) for m in monitoring],
@@ -643,6 +700,54 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 try:
                     verified, fail_msg = await verify_x_task_action(x_account, task)
                 except XServiceError as exc:
+                    return JSONResponse(
+                        status_code=exc.status_code,
+                        content={"joined": False, "message": exc.message, **exc.extra},
+                    )
+
+                if not verified:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"joined": False, "message": fail_msg},
+                    )
+            elif platform == "tiktok":
+                if (await db.get_setting("tt_tasks_enabled", "true")).lower() != "true":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"joined": False, "message": "TikTok tasks are currently paused."},
+                    )
+
+                # Per-user TikTok verify cooldown (15s)
+                cd_remaining = await db.check_and_set_cooldown(
+                    f"tt:cd:{user_id}:{task_id}", ttl=15
+                )
+                if cd_remaining > 0:
+                    return JSONResponse(
+                        status_code=429,
+                        content={
+                            "joined": False,
+                            "cooldown_seconds": cd_remaining,
+                            "message": f"Please wait {cd_remaining}s before retrying verification.",
+                        },
+                    )
+
+                tt_account = await ensure_fresh_tiktok_profile(db, user_id)
+                elig = check_tiktok_task_eligibility(tt_account, task)
+                if not elig["eligible"]:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "joined": False,
+                            "eligible": False,
+                            "reasons": elig["reasons"],
+                            "message": elig["reasons"][0],
+                        },
+                    )
+
+                assert tt_account is not None
+                try:
+                    verified, fail_msg = await verify_tiktok_task_action(tt_account, task)
+                except TikTokServiceError as exc:
                     return JSONResponse(
                         status_code=exc.status_code,
                         content={"joined": False, "message": exc.message, **exc.extra},
@@ -939,6 +1044,59 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 content={"ok": True, "x_account": account},
             )
         except XServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message, **exc.extra},
+            )
+
+    # --------------------------------------------------------------
+    # TikTok Bio-Code Linking & 7-Day Profile Sync (Phase TT-1)
+    # --------------------------------------------------------------
+    @api_router.post("/tiktok/connect/start")
+    async def api_tiktok_connect_start(
+        body: TikTokConnectStartRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await start_tiktok_connect(db, int(user["user_id"]), body.username)
+            return JSONResponse(status_code=200, content=res)
+        except TikTokServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message, **exc.extra},
+            )
+
+    @api_router.post("/tiktok/connect/verify")
+    async def api_tiktok_connect_verify(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            user_id = int(user["user_id"])
+            account = await verify_tiktok_connect(db, user_id)
+            await evaluate_adv_referral_qualification(db, user_id, bot)
+            return JSONResponse(
+                status_code=200,
+                content={"ok": True, "tiktok_account": account},
+            )
+        except TikTokServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message, **exc.extra},
+            )
+
+    @api_router.post("/tiktok/sync")
+    async def api_tiktok_sync(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            account = await sync_tiktok_account(
+                db, int(user["user_id"]), enforce_cooldown=True
+            )
+            return JSONResponse(
+                status_code=200,
+                content={"ok": True, "tiktok_account": account},
+            )
+        except TikTokServiceError as exc:
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"ok": False, "message": exc.message, **exc.extra},

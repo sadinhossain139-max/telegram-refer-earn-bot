@@ -42,6 +42,13 @@ class Config:
     x_cookie_auth_token: str = field(default_factory=lambda: os.getenv("X_COOKIE_AUTH_TOKEN", "").strip())
     x_cookie_ct0: str = field(default_factory=lambda: os.getenv("X_COOKIE_CT0", "").strip())
 
+    # TikTok Task Provider (Phase TT-1)
+    tiktok_api_key: str = field(default_factory=lambda: os.getenv("TIKTOK_API_KEY", "").strip())
+    tiktok_device_json: str = field(default_factory=lambda: os.getenv("TIKTOK_DEVICE_JSON", "").strip())
+    tiktok_profile_source: str = field(
+        default_factory=lambda: os.getenv("TIKTOK_PROFILE_SOURCE", "socially").strip().lower() or "socially"
+    )
+
     @property
     def use_webhook(self) -> bool:
         return bool(self.webhook_url)

@@ -20,6 +20,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForceJoinGate } from "./components/ForceJoinGate";
 import { SplashScreen } from "./components/SplashScreen";
 import { ToastProvider, useToast } from "./components/ToastProvider";
+import { TikTokConnectModal } from "./components/TikTokConnectModal";
 import { XConnectModal } from "./components/XConnectModal";
 import { HomePage } from "./pages/HomePage";
 import { PayoutPage } from "./pages/PayoutPage";
@@ -40,6 +41,7 @@ function TaskMineApp({ preferences, setPreferences }) {
   const [token, setToken] = useState(null);
   const [user, setUser] = useState(null);
   const [xAccount, setXAccount] = useState(null);
+  const [tiktokAccount, setTikTokAccount] = useState(null);
   const [settings, setSettings] = useState(null);
   const [referrals, setReferrals] = useState(null);
   const [recentPayouts, setRecentPayouts] = useState([]);
@@ -57,6 +59,7 @@ function TaskMineApp({ preferences, setPreferences }) {
   const [showDuplicateIpNotice, setShowDuplicateIpNotice] = useState(false);
   const [deepLinkTaskId, setDeepLinkTaskId] = useState(null);
   const [xModalOpen, setXModalOpen] = useState(false);
+  const [ttModalOpen, setTtModalOpen] = useState(false);
 
   const [activeTab, setActiveTab] = useState("home");
   const [tasksSubTab, setTasksSubTab] = useState("available");
@@ -169,6 +172,7 @@ function TaskMineApp({ preferences, setPreferences }) {
 
     setUser(bootRes.user);
     setXAccount(bootRes.x_account || null);
+    setTikTokAccount(bootRes.tiktok_account || null);
     setSettings(bootRes.settings);
     setReferrals(bootRes.referrals);
     setRecentPayouts(bootRes.recent_payouts || []);
@@ -283,6 +287,15 @@ function TaskMineApp({ preferences, setPreferences }) {
     [refreshTasks]
   );
 
+  const handleTikTokAccountUpdated = useCallback(
+    (nextTikTokAccount) => {
+      setTikTokAccount(nextTikTokAccount || null);
+      refreshTasks();
+      refreshRewards();
+    },
+    [refreshTasks, refreshRewards]
+  );
+
   const handleRealtimeEvent = useCallback(
     (msg) => {
       const type = msg?.type;
@@ -290,6 +303,10 @@ function TaskMineApp({ preferences, setPreferences }) {
 
       if (type === "x_account_updated") {
         setXAccount(payload);
+        refreshTasks();
+        refreshRewards();
+      } else if (type === "tiktok_account_updated") {
+        setTikTokAccount(payload);
         refreshTasks();
         refreshRewards();
       } else if (type === "rewards_updated") {
@@ -341,7 +358,9 @@ function TaskMineApp({ preferences, setPreferences }) {
           pushToast({
             type: "info",
             title:
-              payload.platform === "twitter"
+              payload.platform === "tiktok"
+                ? "New TikTok Task Dropped!"
+                : payload.platform === "twitter"
                 ? "New X Task Dropped!"
                 : "New Task Dropped!",
             message: payload.title
@@ -703,6 +722,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                 settings={settings}
                 referrals={referrals}
                 xAccount={xAccount}
+                tiktokAccount={tiktokAccount}
                 rewardsSummary={rewardsSummary}
                 recentPayouts={recentPayouts}
                 monitoringTasks={tasksData.monitoring}
@@ -723,6 +743,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                   handleSelectTab("rewards");
                 }}
                 onOpenXConnect={() => setXModalOpen(true)}
+                onOpenTikTokConnect={() => setTtModalOpen(true)}
                 onToast={pushToast}
               />
             </ErrorBoundary>
@@ -746,6 +767,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                 monitoring={tasksData.monitoring}
                 history={tasksData.history}
                 xAccount={xAccount}
+                tiktokAccount={tiktokAccount}
                 serverOffsetMs={serverOffsetMs}
                 deepLinkTaskId={deepLinkTaskId}
                 onClearDeepLink={() => setDeepLinkTaskId(null)}
@@ -756,6 +778,8 @@ function TaskMineApp({ preferences, setPreferences }) {
                 }}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onXAccountUpdated={handleXAccountUpdated}
+                onOpenTikTokConnect={() => setTtModalOpen(true)}
+                onTikTokAccountUpdated={handleTikTokAccountUpdated}
                 onToast={pushToast}
                 animationsEnabled={animationsEnabled}
               />
@@ -839,12 +863,15 @@ function TaskMineApp({ preferences, setPreferences }) {
                 settings={settings}
                 referrals={referrals}
                 xAccount={xAccount}
+                tiktokAccount={tiktokAccount}
                 commissionEarned={rewardsData?.commission?.total_earned ?? 0}
                 preferences={preferences}
                 onPreferencesChange={setPreferences}
                 onRecheckForceJoin={handleRecheckForceJoinFromProfile}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onXAccountUpdated={handleXAccountUpdated}
+                onOpenTikTokConnect={() => setTtModalOpen(true)}
+                onTikTokAccountUpdated={handleTikTokAccountUpdated}
                 onNavigateRewardsTiers={() => {
                   setRewardsSubTab("tiers");
                   handleSelectTab("rewards");
@@ -861,6 +888,14 @@ function TaskMineApp({ preferences, setPreferences }) {
         isOpen={xModalOpen}
         onClose={() => setXModalOpen(false)}
         onConnected={handleXAccountUpdated}
+        onToast={pushToast}
+        animationsEnabled={animationsEnabled}
+      />
+
+      <TikTokConnectModal
+        isOpen={ttModalOpen}
+        onClose={() => setTtModalOpen(false)}
+        onConnected={handleTikTokAccountUpdated}
         onToast={pushToast}
         animationsEnabled={animationsEnabled}
       />

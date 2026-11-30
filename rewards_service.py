@@ -58,7 +58,7 @@ async def get_user_task_counts(db: Database, user_id: int) -> dict[str, int]:
     """
     Count non-penalized completed tasks (status IN ('monitoring', 'completed_safe'))
     grouped by platform.
-    Returns: {"any": total_valid, "twitter": x_valid, "telegram": tg_valid}
+    Returns: {"any": total_valid, "twitter": x_valid, "telegram": tg_valid, "tiktok": tt_valid}
     """
     assert db.pool is not None
     row = await db.pool.fetchrow(
@@ -70,7 +70,10 @@ async def get_user_task_counts(db: Database, user_id: int) -> dict[str, int]:
             )::INT AS x_valid,
             COUNT(*) FILTER (
                 WHERE LOWER(COALESCE(t.platform, 'telegram')) = 'telegram'
-            )::INT AS tg_valid
+            )::INT AS tg_valid,
+            COUNT(*) FILTER (
+                WHERE LOWER(COALESCE(t.platform, 'telegram')) = 'tiktok'
+            )::INT AS tt_valid
         FROM user_tasks ut
         JOIN tasks t ON t.id = ut.task_id
         WHERE ut.user_id = $1
@@ -79,11 +82,12 @@ async def get_user_task_counts(db: Database, user_id: int) -> dict[str, int]:
         user_id,
     )
     if not row:
-        return {"any": 0, "twitter": 0, "telegram": 0}
+        return {"any": 0, "twitter": 0, "telegram": 0, "tiktok": 0}
     return {
         "any": int(row["total_valid"] or 0),
         "twitter": int(row["x_valid"] or 0),
         "telegram": int(row["tg_valid"] or 0),
+        "tiktok": int(row["tt_valid"] or 0),
     }
 
 
@@ -170,11 +174,17 @@ async def evaluate_adv_referral_qualification(
             if not x_account:
                 return False
 
+        # Rule 2b: Optional TikTok Account Connected
+        if settings.get("adv_ref_require_tt_connect", "false").lower() == "true":
+            tt_account = await db.get_user_tiktok_account(user_id)
+            if not tt_account:
+                return False
+
         # Rule 3: Minimum valid completed tasks (with platform filter)
         min_tasks = max(0, _to_int(settings.get("adv_ref_min_tasks", "1"), 1))
         if min_tasks > 0:
             platform_filter = (settings.get("adv_ref_task_platform", "twitter") or "any").lower()
-            if platform_filter not in ("any", "twitter", "telegram"):
+            if platform_filter not in ("any", "twitter", "telegram", "tiktok"):
                 platform_filter = "any"
             counts = await get_user_task_counts(db, user_id)
             if counts.get(platform_filter, 0) < min_tasks:
@@ -536,7 +546,7 @@ async def claim_reward_quest(db: Database, user_id: int, quest_id: int) -> dict[
 
         counts = await get_user_task_counts(db, user_id)
         pf = (quest["platform_filter"] or "any").lower()
-        if pf not in ("any", "twitter", "telegram"):
+        if pf not in ("any", "twitter", "telegram", "tiktok"):
             pf = "any"
         progress = counts.get(pf, 0)
         target = int(quest["target_count"])
@@ -710,7 +720,7 @@ async def get_rewards_overview(db: Database, user: dict[str, Any]) -> dict[str, 
     for q in quest_rows:
         qid = int(q["id"])
         pf = (q["platform_filter"] or "any").lower()
-        if pf not in ("any", "twitter", "telegram"):
+        if pf not in ("any", "twitter", "telegram", "tiktok"):
             pf = "any"
         target = int(q["target_count"])
         raw_progress = task_counts.get(pf, 0)
@@ -761,6 +771,7 @@ async def get_rewards_overview(db: Database, user: dict[str, Any]) -> dict[str, 
             "rules": {
                 "require_force_join": settings.get("adv_ref_require_force_join", "true").lower() == "true",
                 "require_x_connect": settings.get("adv_ref_require_x_connect", "true").lower() == "true",
+                "require_tt_connect": settings.get("adv_ref_require_tt_connect", "false").lower() == "true",
                 "min_tasks": max(0, _to_int(settings.get("adv_ref_min_tasks", "1"), 1)),
                 "task_platform": (settings.get("adv_ref_task_platform", "twitter") or "any").lower(),
             },
@@ -824,7 +835,8 @@ async def get_rewards_summary(db: Database, user_id: int) -> dict[str, Any]:
               AND (
                   (LOWER(COALESCE(rq.platform_filter, 'any')) = 'twitter' AND $2 >= rq.target_count)
                   OR (LOWER(COALESCE(rq.platform_filter, 'any')) = 'telegram' AND $3 >= rq.target_count)
-                  OR (LOWER(COALESCE(rq.platform_filter, 'any')) NOT IN ('twitter', 'telegram') AND $4 >= rq.target_count)
+                  OR (LOWER(COALESCE(rq.platform_filter, 'any')) = 'tiktok' AND $4 >= rq.target_count)
+                  OR (LOWER(COALESCE(rq.platform_filter, 'any')) NOT IN ('twitter', 'telegram', 'tiktok') AND $5 >= rq.target_count)
               )
               AND NOT EXISTS (
                   SELECT 1 FROM user_reward_claims urc
@@ -836,6 +848,7 @@ async def get_rewards_summary(db: Database, user_id: int) -> dict[str, Any]:
             user_id,
             task_counts["twitter"],
             task_counts["telegram"],
+            task_counts["tiktok"],
             task_counts["any"],
         )
         or 0
@@ -1201,7 +1214,7 @@ async def create_reward_quest(
 ) -> dict[str, Any]:
     assert db.pool is not None
     pf = (platform_filter or "any").lower()
-    if pf not in ("any", "twitter", "telegram"):
+    if pf not in ("any", "twitter", "telegram", "tiktok"):
         pf = "any"
     next_order = int(
         await db.pool.fetchval("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM reward_quests") or 1

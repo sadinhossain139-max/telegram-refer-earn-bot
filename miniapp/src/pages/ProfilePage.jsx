@@ -30,6 +30,7 @@ import {
 } from "../lib/tg";
 import { formatShortDate, formatUsdt } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
+import { TikTokLogo } from "../components/BrandIcons";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const RULE_BADGES = {
@@ -70,12 +71,15 @@ export function ProfilePage({
   settings,
   referrals,
   xAccount,
+  tiktokAccount = null,
   commissionEarned = 0,
   preferences,
   onPreferencesChange,
   onRecheckForceJoin,
   onOpenXConnect,
   onXAccountUpdated,
+  onOpenTikTokConnect,
+  onTikTokAccountUpdated,
   onNavigateRewardsTiers,
   onToast,
   animationsEnabled = true,
@@ -84,6 +88,7 @@ export function ProfilePage({
   const [copiedRef, setCopiedRef] = useState(false);
   const [recheckingFj, setRecheckingFj] = useState(false);
   const [syncingX, setSyncingX] = useState(false);
+  const [syncingTikTok, setSyncingTikTok] = useState(false);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
   const tgUser = getTelegramWebApp()?.initDataUnsafe?.user;
@@ -95,6 +100,7 @@ export function ProfilePage({
   const refCondition = (settings?.ref_condition || "BOTH").toUpperCase();
   const ruleBadge = RULE_BADGES[refCondition] || RULE_BADGES.BOTH;
   const xTasksEnabled = settings?.x_tasks_enabled !== false;
+  const ttTasksEnabled = settings?.tt_tasks_enabled !== false;
 
   const totalInvited = Number(referrals?.total_referrals ?? 0);
   const verifiedRefs = Number(referrals?.credited_referrals ?? 0);
@@ -192,6 +198,33 @@ export function ProfilePage({
     }
   };
 
+  const handleSyncTikTokStats = async () => {
+    if (syncingTikTok) return;
+    setSyncingTikTok(true);
+    haptic("medium");
+    try {
+      const res = await api.syncTikTokAccount();
+      if (res?.ok && res?.tiktok_account) {
+        haptic("success");
+        onTikTokAccountUpdated?.(res.tiktok_account);
+        onToast?.({
+          type: "success",
+          title: "TikTok Profile Synced!",
+          message: `@${res.tiktok_account.tt_username} · ${Number(res.tiktok_account.followers_count || 0).toLocaleString()} followers updated.`,
+        });
+      }
+    } catch (err) {
+      haptic("error");
+      onToast?.({
+        type: "error",
+        title: "Sync Unavailable",
+        message: err?.message || "Could not sync TikTok stats right now.",
+      });
+    } finally {
+      setSyncingTikTok(false);
+    }
+  };
+
   const prefRows = [
     {
       key: "haptics",
@@ -242,6 +275,13 @@ export function ProfilePage({
     xAccount &&
       (xAccount.can_sync_now ||
         (xAccount.next_sync_at && Date.parse(xAccount.next_sync_at) <= Date.now()))
+  );
+
+  const canSyncTikTok = Boolean(
+    tiktokAccount &&
+      (tiktokAccount.can_sync_now ||
+        (tiktokAccount.next_sync_at &&
+          Date.parse(tiktokAccount.next_sync_at) <= Date.now()))
   );
 
   return (
@@ -454,6 +494,123 @@ export function ProfilePage({
               ) : (
                 <div className="w-full py-2 px-3 rounded-xl bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
                   {formatNextSyncRemaining(xAccount.next_sync_at)}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 1.6 Connected TikTok Account Card */}
+      {ttTasksEnabled && (
+        <section className="tm-card p-4">
+          {!tiktokAccount ? (
+            <div className="space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
+                  <TikTokLogo className="w-9 h-9" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white">
+                    TikTok Account
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-snug">
+                    Connect your TikTok to unlock Follow, Comment &amp; Like USDT tasks
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  haptic("medium");
+                  onOpenTikTokConnect?.();
+                }}
+                className="w-full tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
+              >
+                <TikTokLogo className="w-4 h-4" />
+                <span>Connect TikTok</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center overflow-hidden shrink-0">
+                    <TikTokLogo className="w-8 h-8" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold text-white truncate">
+                      @{tiktokAccount.tt_username}
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate">
+                      {tiktokAccount.display_name || "Connected TikTok Profile"}
+                    </p>
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>Verified</span>
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Followers</p>
+                  <RollingNumber
+                    value={Number(tiktokAccount.followers_count || 0)}
+                    decimals={0}
+                    prefix=""
+                    animate={animationsEnabled}
+                    className="block text-sm font-extrabold text-white mt-0.5"
+                  />
+                </div>
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Total Likes</p>
+                  <RollingNumber
+                    value={Number(tiktokAccount.likes_count || 0)}
+                    decimals={0}
+                    prefix=""
+                    animate={animationsEnabled}
+                    className="block text-sm font-extrabold text-gold mt-0.5"
+                  />
+                </div>
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Videos</p>
+                  <p className="font-mono text-xs font-extrabold text-white mt-1">
+                    {Number(tiktokAccount.video_count || 0).toLocaleString()}
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+                  <p className="text-[10px] text-slate-400">Last Synced</p>
+                  <p className="font-mono text-xs font-bold text-emerald-200 mt-1">
+                    {formatRelativeAgo(tiktokAccount.last_synced_at)}
+                  </p>
+                </div>
+              </div>
+
+              {canSyncTikTok ? (
+                <button
+                  type="button"
+                  disabled={syncingTikTok}
+                  onClick={handleSyncTikTokStats}
+                  className="w-full py-2.5 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/45 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all disabled:opacity-60"
+                >
+                  {syncingTikTok ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Syncing TikTok Stats...</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Sync TikTok Stats</span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <div className="w-full py-2 px-3 rounded-xl bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
+                  {formatNextSyncRemaining(tiktokAccount.next_sync_at)}
                 </div>
               )}
             </div>

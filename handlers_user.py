@@ -32,6 +32,13 @@ from x_service import (
     ensure_fresh_x_profile,
     verify_x_task_action,
 )
+from tiktok_service import (
+    TT_TASK_TYPE_LABELS,
+    TikTokServiceError,
+    check_tiktok_task_eligibility,
+    ensure_fresh_tiktok_profile,
+    verify_tiktok_task_action,
+)
 
 logger = logging.getLogger(__name__)
 priority_router = Router(name="priority")
@@ -329,6 +336,44 @@ def build_task_card_view(
         )
         open_btn = btn(
             text="Open on X",
+            url=task["invite_link"],
+            style="primary",
+            emoji_key="link",
+        )
+    elif platform == "tiktok":
+        action_label = TT_TASK_TYPE_LABELS.get(task_type, "TikTok Action")
+        min_followers = int(task.get("min_followers") or 0)
+        min_likes = int(task.get("min_likes") or 0)
+        min_videos = int(task.get("min_videos") or 0)
+        reqs = []
+        if min_followers > 0:
+            reqs.append(f"{min_followers}+ Followers")
+        if min_likes > 0:
+            reqs.append(f"{min_likes}+ Likes")
+        if min_videos > 0:
+            reqs.append(f"{min_videos}+ Videos")
+        req_line = f"\n{e('shield')} <b>Requirements:</b> <b>{', '.join(reqs)}</b>" if reqs else ""
+        stay_line = "Instant Safe" if stay_hours <= 0 else f"{stay_hours} Hours"
+        rule_line = (
+            f"{e('verified')} <b>Instant Safe:</b> Reward is locked immediately after verification."
+            if stay_hours <= 0
+            else f"{e('warning')} <b>Rule:</b> Undoing this action before <b>{stay_hours} hours</b> "
+                 f"deducts your reward and adds a warning."
+        )
+        text = (
+            f"{e('fire')} <b>TikTok Task #{task['id']}</b>\n\n"
+            f"<blockquote>"
+            f"{e('link')} <b>Action:</b> <b>{action_label}</b>\n"
+            f"{e('channel')} <b>Task:</b> {title}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>"
+            f"{req_line}\n"
+            f"{e('clock')} <b>Hold Duration:</b> <b>{stay_line}</b>\n"
+            f"{e('live')} <b>Status:</b> <b>Active</b>"
+            f"</blockquote>\n\n"
+            f"{rule_line}"
+        )
+        open_btn = btn(
+            text="Open on TikTok",
             url=task["invite_link"],
             style="primary",
             emoji_key="link",
@@ -650,14 +695,21 @@ async def cb_refer(callback: CallbackQuery, db: Database, bot: Bot) -> None:
     if adv_enabled:
         req_fj = settings.get("adv_ref_require_force_join", "true").lower() == "true"
         req_x = settings.get("adv_ref_require_x_connect", "true").lower() == "true"
+        req_tt = settings.get("adv_ref_require_tt_connect", "false").lower() == "true"
         min_tasks = max(0, int(settings.get("adv_ref_min_tasks", "1") or 0))
         plat = (settings.get("adv_ref_task_platform", "twitter") or "any").lower()
-        plat_label = {"twitter": "X (Twitter)", "telegram": "Telegram"}.get(plat, "Any")
+        plat_label = {
+            "twitter": "X (Twitter)",
+            "telegram": "Telegram",
+            "tiktok": "TikTok",
+        }.get(plat, "Any")
         checklist: list[str] = []
         if req_fj:
             checklist.append("Join required channels")
         if req_x:
             checklist.append("Connect X account")
+        if req_tt:
+            checklist.append("Connect TikTok account")
         if min_tasks > 0:
             checklist.append(f"Complete {min_tasks}+ {plat_label} task(s)")
         rules_str = " + ".join(checklist) if checklist else "No extra requirements"
@@ -735,6 +787,31 @@ async def cb_profile(callback: CallbackQuery, db: Database) -> None:
     wallet = escape(user["wallet_bep20"]) if user["wallet_bep20"] else "Not set"
     joined = user["created_at"].strftime("%Y-%m-%d")
 
+    x_row = None
+    tt_row = None
+    try:
+        x_row = await db.get_user_x_account(callback.from_user.id)
+    except Exception:
+        pass
+    try:
+        tt_row = await db.get_user_tiktok_account(callback.from_user.id)
+    except Exception:
+        pass
+
+    x_summary = (
+        f"<code>@{escape(str(x_row['x_username']))}</code> "
+        f"({int(x_row.get('followers_count') or 0):,} followers)"
+        if x_row
+        else "Not linked"
+    )
+    tt_summary = (
+        f"<code>@{escape(str(tt_row['tt_username']))}</code> "
+        f"({int(tt_row.get('followers_count') or 0):,} followers · "
+        f"{int(tt_row.get('likes_count') or 0):,} likes)"
+        if tt_row
+        else "Not linked"
+    )
+
     text = (
         f"{e('profile')} <b>Profile &amp; Account Summary</b>\n\n"
         f"<blockquote>"
@@ -742,6 +819,8 @@ async def cb_profile(callback: CallbackQuery, db: Database) -> None:
         f"{e('usdt')} <b>Balance:</b> <code>${Decimal(user['balance']):.4f} USDT</code>\n"
         f"{e('trophy')} <b>Total Earned:</b> <code>${Decimal(user['total_earned']):.4f} USDT</code>\n"
         f"{e('withdraw')} <b>BEP-20 Wallet:</b> <code>{wallet}</code>\n"
+        f"{e('link')} <b>X Account:</b> {x_summary}\n"
+        f"{e('link')} <b>TikTok Account:</b> {tt_summary}\n"
         f"{e('refer')} <b>Referrals:</b> <b>{ref_stats['total_referrals']}</b> "
         f"(Credited: <b>{ref_stats['credited_referrals']}</b>)\n"
         f"{e('tasks')} <b>Completed Tasks:</b> <b>{user['tasks_completed_count']}</b>\n"
@@ -754,6 +833,7 @@ async def cb_profile(callback: CallbackQuery, db: Database) -> None:
         inline_keyboard=[
             [
                 btn("X (Twitter) Account", callback_data="profile:x", style="primary", emoji_key="link"),
+                btn("TikTok Account", callback_data="profile:tiktok", style="primary", emoji_key="link"),
             ],
             [
                 btn(f"Monitored ({len(monitored)})", callback_data="profile:monitored", style="primary", emoji_key="clock"),
@@ -832,6 +912,83 @@ async def cb_profile_x(callback: CallbackQuery, db: Database) -> None:
                 [
                     btn(
                         "Connect X in Task Mine App",
+                        web_app=WebAppInfo(url=f"{base_url}/app"),
+                        style="success",
+                        emoji_key="rocket",
+                    )
+                ]
+            )
+
+    rows.append([btn("Back to Profile", callback_data="menu:profile", style="danger", emoji_key="back")])
+    await safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@user_router.callback_query(F.data == "profile:tiktok")
+async def cb_profile_tiktok(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user or not callback.message:
+        return
+
+    user_id = callback.from_user.id
+    tt_row = None
+    try:
+        tt_row = await db.get_user_tiktok_account(user_id)
+    except Exception as exc:
+        logger.warning("Could not load TikTok account for user %s: %s", user_id, exc)
+
+    base_url = config.webhook_url.rstrip("/")
+    rows = []
+
+    if tt_row:
+        username = escape(str(tt_row["tt_username"]))
+        display_name = escape(str(tt_row.get("display_name") or tt_row["tt_username"]))
+        followers = int(tt_row.get("followers_count") or 0)
+        following = int(tt_row.get("following_count") or 0)
+        likes = int(tt_row.get("likes_count") or 0)
+        videos = int(tt_row.get("video_count") or 0)
+        privacy_label = "Private" if tt_row.get("is_private") else "Public"
+        synced_at = tt_row.get("last_synced_at")
+        synced_str = (
+            synced_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if isinstance(synced_at, datetime)
+            else "N/A"
+        )
+        text = (
+            f"{e('verified')} <b>TikTok Account Linked</b>\n\n"
+            f"<blockquote>"
+            f"{e('user')} <b>Handle:</b> <code>@{username}</code> ({display_name})\n"
+            f"{e('users')} <b>Followers:</b> <b>{followers:,}</b> | <b>Following:</b> <b>{following:,}</b>\n"
+            f"{e('fire')} <b>Likes:</b> <b>{likes:,}</b> | <b>Videos:</b> <b>{videos:,}</b>\n"
+            f"{e('shield')} <b>Privacy:</b> <b>{privacy_label}</b>\n"
+            f"<b>Last Synced:</b> <code>{synced_str}</code>"
+            f"</blockquote>\n\n"
+            "Open the Task Mine Mini App to sync your TikTok stats (once every 7 days) or complete TikTok tasks!"
+        )
+        if base_url.startswith("https://"):
+            rows.append(
+                [
+                    btn(
+                        "Sync / Manage in Mini App",
+                        web_app=WebAppInfo(url=f"{base_url}/app"),
+                        style="success",
+                        emoji_key="rocket",
+                    )
+                ]
+            )
+    else:
+        text = (
+            f"{e('link')} <b>Connect TikTok Account</b>\n\n"
+            f"<blockquote>"
+            "Link your TikTok account using our 1-tap Bio-Code verification in the Task Mine Mini App "
+            "to unlock high-paying TikTok Follow, Comment, and Like tasks!\n\n"
+            f"{e('shield')} <b>Limit:</b> 1 TikTok account per Telegram user (permanently bound by TikTok ID)."
+            f"</blockquote>"
+        )
+        if base_url.startswith("https://"):
+            rows.append(
+                [
+                    btn(
+                        "Connect TikTok in Task Mine App",
                         web_app=WebAppInfo(url=f"{base_url}/app"),
                         style="success",
                         emoji_key="rocket",
@@ -923,7 +1080,11 @@ async def _render_tasks_screen(
         )
         return
 
-    tasks = await db.get_available_tasks_for_user(user_id)
+    x_enabled = (await db.get_setting("x_tasks_enabled", "true")).lower() == "true"
+    tt_enabled = (await db.get_setting("tt_tasks_enabled", "true")).lower() == "true"
+    tasks = await db.get_available_tasks_for_user(
+        user_id, include_x=x_enabled, include_tiktok=tt_enabled
+    )
     if not tasks:
         text = (
             f"{e('tasks')} <b>Available Tasks</b>\n\n"
@@ -1016,6 +1177,35 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
             try:
                 verified, fail_msg = await verify_x_task_action(x_account, task)
             except XServiceError as exc:
+                await callback.answer(exc.message[:195], show_alert=True)
+                return
+
+            if not verified:
+                await callback.answer(fail_msg[:195], show_alert=True)
+                return
+        elif platform == "tiktok":
+            if (await db.get_setting("tt_tasks_enabled", "true")).lower() != "true":
+                await callback.answer("TikTok tasks are currently paused.", show_alert=True)
+                return
+
+            cd_rem = await db.check_and_set_cooldown(f"tt:cd:{user_id}:{task_id}", ttl=15)
+            if cd_rem > 0:
+                await callback.answer(
+                    f"Please wait {cd_rem}s before retrying TikTok verification.",
+                    show_alert=True,
+                )
+                return
+
+            tt_account = await ensure_fresh_tiktok_profile(db, user_id)
+            elig = check_tiktok_task_eligibility(tt_account, task)
+            if not elig["eligible"]:
+                await callback.answer(elig["reasons"][0][:195], show_alert=True)
+                return
+
+            assert tt_account is not None
+            try:
+                verified, fail_msg = await verify_tiktok_task_action(tt_account, task)
+            except TikTokServiceError as exc:
                 await callback.answer(exc.message[:195], show_alert=True)
                 return
 

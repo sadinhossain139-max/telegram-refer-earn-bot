@@ -15,6 +15,12 @@ from db import Database
 from emojis import e
 from realtime import publish_user_event
 from x_provider import XAccountNotFoundError, XProviderError, XRateLimitError, get_x_provider
+from tiktok_provider import (
+    TikTokAccountNotFoundError,
+    TikTokProviderError,
+    TikTokRateLimitError,
+    get_tiktok_provider,
+)
 
 logger = logging.getLogger(__name__)
 monitor_router = Router(name="monitor")
@@ -228,6 +234,100 @@ async def _process_expired_x_tasks(bot: Bot, db: Database) -> None:
         await asyncio.sleep(0.2)
 
 
+async def _process_expired_tiktok_tasks(bot: Bot, db: Database) -> None:
+    """
+    Cost-saving TikTok hold verification:
+    Never polls active TikTok tasks every 10 minutes. Only runs a single check
+    when `platform='tiktok'`, `status='monitoring'`, and `expires_at <= NOW()`.
+    - `tt_follow`: re-verifies via `check_following(...)`.
+    - `tt_comment` / `tt_like`: marks `completed_safe` (already verified at claim time).
+    - Still valid -> marks `completed_safe` and emits `task_safe`.
+    - Unfollowed -> calls `penalize_early_leave` (deducts reward, adds warning, emits `task_penalized`).
+    - Temporary API/rate-limit error -> skips cleanly and retries next cycle without false penalty.
+    """
+    try:
+        records = await db.get_expired_tiktok_monitoring_records()
+    except Exception as exc:
+        logger.debug("Could not fetch expired TikTok monitoring records: %s", exc)
+        return
+
+    if not records:
+        return
+
+    provider = get_tiktok_provider()
+    for record in records:
+        user_id = int(record["user_id"])
+        task_id = int(record["task_id"])
+        task_type = (record.get("task_type") or "tt_follow").lower()
+        tt_username = (record.get("tt_username") or "").strip().lstrip("@").lower()
+        tt_user_id = str(record.get("tt_user_id") or "").strip()
+        tt_sec_uid = str(record.get("tt_sec_uid") or "").strip()
+
+        if task_type == "tt_follow":
+            if not tt_username and not tt_user_id:
+                await penalize_early_leave(bot, db, record)
+                continue
+
+            target_handle = (record.get("target_tt_handle") or "").strip().lstrip("@").lower()
+            target_sec_uid = (record.get("target_tt_sec_uid") or "").strip() or None
+            user_account = {
+                "tt_user_id": tt_user_id,
+                "tt_sec_uid": tt_sec_uid,
+                "tt_username": tt_username,
+                "is_private": bool(record.get("is_private", False)),
+            }
+
+            try:
+                still_valid = (
+                    await provider.check_following(
+                        user_account,
+                        target_handle,
+                        target_sec_uid=target_sec_uid,
+                    )
+                    if (target_handle or target_sec_uid)
+                    else True
+                )
+            except TikTokAccountNotFoundError:
+                still_valid = False
+            except (TikTokRateLimitError, TikTokProviderError) as exc:
+                logger.warning(
+                    "Temporary TikTok API error checking expired task #%s for user %s (@%s); "
+                    "will retry next cycle: %s",
+                    task_id,
+                    user_id,
+                    tt_username,
+                    exc,
+                )
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "Unexpected error checking expired TikTok task #%s for user %s: %s",
+                    task_id,
+                    user_id,
+                    exc,
+                )
+                continue
+        else:
+            # Comment and Like tasks were verified at claim time; mark safe upon expiry
+            still_valid = True
+
+        if still_valid:
+            marked = await db.mark_user_task_completed_safe(record["user_task_id"])
+            if marked:
+                try:
+                    await publish_user_event(user_id, "task_safe", {"task_id": task_id})
+                except Exception as exc:
+                    logger.debug(
+                        "Could not publish TikTok task_safe event for %s: %s",
+                        user_id,
+                        exc,
+                    )
+        else:
+            await penalize_early_leave(bot, db, record)
+
+        await asyncio.sleep(0.25)
+
+
 async def _run_daily_x_batch_sync(db: Database) -> None:
     """
     Refresh up to 50 stale X accounts (last_synced_at <= NOW() - 7 days)
@@ -353,6 +453,9 @@ async def run_leave_monitor_worker(bot: Bot, db: Database) -> None:
 
             # 3. X (Twitter) Single End-of-Stay Verification (expired tasks only)
             await _process_expired_x_tasks(bot, db)
+
+            # 3b. TikTok Single End-of-Stay Verification (expired tasks only)
+            await _process_expired_tiktok_tasks(bot, db)
 
             # 4. Daily X Profile Batch Sync (up to 50 stale accounts per day)
             now_mono = time.monotonic()

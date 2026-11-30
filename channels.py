@@ -127,6 +127,8 @@ def _build_task_channel_post(
     task_type = (task.get("task_type") or "tg_join").lower()
     min_followers = int(task.get("min_followers") or 0)
     min_age_days = int(task.get("min_account_age_days") or 0)
+    min_likes = int(task.get("min_likes") or 0)
+    min_videos = int(task.get("min_videos") or 0)
 
     stay_label = "Instant Safe" if stay_hours <= 0 else f"{stay_hours} Hours"
 
@@ -150,6 +152,34 @@ def _build_task_channel_post(
         )
         details_block = (
             f"{e('link')} <b>Platform:</b> <b>X (Twitter)</b>\n"
+            f"{e('tasks')} <b>Action:</b> <b>{action_label}</b>\n"
+            f"{e('channel')} <b>Task:</b> {title}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>"
+            f"{req_line}\n"
+            f"{e('clock')} <b>Stay / Hold:</b> <b>{stay_label}</b>\n"
+            f"{e('users')} <b>Slots:</b> <b>{slots}</b>"
+        )
+    elif platform == "tiktok":
+        tt_action_labels = {
+            "tt_follow": "Follow Account",
+            "tt_comment": "Comment on Video",
+            "tt_like": "Like Video",
+        }
+        action_label = tt_action_labels.get(task_type, "TikTok Action")
+        req_parts = []
+        if min_followers > 0:
+            req_parts.append(f"{min_followers}+ Followers")
+        if min_likes > 0:
+            req_parts.append(f"{min_likes}+ Likes")
+        if min_videos > 0:
+            req_parts.append(f"{min_videos}+ Videos")
+        req_line = (
+            f"\n{e('shield')} <b>Requirements:</b> <b>{', '.join(req_parts)}</b>"
+            if req_parts
+            else ""
+        )
+        details_block = (
+            f"{e('link')} <b>Platform:</b> <b>TikTok</b>\n"
             f"{e('tasks')} <b>Action:</b> <b>{action_label}</b>\n"
             f"{e('channel')} <b>Task:</b> {title}\n"
             f"{e('usdt')} <b>Reward:</b> <code>+${reward:.4f} USDT</code>"

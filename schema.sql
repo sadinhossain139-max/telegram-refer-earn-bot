@@ -222,4 +222,37 @@ FROM (VALUES
 ) AS v(title, description, platform_filter, target_count, reward_usdt, sort_order)
 WHERE NOT EXISTS (SELECT 1 FROM reward_quests LIMIT 1);
 
+-- ------------------------------------------------------------------
+-- Phase TT-1 Migration: TikTok Account Linking & Task Columns
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_tiktok_accounts (
+    user_id         BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    tt_user_id      TEXT UNIQUE NOT NULL,
+    tt_sec_uid      TEXT,
+    tt_username     TEXT NOT NULL,
+    display_name    TEXT,
+    followers_count INT DEFAULT 0,
+    following_count INT DEFAULT 0,
+    likes_count     BIGINT DEFAULT 0,
+    video_count     INT DEFAULT 0,
+    is_private      BOOLEAN DEFAULT FALSE,
+    verified_at     TIMESTAMPTZ DEFAULT NOW(),
+    last_synced_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_tiktok_accounts_username ON user_tiktok_accounts (LOWER(tt_username));
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tt_handle TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tt_sec_uid TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tt_video_id TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS min_likes BIGINT DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS min_videos INT DEFAULT 0;
+
+INSERT INTO settings (key, value) VALUES
+    ('tt_tasks_enabled', 'true'),
+    ('tt_sync_interval_days', '7'),
+    ('adv_ref_require_tt_connect', 'false')
+ON CONFLICT (key) DO NOTHING;
+
+
 

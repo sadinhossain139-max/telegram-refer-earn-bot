@@ -23,6 +23,8 @@ PENDING_TASK_PREFIX = "pending:task:"
 PREFS_PREFIX = "prefs:"
 X_VERIFY_PREFIX = "x:verify:"
 X_RL_PREFIX = "rl:xconnect:"
+TT_VERIFY_PREFIX = "tt:verify:"
+TT_RL_PREFIX = "rl:ttconnect:"
 CACHE_TTL_SECONDS = 60
 
 DEFAULT_USER_PREFS: dict[str, bool] = {
@@ -43,10 +45,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "payout_channel_enabled": "true",
     "x_tasks_enabled": "true",
     "x_sync_interval_days": "7",
+    "tt_tasks_enabled": "true",
+    "tt_sync_interval_days": "7",
     "simple_ref_enabled": "true",
     "adv_ref_enabled": "true",
     "adv_ref_require_force_join": "true",
     "adv_ref_require_x_connect": "true",
+    "adv_ref_require_tt_connect": "false",
     "adv_ref_min_tasks": "1",
     "adv_ref_task_platform": "twitter",
     "commission_mode": "QUALIFIED_REFERRAL",
@@ -67,6 +72,8 @@ class Database:
         self._prefs_fallback: dict[int, dict[str, bool]] = {}
         self._x_verify_fallback: dict[int, tuple[dict[str, str], float]] = {}
         self._x_rl_fallback: dict[int, list[float]] = {}
+        self._tt_verify_fallback: dict[int, tuple[dict[str, str], float]] = {}
+        self._tt_rl_fallback: dict[int, list[float]] = {}
 
     async def connect(self) -> None:
         if not self._database_url:
@@ -90,6 +97,7 @@ class Database:
                 self.redis = None
         set_realtime_redis(self.redis)
         await self.run_phase_r1_migration()
+        await self.run_phase_tt1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -189,6 +197,49 @@ class Database:
             logger.info("Phase R-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase R-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_tt1_migration(self) -> None:
+        """Safely apply Phase TT-1 TikTok schema table, columns, index, and default settings."""
+        assert self.pool is not None
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS user_tiktok_accounts (
+                user_id         BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                tt_user_id      TEXT UNIQUE NOT NULL,
+                tt_sec_uid      TEXT,
+                tt_username     TEXT NOT NULL,
+                display_name    TEXT,
+                followers_count INT DEFAULT 0,
+                following_count INT DEFAULT 0,
+                likes_count     BIGINT DEFAULT 0,
+                video_count     INT DEFAULT 0,
+                is_private      BOOLEAN DEFAULT FALSE,
+                verified_at     TIMESTAMPTZ DEFAULT NOW(),
+                last_synced_at  TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_user_tiktok_accounts_username ON user_tiktok_accounts (LOWER(tt_username))",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tt_handle TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tt_sec_uid TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS target_tt_video_id TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS min_likes BIGINT DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS min_videos INT DEFAULT 0",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('tt_tasks_enabled', 'true'),
+                ('tt_sync_interval_days', '7'),
+                ('adv_ref_require_tt_connect', 'false')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase TT-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase TT-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -477,7 +528,7 @@ class Database:
     # Tasks & User Tasks (Phase 2)
     # ------------------------------------------------------------------
     async def get_available_tasks_for_user(
-        self, user_id: int, include_x: bool = True
+        self, user_id: int, include_x: bool = True, include_tiktok: bool = True
     ) -> list[dict[str, Any]]:
         assert self.pool is not None
         rows = await self.pool.fetch(
@@ -488,11 +539,20 @@ class Database:
                    COALESCE(t.task_type, 'tg_join') AS task_type,
                    t.target_x_handle,
                    t.target_tweet_id,
+                   t.target_tt_handle,
+                   t.target_tt_sec_uid,
+                   t.target_tt_video_id,
                    COALESCE(t.min_followers, 0) AS min_followers,
-                   COALESCE(t.min_account_age_days, 0) AS min_account_age_days
+                   COALESCE(t.min_account_age_days, 0) AS min_account_age_days,
+                   COALESCE(t.min_likes, 0) AS min_likes,
+                   COALESCE(t.min_videos, 0) AS min_videos
             FROM tasks t
             WHERE t.is_active = TRUE
-              AND ($2::BOOLEAN OR COALESCE(t.platform, 'telegram') = 'telegram')
+              AND (
+                  COALESCE(t.platform, 'telegram') = 'telegram'
+                  OR ($2::BOOLEAN AND COALESCE(t.platform, 'telegram') = 'twitter')
+                  OR ($3::BOOLEAN AND COALESCE(t.platform, 'telegram') = 'tiktok')
+              )
               AND (t.max_users = 0 OR t.current_users < t.max_users)
               AND NOT EXISTS (
                   SELECT 1 FROM user_tasks ut
@@ -502,6 +562,7 @@ class Database:
             """,
             user_id,
             include_x,
+            include_tiktok,
         )
         return [dict(r) for r in rows]
 
@@ -726,6 +787,33 @@ class Database:
             WHERE ut.status = 'monitoring'
               AND ut.expires_at <= NOW()
               AND COALESCE(t.platform, 'telegram') = 'twitter'
+            ORDER BY ut.expires_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def get_expired_tiktok_monitoring_records(self) -> list[dict[str, Any]]:
+        """Return expired TikTok monitoring records ready for their single end-of-stay verification."""
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT ut.id AS user_task_id, ut.user_id, ut.task_id,
+                   ut.reward_paid, ut.expires_at,
+                   t.title,
+                   COALESCE(t.task_type, 'tt_follow') AS task_type,
+                   t.target_tt_handle,
+                   t.target_tt_sec_uid,
+                   t.target_tt_video_id,
+                   utt.tt_user_id,
+                   utt.tt_sec_uid,
+                   utt.tt_username,
+                   COALESCE(utt.is_private, FALSE) AS is_private
+            FROM user_tasks ut
+            JOIN tasks t ON t.id = ut.task_id
+            LEFT JOIN user_tiktok_accounts utt ON utt.user_id = ut.user_id
+            WHERE ut.status = 'monitoring'
+              AND ut.expires_at <= NOW()
+              AND COALESCE(t.platform, 'telegram') = 'tiktok'
             ORDER BY ut.expires_at ASC
             """
         )
@@ -999,6 +1087,11 @@ class Database:
         target_tweet_id: Optional[str] = None,
         min_followers: int = 0,
         min_account_age_days: int = 0,
+        target_tt_handle: Optional[str] = None,
+        target_tt_sec_uid: Optional[str] = None,
+        target_tt_video_id: Optional[str] = None,
+        min_likes: int = 0,
+        min_videos: int = 0,
     ) -> dict[str, Any]:
         assert self.pool is not None
         row = await self.pool.fetchrow(
@@ -1006,9 +1099,15 @@ class Database:
             INSERT INTO tasks (
                 chat_id, title, invite_link, reward, stay_hours, max_users, is_active,
                 platform, task_type, target_x_handle, target_tweet_id,
-                min_followers, min_account_age_days
+                min_followers, min_account_age_days,
+                target_tt_handle, target_tt_sec_uid, target_tt_video_id,
+                min_likes, min_videos
             )
-            VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9, $10, $11, $12)
+            VALUES (
+                $1, $2, $3, $4, $5, $6, TRUE,
+                $7, $8, $9, $10, $11, $12,
+                $13, $14, $15, $16, $17
+            )
             RETURNING *
             """,
             chat_id,
@@ -1023,6 +1122,11 @@ class Database:
             target_tweet_id,
             int(min_followers),
             int(min_account_age_days),
+            target_tt_handle,
+            target_tt_sec_uid,
+            target_tt_video_id,
+            int(min_likes),
+            int(min_videos),
         )
         return dict(row)
 
@@ -1514,6 +1618,204 @@ class Database:
             """
             SELECT user_id, x_user_id, x_username, last_synced_at
             FROM user_x_accounts
+            WHERE last_synced_at <= NOW() - ($1 * INTERVAL '1 day')
+            ORDER BY last_synced_at ASC
+            LIMIT $2
+            """,
+            max(1, int(interval_days)),
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # TikTok Accounts & Verification Helpers (Phase TT-1)
+    # ------------------------------------------------------------------
+    async def get_user_tiktok_account(self, user_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM user_tiktok_accounts WHERE user_id = $1",
+            user_id,
+        )
+        return dict(row) if row else None
+
+    async def get_tiktok_account_owner(self, tt_user_id: str) -> Optional[int]:
+        """Return the Telegram user_id that currently owns tt_user_id, or None."""
+        assert self.pool is not None
+        owner = await self.pool.fetchval(
+            "SELECT user_id FROM user_tiktok_accounts WHERE tt_user_id = $1",
+            str(tt_user_id),
+        )
+        return int(owner) if owner is not None else None
+
+    async def upsert_user_tiktok_account(
+        self,
+        user_id: int,
+        tt_user_id: str,
+        tt_sec_uid: Optional[str],
+        tt_username: str,
+        display_name: Optional[str],
+        followers_count: int,
+        following_count: int,
+        likes_count: int,
+        video_count: int,
+        is_private: bool = False,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO user_tiktok_accounts (
+                user_id, tt_user_id, tt_sec_uid, tt_username, display_name,
+                followers_count, following_count, likes_count, video_count,
+                is_private, verified_at, last_synced_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+            ON CONFLICT (user_id) DO UPDATE
+                SET tt_user_id = EXCLUDED.tt_user_id,
+                    tt_sec_uid = COALESCE(NULLIF(EXCLUDED.tt_sec_uid, ''), user_tiktok_accounts.tt_sec_uid),
+                    tt_username = EXCLUDED.tt_username,
+                    display_name = EXCLUDED.display_name,
+                    followers_count = EXCLUDED.followers_count,
+                    following_count = EXCLUDED.following_count,
+                    likes_count = EXCLUDED.likes_count,
+                    video_count = EXCLUDED.video_count,
+                    is_private = EXCLUDED.is_private,
+                    verified_at = NOW(),
+                    last_synced_at = NOW()
+            RETURNING *
+            """,
+            user_id,
+            str(tt_user_id),
+            (tt_sec_uid or "").strip() or None,
+            tt_username.lower(),
+            display_name,
+            int(followers_count),
+            int(following_count),
+            int(likes_count),
+            int(video_count),
+            bool(is_private),
+        )
+        return dict(row)
+
+    async def update_user_tiktok_sync(
+        self,
+        user_id: int,
+        tt_username: str,
+        tt_sec_uid: Optional[str],
+        display_name: Optional[str],
+        followers_count: int,
+        following_count: int,
+        likes_count: int,
+        video_count: int,
+        is_private: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE user_tiktok_accounts
+            SET tt_username = $2,
+                tt_sec_uid = COALESCE(NULLIF($3, ''), tt_sec_uid),
+                display_name = $4,
+                followers_count = $5,
+                following_count = $6,
+                likes_count = $7,
+                video_count = $8,
+                is_private = $9,
+                last_synced_at = NOW()
+            WHERE user_id = $1
+            RETURNING *
+            """,
+            user_id,
+            tt_username.lower(),
+            (tt_sec_uid or "").strip() or None,
+            display_name,
+            int(followers_count),
+            int(following_count),
+            int(likes_count),
+            int(video_count),
+            bool(is_private),
+        )
+        return dict(row) if row else None
+
+    async def set_tt_verify_pending(
+        self, user_id: int, username: str, code: str, ttl: int = 900
+    ) -> None:
+        payload = {"username": username.lower(), "code": code}
+        if self.redis:
+            try:
+                await self.redis.setex(
+                    f"{TT_VERIFY_PREFIX}{user_id}",
+                    ttl,
+                    json.dumps(payload),
+                )
+                return
+            except Exception as exc:
+                logger.debug("Redis set_tt_verify_pending(%s) failed: %s", user_id, exc)
+        self._tt_verify_fallback[user_id] = (payload, time.time() + ttl)
+
+    async def get_tt_verify_pending(self, user_id: int) -> Optional[dict[str, str]]:
+        if self.redis:
+            try:
+                raw = await self.redis.get(f"{TT_VERIFY_PREFIX}{user_id}")
+                if raw:
+                    data = json.loads(raw)
+                    if isinstance(data, dict) and data.get("username") and data.get("code"):
+                        return {
+                            "username": str(data["username"]),
+                            "code": str(data["code"]),
+                        }
+                return None
+            except Exception as exc:
+                logger.debug("Redis get_tt_verify_pending(%s) failed: %s", user_id, exc)
+        entry = self._tt_verify_fallback.get(user_id)
+        if not entry:
+            return None
+        payload, exp = entry
+        if time.time() > exp:
+            self._tt_verify_fallback.pop(user_id, None)
+            return None
+        return payload
+
+    async def delete_tt_verify_pending(self, user_id: int) -> None:
+        if self.redis:
+            try:
+                await self.redis.delete(f"{TT_VERIFY_PREFIX}{user_id}")
+            except Exception:
+                pass
+        self._tt_verify_fallback.pop(user_id, None)
+
+    async def check_tt_connect_rate_limit(
+        self, user_id: int, max_requests: int = 5, window_seconds: int = 600
+    ) -> bool:
+        """Allow at most `max_requests` TikTok connect start calls per `window_seconds` per user."""
+        if self.redis:
+            try:
+                key = f"{TT_RL_PREFIX}{user_id}"
+                count = await self.redis.incr(key)
+                if count == 1:
+                    await self.redis.expire(key, window_seconds)
+                return int(count) <= max_requests
+            except Exception as exc:
+                logger.debug("Redis check_tt_connect_rate_limit(%s) failed: %s", user_id, exc)
+
+        now = time.time()
+        cutoff = now - window_seconds
+        timestamps = [ts for ts in self._tt_rl_fallback.get(user_id, []) if ts > cutoff]
+        if len(timestamps) >= max_requests:
+            self._tt_rl_fallback[user_id] = timestamps
+            return False
+        timestamps.append(now)
+        self._tt_rl_fallback[user_id] = timestamps
+        return True
+
+    async def get_stale_tiktok_accounts(
+        self, interval_days: int = 7, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Return up to `limit` TikTok accounts whose last_synced_at is older than `interval_days`."""
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id, tt_user_id, tt_sec_uid, tt_username, last_synced_at
+            FROM user_tiktok_accounts
             WHERE last_synced_at <= NOW() - ($1 * INTERVAL '1 day')
             ORDER BY last_synced_at ASC
             LIMIT $2
