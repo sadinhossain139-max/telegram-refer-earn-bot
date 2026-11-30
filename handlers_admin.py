@@ -28,6 +28,21 @@ from config import config
 from db import Database
 from emojis import btn, e
 from realtime import publish_global_event, publish_user_event
+from rewards_service import (
+    create_referral_tier,
+    create_reward_quest,
+    delete_referral_tier,
+    delete_reward_quest,
+    get_qualified_referral_count,
+    get_referral_tier,
+    get_reward_quest,
+    get_user_active_commission_percent,
+    invalidate_rewards_caches,
+    list_referral_tiers,
+    list_reward_quests,
+    update_referral_tier,
+    update_reward_quest,
+)
 from x_service import (
     X_TASK_TYPE_LABELS,
     XServiceError,
@@ -79,6 +94,20 @@ class AdminStates(StatesGroup):
     user_lookup = State()
     user_balance_delta = State()
     broadcast_content = State()
+    # Phase R-2: Referral, Commission, Tiers & Quests FSM states
+    rr_simple_reward = State()
+    rr_adv_min_tasks = State()
+    rr_comm_base_pct = State()
+    tier_add_title = State()
+    tier_add_refs = State()
+    tier_add_reward = State()
+    tier_add_comm = State()
+    tier_edit_value = State()
+    quest_add_title = State()
+    quest_add_platform = State()
+    quest_add_target = State()
+    quest_add_reward = State()
+    quest_edit_value = State()
 
 
 # ------------------------------------------------------------------
@@ -183,6 +212,9 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             [
                 btn("Force-Join Channels", callback_data="admin:fc", style="primary", emoji_key="channel"),
                 btn("Task Manager", callback_data="admin:tasks", style="primary", emoji_key="tasks"),
+            ],
+            [
+                btn("Referral & Rewards", callback_data="admin:rr", style="success", emoji_key="gift"),
             ],
             [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
@@ -1749,6 +1781,7 @@ async def cb_admin_set_cond(callback: CallbackQuery, db: Database) -> None:
         await callback.answer("Invalid condition.", show_alert=True)
         return
     await db.set_setting("ref_condition", cond)
+    await invalidate_rewards_caches(db, broadcast=True)
     if callback.message:
         await _render_settings(callback.message, db)
     await callback.answer(f"Referral condition set to {cond}")
@@ -1800,6 +1833,8 @@ async def msg_admin_edit_setting(
         return
 
     await db.set_setting(key, stored)
+    if key == "ref_reward":
+        await invalidate_rewards_caches(db, broadcast=True)
     await state.clear()
     await message.answer(
         f"{e('success')} Updated <b>{key}</b> to <code>{escape(stored)}</code>.",
@@ -1836,6 +1871,12 @@ async def _render_user_card(
     shared_count = (
         await db.count_other_users_with_ip(user["user_id"], ip_addr) if ip_addr else 0
     )
+    qualified_refs = await get_qualified_referral_count(db, int(user["user_id"]))
+    active_comm_pct = await get_user_active_commission_percent(
+        db, int(user["user_id"]), qualified_ref_count=qualified_refs
+    )
+    adv_qual_str = "Yes" if user.get("adv_referral_qualified") else "No"
+    comm_earned = Decimal(str(user.get("commission_earned") or 0))
 
     text = (
         f"{e('users')} <b>User Management</b>\n\n"
@@ -1846,6 +1887,9 @@ async def _render_user_card(
         f"{e('usdt')} <b>Balance:</b> <code>${Decimal(user['balance']):.4f} USDT</code>\n"
         f"{e('trophy')} <b>Total Earned:</b> <code>${Decimal(user['total_earned']):.4f} USDT</code>\n"
         f"{e('refer')} <b>Referrals:</b> {ref_stats['total_referrals']} (Credited: {ref_stats['credited_referrals']})\n"
+        f"{e('verified')} <b>Adv Qualified:</b> <b>{adv_qual_str}</b> | <b>Qualified Refs:</b> <b>{qualified_refs}</b>\n"
+        f"{e('sparkles')} <b>Active Commission:</b> <code>{active_comm_pct:.2f}%</code>\n"
+        f"{e('gift')} <b>Commission Earned:</b> <code>${comm_earned:.4f} USDT</code>\n"
         f"{e('tasks')} <b>Tasks Completed:</b> {user['tasks_completed_count']}\n"
         f"{e('warning')} <b>Warnings:</b> {user['warnings_count']}\n"
         f"{e('withdraw')} <b>BEP-20 Wallet:</b> <code>{wallet}</code>\n\n"
@@ -2117,3 +2161,1270 @@ async def cb_admin_broadcast_send(
     )
     if status_msg:
         await _safe_edit(status_msg, summary, done_kb)
+
+
+# ==================================================================
+# Phase R-2: Referral & Rewards Hub, Commission, Tiers & Quests CRUD
+# ==================================================================
+PLATFORM_LABELS: dict[str, str] = {
+    "any": "Any Task",
+    "twitter": "X (Twitter)",
+    "telegram": "Telegram",
+}
+
+COMMISSION_MODE_LABELS: dict[str, str] = {
+    "OFF": "Commission disabled",
+    "IMMEDIATE": "Earn % immediately on every non-duplicate referral's tasks",
+    "QUALIFIED_REFERRAL": "Earn % once the referred friend passes qualification rules",
+    "TIER_ONLY": "Earn % only after referrer unlocks a Referral Tier with commission %",
+}
+
+
+async def _render_rr_hub(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    s = await db.get_all_settings()
+    tiers = await list_referral_tiers(db)
+    quests = await list_reward_quests(db)
+
+    simple_on = s.get("simple_ref_enabled", "true").lower() == "true"
+    adv_on = s.get("adv_ref_enabled", "true").lower() == "true"
+    ref_reward = Decimal(s.get("ref_reward", "0.05"))
+    ref_cond = s.get("ref_condition", "BOTH").upper()
+
+    req_fj = s.get("adv_ref_require_force_join", "true").lower() == "true"
+    req_x = s.get("adv_ref_require_x_connect", "true").lower() == "true"
+    min_tasks = int(s.get("adv_ref_min_tasks", "1") or 0)
+    plat = (s.get("adv_ref_task_platform", "twitter") or "any").lower()
+    plat_label = PLATFORM_LABELS.get(plat, "Any Task")
+
+    comm_mode = (s.get("commission_mode", "QUALIFIED_REFERRAL") or "OFF").upper()
+    comm_base = Decimal(s.get("commission_base_percent", "5"))
+
+    active_tiers = sum(1 for t in tiers if t.get("is_active"))
+    active_quests = sum(1 for q in quests if q.get("is_active"))
+
+    adv_parts: list[str] = []
+    if req_fj:
+        adv_parts.append("Force-Join")
+    if req_x:
+        adv_parts.append("X Connect")
+    if min_tasks > 0:
+        adv_parts.append(f"{min_tasks}+ {plat_label}")
+    adv_summary = ", ".join(adv_parts) if adv_parts else "No rules"
+
+    text = (
+        f"{e('gift')} <b>Referral &amp; Rewards Hub</b>\n\n"
+        f"<blockquote>"
+        f"{e('refer')} <b>Simple Referral:</b> <b>{'ON' if simple_on else 'OFF'}</b> "
+        f"(<code>${ref_reward:.4f}</code> | <code>{ref_cond}</code>)\n"
+        f"{e('trophy')} <b>Advanced Referral:</b> <b>{'ON' if adv_on else 'OFF'}</b> "
+        f"({escape(adv_summary)})\n"
+        f"{e('sparkles')} <b>Lifetime Commission:</b> <code>{comm_mode}</code> "
+        f"(Base <code>{comm_base:.2f}%</code>)\n"
+        f"{e('chart')} <b>Active Tiers:</b> <b>{active_tiers}</b>/{len(tiers)} | "
+        f"<b>Active Quests:</b> <b>{active_quests}</b>/{len(quests)}"
+        f"</blockquote>\n\n"
+        f"Select a section to configure:"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Simple Ref: {'ON' if simple_on else 'OFF'}",
+                    callback_data="admin:rr:toggle:simple",
+                    style="success" if simple_on else "danger",
+                    emoji_key="refer",
+                ),
+                btn(
+                    f"Adv Ref: {'ON' if adv_on else 'OFF'}",
+                    callback_data="admin:rr:toggle:adv",
+                    style="success" if adv_on else "danger",
+                    emoji_key="trophy",
+                ),
+            ],
+            [
+                btn("Simple Ref Rules", callback_data="admin:rr:simple", style="primary", emoji_key="settings"),
+                btn("Adv Qualification Rules", callback_data="admin:rr:adv", style="primary", emoji_key="verified"),
+            ],
+            [
+                btn("Lifetime Commission Settings", callback_data="admin:rr:comm", style="primary", emoji_key="sparkles"),
+            ],
+            [
+                btn("Manage Ref Tiers", callback_data="admin:rr:tiers", style="success", emoji_key="trophy"),
+                btn("Manage Quests", callback_data="admin:rr:quests", style="success", emoji_key="tasks"),
+            ],
+            [btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:rr")
+async def cb_admin_rr_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_rr_hub(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.in_({"admin:rr:toggle:simple", "admin:rr:toggle:adv"}))
+async def cb_admin_rr_quick_toggle(callback: CallbackQuery, db: Database) -> None:
+    key = "simple_ref_enabled" if callback.data.endswith(":simple") else "adv_ref_enabled"
+    cur = (await db.get_setting(key, "true")).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting(key, new_val)
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_rr_hub(callback.message, db, edit=True)
+    label = "Simple Referral" if key == "simple_ref_enabled" else "Advanced Referral"
+    await callback.answer(f"{label} turned {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+# ------------------------------------------------------------------
+# 2. Simple Referral Rules Submenu
+# ------------------------------------------------------------------
+async def _render_simple_ref_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    s = await db.get_all_settings()
+    enabled = s.get("simple_ref_enabled", "true").lower() == "true"
+    cond = s.get("ref_condition", "BOTH").upper()
+    reward = Decimal(s.get("ref_reward", "0.05"))
+
+    text = (
+        f"{e('refer')} <b>Simple Referral Rules</b>\n\n"
+        f"<blockquote>"
+        f"<b>Status:</b> <b>{'ON' if enabled else 'OFF'}</b>\n"
+        f"{e('usdt')} <b>Per-Referral Reward:</b> <code>${reward:.4f} USDT</code>\n"
+        f"{e('verified')} <b>Condition:</b> <code>{cond}</code>\n"
+        f"<i>JOIN_ONLY: Force-Join | TASK_ONLY: 1+ Task | BOTH: Force-Join + 1+ Task</i>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Simple Referral Mode: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:rr:simple:toggle",
+                    style="success" if enabled else "danger",
+                    emoji_key="refer",
+                ),
+            ],
+            [
+                btn(
+                    "JOIN_ONLY",
+                    callback_data="admin:rr:simple:cond:JOIN_ONLY",
+                    style="success" if cond == "JOIN_ONLY" else "primary",
+                ),
+                btn(
+                    "TASK_ONLY",
+                    callback_data="admin:rr:simple:cond:TASK_ONLY",
+                    style="success" if cond == "TASK_ONLY" else "primary",
+                ),
+                btn(
+                    "BOTH",
+                    callback_data="admin:rr:simple:cond:BOTH",
+                    style="success" if cond == "BOTH" else "primary",
+                ),
+            ],
+            [
+                btn("Edit Reward (USDT)", callback_data="admin:rr:simple:reward", style="primary", emoji_key="usdt"),
+            ],
+            [btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:rr:simple")
+async def cb_admin_rr_simple(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_simple_ref_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:rr:simple:toggle")
+async def cb_admin_rr_simple_toggle(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("simple_ref_enabled", "true")).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting("simple_ref_enabled", new_val)
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_simple_ref_menu(callback.message, db, edit=True)
+    await callback.answer(f"Simple Referral: {'ON' if new_val == 'true' else 'OFF'}")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:simple:cond:"))
+async def cb_admin_rr_simple_cond(callback: CallbackQuery, db: Database) -> None:
+    cond = callback.data.split(":")[-1].upper()
+    if cond not in {"JOIN_ONLY", "TASK_ONLY", "BOTH"}:
+        await callback.answer("Invalid condition.", show_alert=True)
+        return
+    await db.set_setting("ref_condition", cond)
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_simple_ref_menu(callback.message, db, edit=True)
+    await callback.answer(f"Condition set to {cond}")
+
+
+@admin_router.callback_query(F.data == "admin:rr:simple:reward")
+async def cb_admin_rr_simple_reward(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.rr_simple_reward)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('usdt')} <b>Edit Simple Referral Reward (USDT)</b>\n\n"
+            "<blockquote>Send a positive decimal amount, e.g. <code>0.05</code></blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.rr_simple_reward)
+async def msg_admin_rr_simple_reward(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip().replace("$", "")
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < 0:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            f"{e('error')} Invalid amount. Send a non-negative decimal like <code>0.05</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    await db.set_setting("ref_reward", f"{val:.4f}")
+    await invalidate_rewards_caches(db, broadcast=True)
+    await state.clear()
+    await _render_simple_ref_menu(message, db, edit=False)
+
+
+# ------------------------------------------------------------------
+# 3. Advanced Qualification Rules Submenu
+# ------------------------------------------------------------------
+async def _render_adv_rules_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    s = await db.get_all_settings()
+    req_fj = s.get("adv_ref_require_force_join", "true").lower() == "true"
+    req_x = s.get("adv_ref_require_x_connect", "true").lower() == "true"
+    min_tasks = max(0, int(s.get("adv_ref_min_tasks", "1") or 0))
+    plat = (s.get("adv_ref_task_platform", "twitter") or "any").lower()
+    if plat not in PLATFORM_LABELS:
+        plat = "any"
+
+    text = (
+        f"{e('verified')} <b>Advanced Referral Qualification Rules</b>\n\n"
+        f"<blockquote>"
+        f"A referred friend counts as a <b>Qualified Referral</b> (for Tiers &amp; Qualified Commission) once they satisfy:\n\n"
+        f"• <b>Force-Join Required:</b> <b>{'ON' if req_fj else 'OFF'}</b>\n"
+        f"• <b>X Account Connect Required:</b> <b>{'ON' if req_x else 'OFF'}</b>\n"
+        f"• <b>Min Valid Tasks:</b> <code>{min_tasks}</code>\n"
+        f"• <b>Task Platform Filter:</b> <b>{PLATFORM_LABELS[plat]}</b>"
+        f"</blockquote>"
+    )
+
+    preset_row = [
+        btn(
+            str(n),
+            callback_data=f"admin:rr:adv:min:{n}",
+            style="success" if min_tasks == n else "primary",
+        )
+        for n in (0, 1, 2, 3, 5)
+    ]
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Require Force-Join: {'ON' if req_fj else 'OFF'}",
+                    callback_data="admin:rr:adv:toggle:fj",
+                    style="success" if req_fj else "danger",
+                    emoji_key="channel",
+                ),
+            ],
+            [
+                btn(
+                    f"Require X Account Connect: {'ON' if req_x else 'OFF'}",
+                    callback_data="admin:rr:adv:toggle:x",
+                    style="success" if req_x else "danger",
+                    emoji_key="verified",
+                ),
+            ],
+            [
+                btn(
+                    "Any Task",
+                    callback_data="admin:rr:adv:plat:any",
+                    style="success" if plat == "any" else "primary",
+                ),
+                btn(
+                    "X (Twitter) Only",
+                    callback_data="admin:rr:adv:plat:twitter",
+                    style="success" if plat == "twitter" else "primary",
+                ),
+                btn(
+                    "Telegram Only",
+                    callback_data="admin:rr:adv:plat:telegram",
+                    style="success" if plat == "telegram" else "primary",
+                ),
+            ],
+            preset_row,
+            [
+                btn("Custom Min Tasks", callback_data="admin:rr:adv:min:custom", style="primary", emoji_key="edit"),
+            ],
+            [btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:rr:adv")
+async def cb_admin_rr_adv(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_adv_rules_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.in_({"admin:rr:adv:toggle:fj", "admin:rr:adv:toggle:x"}))
+async def cb_admin_rr_adv_toggle(callback: CallbackQuery, db: Database) -> None:
+    key = (
+        "adv_ref_require_force_join"
+        if callback.data.endswith(":fj")
+        else "adv_ref_require_x_connect"
+    )
+    cur = (await db.get_setting(key, "true")).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting(key, new_val)
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_adv_rules_menu(callback.message, db, edit=True)
+    await callback.answer(f"Updated to {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:adv:plat:"))
+async def cb_admin_rr_adv_plat(callback: CallbackQuery, db: Database) -> None:
+    plat = callback.data.split(":")[-1].lower()
+    if plat not in PLATFORM_LABELS:
+        await callback.answer("Invalid platform.", show_alert=True)
+        return
+    await db.set_setting("adv_ref_task_platform", plat)
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_adv_rules_menu(callback.message, db, edit=True)
+    await callback.answer(f"Platform filter set to {PLATFORM_LABELS[plat]}.")
+
+
+@admin_router.callback_query(F.data == "admin:rr:adv:min:custom")
+async def cb_admin_rr_adv_min_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.rr_adv_min_tasks)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('tasks')} <b>Custom Min Tasks Required</b>\n\n"
+            "<blockquote>Send a whole number (<code>0</code> or higher), e.g. <code>4</code>.</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:adv:min:"))
+async def cb_admin_rr_adv_min_preset(callback: CallbackQuery, db: Database) -> None:
+    raw = callback.data.split(":")[-1]
+    if not raw.isdigit():
+        await callback.answer("Invalid number.", show_alert=True)
+        return
+    await db.set_setting("adv_ref_min_tasks", str(int(raw)))
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_adv_rules_menu(callback.message, db, edit=True)
+    await callback.answer(f"Min tasks set to {raw}.")
+
+
+@admin_router.message(AdminStates.rr_adv_min_tasks)
+async def msg_admin_rr_adv_min_tasks(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) < 0 or int(raw) > 1000:
+        await message.answer(
+            f"{e('error')} Enter a valid integer between <code>0</code> and <code>1000</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await db.set_setting("adv_ref_min_tasks", str(int(raw)))
+    await invalidate_rewards_caches(db, broadcast=True)
+    await state.clear()
+    await _render_adv_rules_menu(message, db, edit=False)
+
+
+# ------------------------------------------------------------------
+# 4. Lifetime Commission Settings Submenu
+# ------------------------------------------------------------------
+async def _render_comm_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    s = await db.get_all_settings()
+    mode = (s.get("commission_mode", "QUALIFIED_REFERRAL") or "OFF").upper()
+    base_pct = Decimal(s.get("commission_base_percent", "5"))
+
+    text = (
+        f"{e('sparkles')} <b>Lifetime Commission Settings</b>\n\n"
+        f"<blockquote>"
+        f"<b>Active Mode:</b> <code>{mode}</code>\n"
+        f"<b>Base Commission %:</b> <code>{base_pct:.2f}%</code>\n\n"
+        f"• <b>OFF</b> — {COMMISSION_MODE_LABELS['OFF']}\n"
+        f"• <b>IMMEDIATE</b> — {COMMISSION_MODE_LABELS['IMMEDIATE']}\n"
+        f"• <b>QUALIFIED_REFERRAL</b> — {COMMISSION_MODE_LABELS['QUALIFIED_REFERRAL']}\n"
+        f"• <b>TIER_ONLY</b> — {COMMISSION_MODE_LABELS['TIER_ONLY']}"
+        f"</blockquote>"
+    )
+
+    pct_row = [
+        btn(
+            f"{p}%",
+            callback_data=f"admin:rr:comm:pct:{p}",
+            style="success" if base_pct == Decimal(str(p)) else "primary",
+        )
+        for p in (2, 5, 10, 15)
+    ]
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("OFF", callback_data="admin:rr:comm:mode:OFF", style="success" if mode == "OFF" else "primary"),
+                btn("IMMEDIATE", callback_data="admin:rr:comm:mode:IMMEDIATE", style="success" if mode == "IMMEDIATE" else "primary"),
+            ],
+            [
+                btn("QUALIFIED_REFERRAL", callback_data="admin:rr:comm:mode:QUALIFIED_REFERRAL", style="success" if mode == "QUALIFIED_REFERRAL" else "primary"),
+                btn("TIER_ONLY", callback_data="admin:rr:comm:mode:TIER_ONLY", style="success" if mode == "TIER_ONLY" else "primary"),
+            ],
+            pct_row,
+            [
+                btn("Custom Base %", callback_data="admin:rr:comm:pct:custom", style="primary", emoji_key="edit"),
+            ],
+            [btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:rr:comm")
+async def cb_admin_rr_comm(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_comm_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:comm:mode:"))
+async def cb_admin_rr_comm_mode(callback: CallbackQuery, db: Database) -> None:
+    mode = callback.data.split(":")[-1].upper()
+    if mode not in COMMISSION_MODE_LABELS:
+        await callback.answer("Invalid mode.", show_alert=True)
+        return
+    await db.set_setting("commission_mode", mode)
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_comm_menu(callback.message, db, edit=True)
+    await callback.answer(f"Commission mode set to {mode}.")
+
+
+@admin_router.callback_query(F.data == "admin:rr:comm:pct:custom")
+async def cb_admin_rr_comm_pct_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.rr_comm_base_pct)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('sparkles')} <b>Custom Base Commission %</b>\n\n"
+            "<blockquote>Send a percentage between <code>0</code> and <code>50</code> (e.g. <code>7.5</code>).</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:comm:pct:"))
+async def cb_admin_rr_comm_pct_preset(callback: CallbackQuery, db: Database) -> None:
+    raw = callback.data.split(":")[-1]
+    try:
+        val = Decimal(raw)
+        if val < 0 or val > 50:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await callback.answer("Invalid percentage.", show_alert=True)
+        return
+    await db.set_setting("commission_base_percent", str(val.normalize()))
+    await invalidate_rewards_caches(db, broadcast=True)
+    if callback.message:
+        await _render_comm_menu(callback.message, db, edit=True)
+    await callback.answer(f"Base commission set to {val}%.")
+
+
+@admin_router.message(AdminStates.rr_comm_base_pct)
+async def msg_admin_rr_comm_base_pct(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip().replace("%", "")
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < 0 or val > 50:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            f"{e('error')} Invalid value. Enter a percentage between <code>0</code> and <code>50</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await db.set_setting("commission_base_percent", f"{val:.2f}")
+    await invalidate_rewards_caches(db, broadcast=True)
+    await state.clear()
+    await _render_comm_menu(message, db, edit=False)
+
+
+# ------------------------------------------------------------------
+# 5. Referral Tiers Manager (Full CRUD)
+# ------------------------------------------------------------------
+async def _render_tiers_list(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    tiers = await list_referral_tiers(db)
+    if tiers:
+        lines = []
+        for t in tiers:
+            st = "ON" if t["is_active"] else "OFF"
+            lines.append(
+                f"• <b>#{t['id']}</b> {escape(t['title'])} — "
+                f"<b>{t['required_referrals']}</b> Refs → "
+                f"<code>${Decimal(t['reward_usdt']):.2f}</code> + "
+                f"<code>{Decimal(t['commission_percent']):.1f}%</code> Comm [<b>{st}</b>]"
+            )
+        body = "\n".join(lines)
+    else:
+        body = "<i>No referral tiers configured yet.</i>"
+
+    text = (
+        f"{e('trophy')} <b>Referral Tiers Manager</b>\n\n"
+        f"<blockquote>{body}</blockquote>\n\n"
+        f"Tap a tier below to edit, toggle, or delete:"
+    )
+
+    kb_rows = [
+        [btn("+ Add New Tier", callback_data="admin:rr:tier:add", style="success", emoji_key="add")]
+    ]
+    for t in tiers:
+        st_tag = "ON" if t["is_active"] else "OFF"
+        kb_rows.append(
+            [
+                btn(
+                    f"#{t['id']} {t['title'][:24]} ({t['required_referrals']} Refs) [{st_tag}]",
+                    callback_data=f"admin:rr:tier:view:{t['id']}",
+                    style="primary" if t["is_active"] else "danger",
+                )
+            ]
+        )
+    kb_rows.append([btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")])
+    markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _render_tier_detail(
+    target_msg: Message, db: Database, tier_id: int, edit: bool = True
+) -> None:
+    tier = await get_referral_tier(db, tier_id)
+    if not tier:
+        await _render_tiers_list(target_msg, db, edit=edit)
+        return
+
+    active = bool(tier["is_active"])
+    text = (
+        f"{e('trophy')} <b>Referral Tier #{tier['id']}</b>\n\n"
+        f"<blockquote>"
+        f"<b>Title:</b> {escape(tier['title'])}\n"
+        f"<b>Required Qualified Refs:</b> <code>{tier['required_referrals']}</code>\n"
+        f"<b>One-Time Reward:</b> <code>${Decimal(tier['reward_usdt']):.4f} USDT</code>\n"
+        f"<b>Lifetime Commission %:</b> <code>{Decimal(tier['commission_percent']):.2f}%</code>\n"
+        f"<b>Status:</b> <b>{'ON' if active else 'OFF'}</b>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Edit Title", callback_data=f"admin:rr:tier:edit:{tier_id}:title", style="primary", emoji_key="edit"),
+                btn("Edit Required Refs (N)", callback_data=f"admin:rr:tier:edit:{tier_id}:refs", style="primary", emoji_key="refer"),
+            ],
+            [
+                btn("Edit Reward ($)", callback_data=f"admin:rr:tier:edit:{tier_id}:reward", style="primary", emoji_key="usdt"),
+                btn("Edit Commission (%)", callback_data=f"admin:rr:tier:edit:{tier_id}:comm", style="primary", emoji_key="sparkles"),
+            ],
+            [
+                btn(
+                    f"Status: {'ON' if active else 'OFF'}",
+                    callback_data=f"admin:rr:tier:toggle:{tier_id}",
+                    style="success" if active else "danger",
+                ),
+                btn("Delete Tier", callback_data=f"admin:rr:tier:del:{tier_id}", style="danger", emoji_key="delete"),
+            ],
+            [btn("Back to Tiers", callback_data="admin:rr:tiers", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:rr:tiers")
+async def cb_admin_rr_tiers(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_tiers_list(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:tier:view:"))
+async def cb_admin_rr_tier_view(callback: CallbackQuery, db: Database) -> None:
+    tier_id = int(callback.data.split(":")[-1])
+    if callback.message:
+        await _render_tier_detail(callback.message, db, tier_id, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:tier:toggle:"))
+async def cb_admin_rr_tier_toggle(callback: CallbackQuery, db: Database) -> None:
+    tier_id = int(callback.data.split(":")[-1])
+    tier = await get_referral_tier(db, tier_id)
+    if not tier:
+        await callback.answer("Tier not found.", show_alert=True)
+        return
+    new_active = not bool(tier["is_active"])
+    await update_referral_tier(db, tier_id, is_active=new_active)
+    if callback.message:
+        await _render_tier_detail(callback.message, db, tier_id, edit=True)
+    await callback.answer(f"Tier {'enabled' if new_active else 'disabled'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:tier:del:"))
+async def cb_admin_rr_tier_del_confirm(callback: CallbackQuery, db: Database) -> None:
+    tier_id = int(callback.data.split(":")[-1])
+    tier = await get_referral_tier(db, tier_id)
+    if not tier:
+        await callback.answer("Tier not found.", show_alert=True)
+        return
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('warning')} <b>Confirm Delete Tier #{tier_id}</b>\n\n"
+            f"<blockquote>Delete <b>{escape(tier['title'])}</b>? This cannot be undone.</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        btn("Yes, Delete Tier", callback_data=f"admin:rr:tier:delok:{tier_id}", style="danger", emoji_key="delete"),
+                        btn("Cancel", callback_data=f"admin:rr:tier:view:{tier_id}", style="primary", emoji_key="back"),
+                    ]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:tier:delok:"))
+async def cb_admin_rr_tier_del_execute(callback: CallbackQuery, db: Database) -> None:
+    tier_id = int(callback.data.split(":")[-1])
+    await delete_referral_tier(db, tier_id)
+    if callback.message:
+        await _render_tiers_list(callback.message, db, edit=True)
+    await callback.answer("Tier deleted.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:tier:edit:"))
+async def cb_admin_rr_tier_edit_start(callback: CallbackQuery, state: FSMContext) -> None:
+    parts = callback.data.split(":")
+    tier_id = int(parts[4])
+    field = parts[5]
+    prompts = {
+        "title": ("Edit Tier Title", "Send the new tier title (e.g. <code>Tier 2 — Growth Builder</code>):"),
+        "refs": ("Edit Required Qualified Refs", "Send a positive integer (e.g. <code>10</code>):"),
+        "reward": ("Edit One-Time Reward (USDT)", "Send a non-negative decimal (e.g. <code>0.60</code>):"),
+        "comm": ("Edit Lifetime Commission %", "Send a percentage between <code>0</code> and <code>50</code> (e.g. <code>5</code>):"),
+    }
+    if field not in prompts:
+        await callback.answer("Invalid field.", show_alert=True)
+        return
+    await state.set_state(AdminStates.tier_edit_value)
+    await state.update_data(edit_tier_id=tier_id, edit_tier_field=field)
+    title, hint = prompts[field]
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('edit')} <b>{title} (Tier #{tier_id})</b>\n\n<blockquote>{hint}</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tier_edit_value)
+async def msg_admin_rr_tier_edit_value(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    tier_id = int(data["edit_tier_id"])
+    field = data["edit_tier_field"]
+    raw = (message.text or "").strip()
+
+    if field == "title":
+        if not raw or len(raw) > 80:
+            await message.answer(
+                f"{e('error')} Title must be 1–80 characters. Try again:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_referral_tier(db, tier_id, title=raw)
+    elif field == "refs":
+        if not raw.isdigit() or int(raw) <= 0:
+            await message.answer(
+                f"{e('error')} Enter a positive integer (e.g. <code>10</code>):",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_referral_tier(db, tier_id, required_referrals=int(raw))
+    elif field == "reward":
+        try:
+            val = Decimal(raw.replace("$", ""))
+            if not val.is_finite() or val < 0:
+                raise InvalidOperation()
+        except InvalidOperation:
+            await message.answer(
+                f"{e('error')} Enter a valid non-negative USDT amount (e.g. <code>0.60</code>):",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_referral_tier(db, tier_id, reward_usdt=val)
+    elif field == "comm":
+        try:
+            val = Decimal(raw.replace("%", ""))
+            if not val.is_finite() or val < 0 or val > 50:
+                raise InvalidOperation()
+        except InvalidOperation:
+            await message.answer(
+                f"{e('error')} Enter a percentage between <code>0</code> and <code>50</code>:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_referral_tier(db, tier_id, commission_percent=val)
+
+    await state.clear()
+    await _render_tier_detail(message, db, tier_id, edit=False)
+
+
+# Add New Tier FSM (4 steps)
+@admin_router.callback_query(F.data == "admin:rr:tier:add")
+async def cb_admin_rr_tier_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.tier_add_title)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('trophy')} <b>Add Referral Tier — Step 1/4</b>\n\n"
+            "<blockquote>Enter the <b>Tier Title</b> (e.g. <code>Tier 1 — Starter Squad</code>):</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tier_add_title)
+async def msg_tier_add_title(message: Message, state: FSMContext) -> None:
+    title = (message.text or "").strip()
+    if not title or len(title) > 80:
+        await message.answer(
+            f"{e('error')} Title must be 1–80 characters. Try again:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await state.update_data(new_tier_title=title)
+    await state.set_state(AdminStates.tier_add_refs)
+    await message.answer(
+        f"{e('refer')} <b>Add Referral Tier — Step 2/4</b>\n\n"
+        "<blockquote>Enter <b>Required Qualified Referrals (N)</b> (positive integer, e.g. <code>3</code>):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.tier_add_refs)
+async def msg_tier_add_refs(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer(
+            f"{e('error')} Enter a positive integer (e.g. <code>3</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await state.update_data(new_tier_refs=int(raw))
+    await state.set_state(AdminStates.tier_add_reward)
+    await message.answer(
+        f"{e('usdt')} <b>Add Referral Tier — Step 3/4</b>\n\n"
+        "<blockquote>Enter <b>One-Time Bonus Reward in USDT</b> (<code>&gt;= 0</code>, e.g. <code>0.15</code>):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.tier_add_reward)
+async def msg_tier_add_reward(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip().replace("$", "")
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < 0:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            f"{e('error')} Enter a valid non-negative decimal (e.g. <code>0.15</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await state.update_data(new_tier_reward=str(val))
+    await state.set_state(AdminStates.tier_add_comm)
+    await message.answer(
+        f"{e('sparkles')} <b>Add Referral Tier — Step 4/4</b>\n\n"
+        "<blockquote>Enter <b>Lifetime Commission %</b> unlocked by this tier (<code>0</code> to <code>50</code>, e.g. <code>5</code> or <code>0</code> for none):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.tier_add_comm)
+async def msg_tier_add_comm(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip().replace("%", "")
+    try:
+        comm = Decimal(raw)
+        if not comm.is_finite() or comm < 0 or comm > 50:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            f"{e('error')} Enter a percentage between <code>0</code> and <code>50</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    tier = await create_referral_tier(
+        db=db,
+        title=data["new_tier_title"],
+        required_referrals=int(data["new_tier_refs"]),
+        reward_usdt=Decimal(data["new_tier_reward"]),
+        commission_percent=comm,
+    )
+    await state.clear()
+    await message.answer(
+        f"{e('success')} <b>Referral Tier Created!</b>\n\n"
+        f"<blockquote>"
+        f"<b>#{tier['id']} {escape(tier['title'])}</b>\n"
+        f"Required Qualified Refs: <code>{tier['required_referrals']}</code>\n"
+        f"One-Time Bonus: <code>${Decimal(tier['reward_usdt']):.4f} USDT</code>\n"
+        f"Lifetime Commission: <code>{Decimal(tier['commission_percent']):.2f}%</code>"
+        f"</blockquote>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Manage Ref Tiers", callback_data="admin:rr:tiers", style="success", emoji_key="trophy")],
+                [btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")],
+            ]
+        ),
+    )
+
+
+# ------------------------------------------------------------------
+# 6. Reward Quests Manager (Full CRUD)
+# ------------------------------------------------------------------
+async def _render_quests_list(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    quests = await list_reward_quests(db)
+    if quests:
+        lines = []
+        for q in quests:
+            st = "ON" if q["is_active"] else "OFF"
+            pf = (q.get("platform_filter") or "any").lower()
+            pf_label = PLATFORM_LABELS.get(pf, "Any Task")
+            lines.append(
+                f"• <b>#{q['id']}</b> {escape(q['title'])} — "
+                f"<b>{q['target_count']}</b> {pf_label} → "
+                f"<code>${Decimal(q['reward_usdt']):.2f}</code> [<b>{st}</b>]"
+            )
+        body = "\n".join(lines)
+    else:
+        body = "<i>No reward quests configured yet.</i>"
+
+    text = (
+        f"{e('tasks')} <b>Reward Quests Manager</b>\n\n"
+        f"<blockquote>{body}</blockquote>\n\n"
+        f"Tap a quest below to edit, toggle, or delete:"
+    )
+
+    kb_rows = [
+        [btn("+ Add New Quest", callback_data="admin:rr:quest:add", style="success", emoji_key="add")]
+    ]
+    for q in quests:
+        st_tag = "ON" if q["is_active"] else "OFF"
+        kb_rows.append(
+            [
+                btn(
+                    f"#{q['id']} {q['title'][:24]} ({q['target_count']}) [{st_tag}]",
+                    callback_data=f"admin:rr:quest:view:{q['id']}",
+                    style="primary" if q["is_active"] else "danger",
+                )
+            ]
+        )
+    kb_rows.append([btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")])
+    markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _render_quest_detail(
+    target_msg: Message, db: Database, quest_id: int, edit: bool = True
+) -> None:
+    quest = await get_reward_quest(db, quest_id)
+    if not quest:
+        await _render_quests_list(target_msg, db, edit=edit)
+        return
+
+    active = bool(quest["is_active"])
+    pf = (quest.get("platform_filter") or "any").lower()
+    pf_label = PLATFORM_LABELS.get(pf, "Any Task")
+    text = (
+        f"{e('tasks')} <b>Reward Quest #{quest['id']}</b>\n\n"
+        f"<blockquote>"
+        f"<b>Title:</b> {escape(quest['title'])}\n"
+        f"<b>Platform Filter:</b> <b>{pf_label}</b> (<code>{pf}</code>)\n"
+        f"<b>Target Tasks:</b> <code>{quest['target_count']}</code>\n"
+        f"<b>Reward:</b> <code>${Decimal(quest['reward_usdt']):.4f} USDT</code>\n"
+        f"<b>Status:</b> <b>{'ON' if active else 'OFF'}</b>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Edit Title", callback_data=f"admin:rr:quest:edit:{quest_id}:title", style="primary", emoji_key="edit"),
+                btn("Edit Target Count", callback_data=f"admin:rr:quest:edit:{quest_id}:target", style="primary", emoji_key="tasks"),
+            ],
+            [
+                btn("Edit Reward ($)", callback_data=f"admin:rr:quest:edit:{quest_id}:reward", style="primary", emoji_key="usdt"),
+                btn(f"Platform: {pf_label}", callback_data=f"admin:rr:quest:plat:{quest_id}", style="primary", emoji_key="refresh"),
+            ],
+            [
+                btn(
+                    f"Status: {'ON' if active else 'OFF'}",
+                    callback_data=f"admin:rr:quest:toggle:{quest_id}",
+                    style="success" if active else "danger",
+                ),
+                btn("Delete Quest", callback_data=f"admin:rr:quest:del:{quest_id}", style="danger", emoji_key="delete"),
+            ],
+            [btn("Back to Quests", callback_data="admin:rr:quests", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:rr:quests")
+async def cb_admin_rr_quests(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_quests_list(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:quest:view:"))
+async def cb_admin_rr_quest_view(callback: CallbackQuery, db: Database) -> None:
+    quest_id = int(callback.data.split(":")[-1])
+    if callback.message:
+        await _render_quest_detail(callback.message, db, quest_id, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:quest:plat:"))
+async def cb_admin_rr_quest_cycle_platform(callback: CallbackQuery, db: Database) -> None:
+    quest_id = int(callback.data.split(":")[-1])
+    quest = await get_reward_quest(db, quest_id)
+    if not quest:
+        await callback.answer("Quest not found.", show_alert=True)
+        return
+    order = ["any", "twitter", "telegram"]
+    cur = (quest.get("platform_filter") or "any").lower()
+    nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "any"
+    await update_reward_quest(db, quest_id, platform_filter=nxt)
+    if callback.message:
+        await _render_quest_detail(callback.message, db, quest_id, edit=True)
+    await callback.answer(f"Platform switched to {PLATFORM_LABELS[nxt]}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:quest:toggle:"))
+async def cb_admin_rr_quest_toggle(callback: CallbackQuery, db: Database) -> None:
+    quest_id = int(callback.data.split(":")[-1])
+    quest = await get_reward_quest(db, quest_id)
+    if not quest:
+        await callback.answer("Quest not found.", show_alert=True)
+        return
+    new_active = not bool(quest["is_active"])
+    await update_reward_quest(db, quest_id, is_active=new_active)
+    if callback.message:
+        await _render_quest_detail(callback.message, db, quest_id, edit=True)
+    await callback.answer(f"Quest {'enabled' if new_active else 'disabled'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:quest:del:"))
+async def cb_admin_rr_quest_del_confirm(callback: CallbackQuery, db: Database) -> None:
+    quest_id = int(callback.data.split(":")[-1])
+    quest = await get_reward_quest(db, quest_id)
+    if not quest:
+        await callback.answer("Quest not found.", show_alert=True)
+        return
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('warning')} <b>Confirm Delete Quest #{quest_id}</b>\n\n"
+            f"<blockquote>Delete <b>{escape(quest['title'])}</b>? This cannot be undone.</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        btn("Yes, Delete Quest", callback_data=f"admin:rr:quest:delok:{quest_id}", style="danger", emoji_key="delete"),
+                        btn("Cancel", callback_data=f"admin:rr:quest:view:{quest_id}", style="primary", emoji_key="back"),
+                    ]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:quest:delok:"))
+async def cb_admin_rr_quest_del_execute(callback: CallbackQuery, db: Database) -> None:
+    quest_id = int(callback.data.split(":")[-1])
+    await delete_reward_quest(db, quest_id)
+    if callback.message:
+        await _render_quests_list(callback.message, db, edit=True)
+    await callback.answer("Quest deleted.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:rr:quest:edit:"))
+async def cb_admin_rr_quest_edit_start(callback: CallbackQuery, state: FSMContext) -> None:
+    parts = callback.data.split(":")
+    quest_id = int(parts[4])
+    field = parts[5]
+    prompts = {
+        "title": ("Edit Quest Title", "Send the new quest title (e.g. <code>Complete 10 X Tasks</code>):"),
+        "target": ("Edit Target Task Count", "Send a positive integer (e.g. <code>10</code>):"),
+        "reward": ("Edit Quest Reward (USDT)", "Send a positive decimal (e.g. <code>0.25</code>):"),
+    }
+    if field not in prompts:
+        await callback.answer("Invalid field.", show_alert=True)
+        return
+    await state.set_state(AdminStates.quest_edit_value)
+    await state.update_data(edit_quest_id=quest_id, edit_quest_field=field)
+    title, hint = prompts[field]
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('edit')} <b>{title} (Quest #{quest_id})</b>\n\n<blockquote>{hint}</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.quest_edit_value)
+async def msg_admin_rr_quest_edit_value(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    quest_id = int(data["edit_quest_id"])
+    field = data["edit_quest_field"]
+    raw = (message.text or "").strip()
+
+    if field == "title":
+        if not raw or len(raw) > 100:
+            await message.answer(
+                f"{e('error')} Title must be 1–100 characters. Try again:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_reward_quest(db, quest_id, title=raw)
+    elif field == "target":
+        if not raw.isdigit() or int(raw) <= 0:
+            await message.answer(
+                f"{e('error')} Enter a positive integer (e.g. <code>10</code>):",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_reward_quest(db, quest_id, target_count=int(raw))
+    elif field == "reward":
+        try:
+            val = Decimal(raw.replace("$", ""))
+            if not val.is_finite() or val <= 0:
+                raise InvalidOperation()
+        except InvalidOperation:
+            await message.answer(
+                f"{e('error')} Enter a positive USDT amount (e.g. <code>0.25</code>):",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        await update_reward_quest(db, quest_id, reward_usdt=val)
+
+    await state.clear()
+    await _render_quest_detail(message, db, quest_id, edit=False)
+
+
+# Add New Quest FSM (4 steps)
+@admin_router.callback_query(F.data == "admin:rr:quest:add")
+async def cb_admin_rr_quest_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.quest_add_title)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('tasks')} <b>Add Reward Quest — Step 1/4</b>\n\n"
+            "<blockquote>Enter the <b>Quest Title</b> (e.g. <code>Complete 10 X Tasks</code>):</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.quest_add_title)
+async def msg_quest_add_title(message: Message, state: FSMContext) -> None:
+    title = (message.text or "").strip()
+    if not title or len(title) > 100:
+        await message.answer(
+            f"{e('error')} Title must be 1–100 characters. Try again:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await state.update_data(new_quest_title=title)
+    await state.set_state(AdminStates.quest_add_platform)
+    await message.answer(
+        f"{e('tasks')} <b>Add Reward Quest — Step 2/4</b>\n\n"
+        "<blockquote>Choose the <b>Platform Filter</b> for this quest:</blockquote>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    btn("Any Task", callback_data="admin:rr:quest:addplat:any", style="primary"),
+                    btn("X (Twitter)", callback_data="admin:rr:quest:addplat:twitter", style="primary"),
+                    btn("Telegram", callback_data="admin:rr:quest:addplat:telegram", style="primary"),
+                ],
+                [btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")],
+            ]
+        ),
+    )
+
+
+@admin_router.callback_query(
+    AdminStates.quest_add_platform, F.data.startswith("admin:rr:quest:addplat:")
+)
+async def cb_quest_add_platform(callback: CallbackQuery, state: FSMContext) -> None:
+    pf = callback.data.split(":")[-1].lower()
+    if pf not in PLATFORM_LABELS:
+        await callback.answer("Invalid platform.", show_alert=True)
+        return
+    await state.update_data(new_quest_platform=pf)
+    await state.set_state(AdminStates.quest_add_target)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('tasks')} <b>Add Reward Quest — Step 3/4</b>\n\n"
+            f"<blockquote>Platform: <b>{PLATFORM_LABELS[pf]}</b>\n"
+            f"Enter <b>Target Task Count (N)</b> (positive integer, e.g. <code>10</code>):</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.quest_add_target)
+async def msg_quest_add_target(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer(
+            f"{e('error')} Enter a positive integer (e.g. <code>10</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await state.update_data(new_quest_target=int(raw))
+    await state.set_state(AdminStates.quest_add_reward)
+    await message.answer(
+        f"{e('usdt')} <b>Add Reward Quest — Step 4/4</b>\n\n"
+        "<blockquote>Enter <b>Reward in USDT</b> (<code>&gt; 0</code>, e.g. <code>0.25</code>):</blockquote>",
+        reply_markup=_cancel_kb(),
+    )
+
+
+@admin_router.message(AdminStates.quest_add_reward)
+async def msg_quest_add_reward(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip().replace("$", "")
+    try:
+        reward = Decimal(raw)
+        if not reward.is_finite() or reward <= 0:
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            f"{e('error')} Enter a positive USDT amount (e.g. <code>0.25</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    quest = await create_reward_quest(
+        db=db,
+        title=data["new_quest_title"],
+        platform_filter=data["new_quest_platform"],
+        target_count=int(data["new_quest_target"]),
+        reward_usdt=reward,
+    )
+    await state.clear()
+    pf_label = PLATFORM_LABELS.get(quest["platform_filter"], "Any Task")
+    await message.answer(
+        f"{e('success')} <b>Reward Quest Created!</b>\n\n"
+        f"<blockquote>"
+        f"<b>#{quest['id']} {escape(quest['title'])}</b>\n"
+        f"Platform: <b>{pf_label}</b>\n"
+        f"Target Tasks: <code>{quest['target_count']}</code>\n"
+        f"Reward: <code>${Decimal(quest['reward_usdt']):.4f} USDT</code>"
+        f"</blockquote>",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Manage Quests", callback_data="admin:rr:quests", style="success", emoji_key="tasks")],
+                [btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")],
+            ]
+        ),
+    )

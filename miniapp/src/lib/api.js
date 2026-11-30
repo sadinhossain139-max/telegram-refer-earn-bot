@@ -144,6 +144,28 @@ export const api = {
       method: "POST",
     });
   },
+
+  getRewards() {
+    return request("/rewards", { method: "GET" });
+  },
+
+  claimRefTier(tierId) {
+    return request(`/rewards/claim/tier/${tierId}`, {
+      method: "POST",
+    });
+  },
+
+  claimQuest(questId) {
+    return request(`/rewards/claim/quest/${questId}`, {
+      method: "POST",
+    });
+  },
+
+  getLeaderboard(category = "earners") {
+    return request(`/leaderboard?category=${encodeURIComponent(category)}`, {
+      method: "GET",
+    });
+  },
 };
 
 /**

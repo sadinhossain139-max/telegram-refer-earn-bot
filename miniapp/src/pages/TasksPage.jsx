@@ -54,6 +54,7 @@ export function TasksPage({
   loading,
   subTab = "available",
   onSubTabChange,
+  initialPlatformFilter = "all",
   available = [],
   monitoring = [],
   history = [],
@@ -68,7 +69,13 @@ export function TasksPage({
   onToast,
   animationsEnabled = true,
 }) {
-  const [platformFilter, setPlatformFilter] = useState("all"); // all | telegram | twitter
+  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter
+
+  useEffect(() => {
+    if (initialPlatformFilter && ["all", "telegram", "twitter"].includes(initialPlatformFilter)) {
+      setPlatformFilter(initialPlatformFilter);
+    }
+  }, [initialPlatformFilter]);
   const [readyIds, setReadyIds] = useState(() => new Set());
   const [verifyingId, setVerifyingId] = useState(null);
   const [shakingId, setShakingId] = useState(null);

@@ -32,6 +32,16 @@ from realtime import (
     publish_user_event,
     user_channel,
 )
+from rewards_service import (
+    RewardClaimError,
+    claim_referral_tier,
+    claim_reward_quest,
+    credit_task_commission,
+    evaluate_adv_referral_qualification,
+    get_leaderboard,
+    get_rewards_overview,
+    get_rewards_summary,
+)
 from verify_web import extract_client_ip, validate_telegram_init_data
 from x_service import (
     XServiceError,
@@ -371,6 +381,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             if not user.get("force_join_passed"):
                 await db.set_force_join_passed(user_id, True)
             await db.try_credit_referral(user_id, bot)
+            await evaluate_adv_referral_qualification(db, user_id, bot)
             user = await db.get_user(user_id) or user
         elif user.get("force_join_passed"):
             await db.set_force_join_passed(user_id, False)
@@ -403,6 +414,19 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 logger.warning("Could not fetch user_x_accounts for %s: %s", user_id, exc)
                 return None
 
+        async def _safe_get_rewards_summary() -> dict[str, Any]:
+            try:
+                return await get_rewards_summary(db, user_id)
+            except Exception as exc:
+                logger.warning("Could not fetch rewards_summary for %s: %s", user_id, exc)
+                return {
+                    "unclaimed_count": 0,
+                    "active_commission_percent": 0.0,
+                    "qualified_ref_count": 0,
+                    "adv_ref_enabled": True,
+                    "simple_ref_enabled": True,
+                }
+
         (
             ref_stats,
             recent_refs,
@@ -410,6 +434,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             force_join,
             recent_payouts,
             x_account_row,
+            rewards_summary,
         ) = await asyncio.gather(
             db.get_referral_stats(user_id),
             db.get_recent_referrals(user_id, limit=20),
@@ -417,6 +442,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             _check_force_join(user_id),
             db.get_recent_approved_payouts(limit=10),
             _safe_get_x_account(),
+            _safe_get_rewards_summary(),
         )
 
         bot_username = public_settings.get("bot_username", "")
@@ -466,6 +492,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 "ref_link": ref_link,
                 "recent": formatted_refs,
             },
+            "rewards_summary": rewards_summary,
             "settings": public_settings,
             "force_join": force_join,
             "recent_payouts": formatted_payouts,
@@ -484,6 +511,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         if status["passed"]:
             await db.set_force_join_passed(user_id, True)
             await db.try_credit_referral(user_id, bot)
+            await evaluate_adv_referral_qualification(db, user_id, bot)
             return {"passed": True, "missing": []}
 
         await db.set_force_join_passed(user_id, False)
@@ -669,8 +697,10 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     },
                 )
 
-            # 6. Trigger referral credit & publish real-time balance update
+            # 6. Trigger referral credit, adv qualification, commission & real-time balance update
             await db.try_credit_referral(user_id, bot)
+            await evaluate_adv_referral_qualification(db, user_id, bot)
+            await credit_task_commission(db, user_id, task_id, result["reward"], bot)
             await publish_user_event(
                 user_id,
                 "balance_updated",
@@ -883,7 +913,9 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
         try:
-            account = await verify_x_connect(db, int(user["user_id"]))
+            user_id = int(user["user_id"])
+            account = await verify_x_connect(db, user_id)
+            await evaluate_adv_referral_qualification(db, user_id, bot)
             return JSONResponse(
                 status_code=200,
                 content={"ok": True, "x_account": account},
@@ -910,6 +942,57 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"ok": False, "message": exc.message, **exc.extra},
+            )
+
+    # --------------------------------------------------------------
+    # Rewards Hub & 3-Category Leaderboard (Phase R-1)
+    # --------------------------------------------------------------
+    @api_router.get("/rewards")
+    async def api_get_rewards(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        return await get_rewards_overview(db, user)
+
+    @api_router.post("/rewards/claim/tier/{tier_id}")
+    async def api_claim_tier(
+        tier_id: int,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await claim_referral_tier(db, int(user["user_id"]), tier_id)
+            return JSONResponse(status_code=200, content=res)
+        except RewardClaimError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message},
+            )
+
+    @api_router.post("/rewards/claim/quest/{quest_id}")
+    async def api_claim_quest(
+        quest_id: int,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await claim_reward_quest(db, int(user["user_id"]), quest_id)
+            return JSONResponse(status_code=200, content=res)
+        except RewardClaimError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message},
+            )
+
+    @api_router.get("/leaderboard")
+    async def api_get_leaderboard(
+        category: str = Query(default="earners"),
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await get_leaderboard(db, category, user)
+            return JSONResponse(status_code=200, content=res)
+        except RewardClaimError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message},
             )
 
     # --------------------------------------------------------------

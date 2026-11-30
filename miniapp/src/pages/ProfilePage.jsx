@@ -70,11 +70,13 @@ export function ProfilePage({
   settings,
   referrals,
   xAccount,
+  commissionEarned = 0,
   preferences,
   onPreferencesChange,
   onRecheckForceJoin,
   onOpenXConnect,
   onXAccountUpdated,
+  onNavigateRewardsTiers,
   onToast,
   animationsEnabled = true,
 }) {
@@ -472,7 +474,7 @@ export function ProfilePage({
         </div>
 
         {/* Stats Grid */}
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 gap-2">
           <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
             <p className="text-[10px] text-slate-400">Total Invited</p>
             <p className="font-mono text-sm font-extrabold text-white mt-0.5">
@@ -486,12 +488,30 @@ export function ProfilePage({
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
-            <p className="text-[10px] text-slate-400">Ref Earnings</p>
+            <p className="text-[10px] text-slate-400">Ref Bonus</p>
             <p className="font-mono text-sm font-extrabold text-gold mt-0.5">
               ${formatUsdt(refEarnings, 2)}
             </p>
           </div>
+          <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-gold/20 text-center">
+            <p className="text-[10px] text-slate-400">Commission Earned</p>
+            <p className="font-mono text-sm font-extrabold text-gold mt-0.5">
+              ${Number(commissionEarned || 0).toFixed(4)}
+            </p>
+          </div>
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            haptic("light");
+            onNavigateRewardsTiers?.();
+          }}
+          className="w-full py-2.5 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/35 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
+        >
+          <Trophy className="w-3.5 h-3.5 text-gold" />
+          <span>View Tiers &amp; Rank &rarr;</span>
+        </button>
 
         {/* Referral Link Box */}
         <div className="p-3 rounded-2xl bg-[#0B1215]/85 border border-emerald-400/20 space-y-2.5">

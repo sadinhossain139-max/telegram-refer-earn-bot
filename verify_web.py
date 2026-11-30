@@ -19,6 +19,7 @@ from handlers_user import (
     build_task_card_view,
     get_unjoined_channels,
 )
+from rewards_service import evaluate_adv_referral_qualification
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +329,7 @@ def create_verify_router(bot: Bot, db: Database) -> APIRouter:
             else:
                 await db.set_force_join_passed(user_id, True)
                 await db.try_credit_referral(user_id, bot)
+                await evaluate_adv_referral_qualification(db, user_id, bot)
 
                 pending_task_id = await db.pop_pending_task_target(user_id)
                 if pending_task_id:

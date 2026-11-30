@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
+  Gift,
   Home,
   ListChecks,
   User,
@@ -14,6 +15,7 @@ import { TaskMineLogo } from "./TaskMineLogo";
 const NAV_ITEMS = [
   { id: "home", label: "Home", icon: Home },
   { id: "tasks", label: "Tasks", icon: ListChecks },
+  { id: "rewards", label: "Rewards", icon: Gift },
   { id: "payout", label: "Payout", icon: Wallet },
   { id: "profile", label: "Profile", icon: User },
 ];
@@ -23,6 +25,7 @@ export function AppShell({
   onSelectTab,
   balance = 0,
   availableTasksCount = 0,
+  unclaimedRewardsCount = 0,
   wsStatus = "connecting",
   showDuplicateIpNotice = false,
   onDismissDuplicateIpNotice,
@@ -122,10 +125,10 @@ export function AppShell({
       {/* Main Scrollable Content */}
       <main className="flex-1 px-4 pt-4 pb-28">{children}</main>
 
-      {/* Floating Glassmorphism 4-Tab Bottom Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 z-40 px-4 pb-safe pointer-events-none">
+      {/* Floating Glassmorphism 5-Tab Bottom Navigation */}
+      <nav className="fixed bottom-0 left-0 right-0 z-40 px-3 pb-safe pointer-events-none">
         <div className="max-w-md mx-auto pointer-events-auto mb-1">
-          <div className="grid grid-cols-4 gap-1 p-1.5 rounded-2xl bg-[#111C21]/90 backdrop-blur-xl border border-emerald-400/20 shadow-[0_12px_32px_rgba(0,0,0,0.55)]">
+          <div className="grid grid-cols-5 gap-0.5 p-1.5 rounded-2xl bg-[#111C21]/92 backdrop-blur-xl border border-emerald-400/20 shadow-[0_12px_32px_rgba(0,0,0,0.55)]">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
@@ -139,7 +142,7 @@ export function AppShell({
                       onSelectTab(item.id);
                     }
                   }}
-                  className={`relative flex flex-col items-center justify-center py-2 px-1 rounded-xl transition-colors ${
+                  className={`relative flex flex-col items-center justify-center py-2 px-0.5 rounded-xl transition-colors min-w-0 ${
                     isActive ? "text-[#05110E]" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
@@ -156,10 +159,10 @@ export function AppShell({
                   )}
 
                   <div className="relative z-10 flex items-center justify-center">
-                    <Icon className="w-5 h-5" strokeWidth={isActive ? 2.4 : 2} />
+                    <Icon className="w-[19px] h-[19px]" strokeWidth={isActive ? 2.4 : 2} />
                     {item.id === "tasks" && availableTasksCount > 0 && (
                       <span
-                        className={`absolute -top-1.5 -right-3 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-extrabold flex items-center justify-center ${
+                        className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-extrabold flex items-center justify-center ${
                           isActive
                             ? "bg-[#0B1215] text-mint border border-mint/40"
                             : "bg-gold text-[#0B1215] shadow-gold-glow"
@@ -168,8 +171,19 @@ export function AppShell({
                         {availableTasksCount > 99 ? "99+" : availableTasksCount}
                       </span>
                     )}
+                    {item.id === "rewards" && unclaimedRewardsCount > 0 && (
+                      <span
+                        className={`absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-extrabold flex items-center justify-center animate-pulse ${
+                          isActive
+                            ? "bg-[#0B1215] text-gold border border-gold/50"
+                            : "bg-gradient-to-r from-[#F3BA2F] to-[#34D399] text-[#05110E] shadow-gold-glow"
+                        }`}
+                      >
+                        {unclaimedRewardsCount > 99 ? "99+" : unclaimedRewardsCount}
+                      </span>
+                    )}
                   </div>
-                  <span className="relative z-10 mt-0.5 text-[10px] font-bold tracking-wide">
+                  <span className="relative z-10 mt-0.5 text-[10px] font-bold tracking-tight whitespace-nowrap truncate max-w-full">
                     {item.label}
                   </span>
                 </button>

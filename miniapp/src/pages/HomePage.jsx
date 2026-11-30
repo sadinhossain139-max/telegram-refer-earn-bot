@@ -57,6 +57,7 @@ export function HomePage({
   settings,
   referrals,
   xAccount,
+  rewardsSummary = null,
   recentPayouts = [],
   monitoringTasks = [],
   serverOffsetMs = 0,
@@ -64,6 +65,7 @@ export function HomePage({
   onNavigateTasks,
   onNavigateMonitoring,
   onNavigatePayout,
+  onNavigateRewards,
   onOpenXConnect,
   onToast,
 }) {
@@ -96,6 +98,9 @@ export function HomePage({
   const refConditionText =
     CONDITION_LABELS[refCondition] || CONDITION_LABELS.BOTH;
   const refLink = referrals?.ref_link || "";
+
+  const unclaimedCount = Number(rewardsSummary?.unclaimed_count || 0);
+  const activeCommPct = Number(rewardsSummary?.active_commission_percent || 0);
 
   const handleCopyRef = async () => {
     if (!refLink) return;
@@ -221,6 +226,49 @@ export function HomePage({
           </div>
         </div>
       </motion.section>
+
+      {/* Rewards & Rank Quick Card */}
+      <button
+        type="button"
+        onClick={() => {
+          haptic("light");
+          onNavigateRewards?.();
+        }}
+        className={`w-full tm-card p-3.5 flex items-center justify-between gap-3 text-left active:scale-[0.99] transition-all ${
+          unclaimedCount > 0
+            ? "border-gold/45 bg-gradient-to-r from-[#111C21] via-[#1C231D] to-[#111C21]"
+            : "border-emerald-400/20 hover:border-mint/40"
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              unclaimedCount > 0
+                ? "bg-gold/15 border border-gold/40 text-gold"
+                : "bg-emeraldBrand/15 border border-mint/30 text-mint"
+            }`}
+          >
+            {unclaimedCount > 0 ? (
+              <Gift className="w-5 h-5" />
+            ) : (
+              <Trophy className="w-5 h-5" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs font-extrabold text-white truncate">
+              {unclaimedCount > 0
+                ? `${unclaimedCount} Reward${unclaimedCount > 1 ? "s" : ""} Ready to Claim!`
+                : "Rewards, Tiers & Live Rank"}
+            </p>
+            <p className="text-[11px] text-emerald-200/75 truncate">
+              {activeCommPct > 0
+                ? `${activeCommPct.toFixed(0)}% Lifetime Commission Active • View Quests & Rank`
+                : "Complete Quests, unlock Ref Tiers & climb the Leaderboard"}
+            </p>
+          </div>
+        </div>
+        <ArrowRight className="w-4 h-4 text-mint shrink-0" />
+      </button>
 
       {/* Dismissible Connect X Prompt */}
       {showXPrompt && (

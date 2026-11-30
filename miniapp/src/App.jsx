@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { motion } from "framer-motion";
 import { RefreshCw, ShieldAlert } from "lucide-react";
 
 import { api, BannedError, setAuthToken } from "./lib/api";
@@ -16,6 +16,7 @@ import { useRealtime } from "./hooks/useRealtime";
 
 import { AppShell } from "./components/AppShell";
 import { BannedScreen } from "./components/BannedScreen";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForceJoinGate } from "./components/ForceJoinGate";
 import { SplashScreen } from "./components/SplashScreen";
 import { ToastProvider, useToast } from "./components/ToastProvider";
@@ -23,9 +24,11 @@ import { XConnectModal } from "./components/XConnectModal";
 import { HomePage } from "./pages/HomePage";
 import { PayoutPage } from "./pages/PayoutPage";
 import { ProfilePage } from "./pages/ProfilePage";
+import { RewardsPage } from "./pages/RewardsPage";
 import { TasksPage } from "./pages/TasksPage";
 
 const DEFAULT_PREFS = { haptics: true, animations: true, toasts: true };
+const LB_CACHE_TTL_MS = 45000;
 
 function TaskMineApp({ preferences, setPreferences }) {
   const { pushToast } = useToast();
@@ -57,6 +60,54 @@ function TaskMineApp({ preferences, setPreferences }) {
 
   const [activeTab, setActiveTab] = useState("home");
   const [tasksSubTab, setTasksSubTab] = useState("available");
+  const [tasksPlatformFilter, setTasksPlatformFilter] = useState("all");
+
+  const [rewardsSummary, setRewardsSummary] = useState(null);
+  const [rewardsData, setRewardsData] = useState(null);
+  const [rewardsLoading, setRewardsLoading] = useState(false);
+  const [rewardsSubTab, setRewardsSubTab] = useState("quests");
+  const [leaderboardCache, setLeaderboardCache] = useState({});
+  const lbCacheRef = useRef({});
+
+  const refreshRewards = useCallback(async () => {
+    try {
+      const data = await api.getRewards();
+      setRewardsData(data);
+      setRewardsSummary((prev) => ({
+        ...(prev || {}),
+        unclaimed_count: Number(data?.unclaimed_count || 0),
+        active_commission_percent: Number(data?.commission?.active_percent || 0),
+        qualified_ref_count: Number(data?.advanced_ref?.qualified_count || 0),
+        adv_ref_enabled: Boolean(data?.advanced_ref?.enabled),
+        simple_ref_enabled: Boolean(data?.simple_ref?.enabled),
+      }));
+    } catch (err) {
+      if (err instanceof BannedError) {
+        setPhase("banned");
+      }
+    } finally {
+      setRewardsLoading(false);
+    }
+  }, []);
+
+  const fetchLeaderboard = useCallback(async (category = "earners", force = false) => {
+    const cached = lbCacheRef.current?.[category];
+    if (!force && cached && Date.now() - cached.fetchedAt < LB_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    try {
+      const data = await api.getLeaderboard(category);
+      const entry = { data, fetchedAt: Date.now() };
+      lbCacheRef.current = { ...lbCacheRef.current, [category]: entry };
+      setLeaderboardCache((prev) => ({ ...prev, [category]: entry }));
+      return data;
+    } catch (err) {
+      if (err instanceof BannedError) {
+        setPhase("banned");
+      }
+      return null;
+    }
+  }, []);
 
   const refreshTasks = useCallback(async () => {
     try {
@@ -108,11 +159,12 @@ function TaskMineApp({ preferences, setPreferences }) {
   }, []);
 
   const loadPostAuthData = useCallback(async () => {
-    const [bootRes, tasksRes, wdRes, prefsRes] = await Promise.all([
+    const [bootRes, tasksRes, wdRes, prefsRes, rewardsRes] = await Promise.all([
       api.bootstrap(),
       api.getTasks(),
       api.getWithdrawals(),
       api.getPreferences().catch(() => DEFAULT_PREFS),
+      api.getRewards().catch(() => null),
     ]);
 
     setUser(bootRes.user);
@@ -120,6 +172,20 @@ function TaskMineApp({ preferences, setPreferences }) {
     setSettings(bootRes.settings);
     setReferrals(bootRes.referrals);
     setRecentPayouts(bootRes.recent_payouts || []);
+    if (bootRes.rewards_summary) {
+      setRewardsSummary(bootRes.rewards_summary);
+    }
+    if (rewardsRes) {
+      setRewardsData(rewardsRes);
+      setRewardsSummary((prev) => ({
+        ...(prev || {}),
+        unclaimed_count: Number(rewardsRes.unclaimed_count || 0),
+        active_commission_percent: Number(rewardsRes.commission?.active_percent || 0),
+        qualified_ref_count: Number(rewardsRes.advanced_ref?.qualified_count || 0),
+        adv_ref_enabled: Boolean(rewardsRes.advanced_ref?.enabled),
+        simple_ref_enabled: Boolean(rewardsRes.simple_ref?.enabled),
+      }));
+    }
 
     if (bootRes.server_now) {
       setServerOffsetMs(computeServerOffset(bootRes.server_now));
@@ -225,6 +291,9 @@ function TaskMineApp({ preferences, setPreferences }) {
       if (type === "x_account_updated") {
         setXAccount(payload);
         refreshTasks();
+        refreshRewards();
+      } else if (type === "rewards_updated") {
+        refreshRewards();
       } else if (type === "balance_updated") {
         setUser((prev) =>
           prev
@@ -235,7 +304,11 @@ function TaskMineApp({ preferences, setPreferences }) {
                     ? Number(payload.balance)
                     : prev.balance,
                 total_earned:
-                  payload.amount > 0 && payload.reason === "referral"
+                  payload.amount > 0 &&
+                  (payload.reason === "referral" ||
+                    payload.reason === "commission" ||
+                    payload.reason === "quest_claim" ||
+                    payload.reason === "ref_tier_claim")
                     ? Number(prev.total_earned || 0) + Number(payload.amount)
                     : prev.total_earned,
               }
@@ -248,6 +321,18 @@ function TaskMineApp({ preferences, setPreferences }) {
             title: `+$${formatUsdt(payload.amount, 2)} USDT Referral Bonus!`,
             message: "Your invited friend completed the verification requirements.",
           });
+        } else if (payload.reason === "commission" && payload.amount) {
+          haptic("success");
+          const pctLabel =
+            payload.percent !== undefined
+              ? ` (${Number(payload.percent).toFixed(0)}%)`
+              : "";
+          pushToast({
+            type: "success",
+            title: `+$${formatUsdt(payload.amount, 4)} USDT Lifetime Commission${pctLabel}!`,
+            message: "Earned automatically from your referred friend's task!",
+          });
+          refreshRewards();
         }
       } else if (type === "task_updated") {
         refreshTasks();
@@ -377,7 +462,7 @@ function TaskMineApp({ preferences, setPreferences }) {
         ]);
       }
     },
-    [pushToast, refreshTasks, refreshWithdrawals]
+    [pushToast, refreshRewards, refreshTasks, refreshWithdrawals]
   );
 
   const { wsStatus } = useRealtime({
@@ -457,7 +542,75 @@ function TaskMineApp({ preferences, setPreferences }) {
           : prev.history,
     }));
     setTasksSubTab(isInstantSafe ? "history" : "monitoring");
+    refreshRewards();
   };
+
+  const handleRewardClaimed = useCallback(
+    ({ type, id, claimed_usdt, new_balance }) => {
+      setUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              balance:
+                new_balance !== undefined && new_balance !== null
+                  ? Number(new_balance)
+                  : Number(prev.balance || 0) + Number(claimed_usdt || 0),
+              total_earned:
+                Number(prev.total_earned || 0) + Number(claimed_usdt || 0),
+            }
+          : prev
+      );
+      setRewardsData((prev) => {
+        if (!prev) return prev;
+        if (type === "quest") {
+          const nextQuests = (prev.quests || []).map((q) =>
+            Number(q.id) === Number(id)
+              ? { ...q, claimed: true, can_claim: false }
+              : q
+          );
+          return {
+            ...prev,
+            quests: nextQuests,
+            unclaimed_count: Math.max(0, Number(prev.unclaimed_count || 0) - 1),
+          };
+        }
+        if (type === "tier") {
+          const nextTiers = (prev.tiers || []).map((t) =>
+            Number(t.id) === Number(id)
+              ? { ...t, claimed: true, can_claim: false }
+              : t
+          );
+          return {
+            ...prev,
+            tiers: nextTiers,
+            unclaimed_count: Math.max(0, Number(prev.unclaimed_count || 0) - 1),
+          };
+        }
+        return prev;
+      });
+      setRewardsSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              unclaimed_count: Math.max(0, Number(prev.unclaimed_count || 0) - 1),
+            }
+          : prev
+      );
+      refreshRewards();
+    },
+    [refreshRewards]
+  );
+
+  const handleSelectTab = useCallback(
+    (nextTab) => {
+      setActiveTab(nextTab);
+      if (nextTab === "rewards") {
+        if (!rewardsData) setRewardsLoading(true);
+        refreshRewards();
+      }
+    },
+    [refreshRewards, rewardsData]
+  );
 
   const handleDismissDuplicateIp = () => {
     setShowDuplicateIpNotice(false);
@@ -519,65 +672,76 @@ function TaskMineApp({ preferences, setPreferences }) {
   }
 
   const animationsEnabled = Boolean(preferences.animations);
+  const unclaimedRewardsCount = Number(
+    rewardsSummary?.unclaimed_count ?? rewardsData?.unclaimed_count ?? 0
+  );
 
   return (
     <>
       <AppShell
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
         balance={user?.balance ?? 0}
         availableTasksCount={tasksData.available.length}
+        unclaimedRewardsCount={unclaimedRewardsCount}
         wsStatus={wsStatus}
         showDuplicateIpNotice={showDuplicateIpNotice}
         onDismissDuplicateIpNotice={handleDismissDuplicateIp}
         animationsEnabled={animationsEnabled}
       >
-        <AnimatePresence mode="wait">
-          {activeTab === "home" && (
-            <motion.div
-              key="tab-home"
-              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-              animate={{ opacity: 1, x: 0 }}
-              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-              transition={{ duration: 0.18 }}
-            >
+        {activeTab === "home" && (
+          <motion.div
+            key="tab-home"
+            initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16 }}
+          >
+            <ErrorBoundary title="Home View Interrupted">
               <HomePage
                 loading={!user}
                 user={user}
                 settings={settings}
                 referrals={referrals}
                 xAccount={xAccount}
+                rewardsSummary={rewardsSummary}
                 recentPayouts={recentPayouts}
                 monitoringTasks={tasksData.monitoring}
                 serverOffsetMs={serverOffsetMs}
                 animationsEnabled={animationsEnabled}
                 onNavigateTasks={() => {
+                  setTasksPlatformFilter("all");
                   setTasksSubTab("available");
-                  setActiveTab("tasks");
+                  handleSelectTab("tasks");
                 }}
                 onNavigateMonitoring={() => {
                   setTasksSubTab("monitoring");
-                  setActiveTab("tasks");
+                  handleSelectTab("tasks");
                 }}
-                onNavigatePayout={() => setActiveTab("payout")}
+                onNavigatePayout={() => handleSelectTab("payout")}
+                onNavigateRewards={() => {
+                  setRewardsSubTab("quests");
+                  handleSelectTab("rewards");
+                }}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onToast={pushToast}
               />
-            </motion.div>
-          )}
+            </ErrorBoundary>
+          </motion.div>
+        )}
 
-          {activeTab === "tasks" && (
-            <motion.div
-              key="tab-tasks"
-              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-              animate={{ opacity: 1, x: 0 }}
-              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-              transition={{ duration: 0.18 }}
-            >
+        {activeTab === "tasks" && (
+          <motion.div
+            key="tab-tasks"
+            initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16 }}
+          >
+            <ErrorBoundary title="Tasks View Interrupted">
               <TasksPage
                 loading={tasksLoading}
                 subTab={tasksSubTab}
                 onSubTabChange={setTasksSubTab}
+                initialPlatformFilter={tasksPlatformFilter}
                 available={tasksData.available}
                 monitoring={tasksData.monitoring}
                 history={tasksData.history}
@@ -595,17 +759,51 @@ function TaskMineApp({ preferences, setPreferences }) {
                 onToast={pushToast}
                 animationsEnabled={animationsEnabled}
               />
-            </motion.div>
-          )}
+            </ErrorBoundary>
+          </motion.div>
+        )}
 
-          {activeTab === "payout" && (
-            <motion.div
-              key="tab-payout"
-              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-              animate={{ opacity: 1, x: 0 }}
-              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-              transition={{ duration: 0.18 }}
+        {activeTab === "rewards" && (
+          <motion.div
+            key="tab-rewards"
+            initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16 }}
+          >
+            <ErrorBoundary
+              title="Rewards View Interrupted"
+              onReset={() => refreshRewards()}
             >
+              <RewardsPage
+                subTab={rewardsSubTab}
+                onSubTabChange={setRewardsSubTab}
+                rewardsData={rewardsData}
+                rewardsLoading={rewardsLoading}
+                onRefreshRewards={refreshRewards}
+                leaderboardCache={leaderboardCache}
+                onFetchLeaderboard={fetchLeaderboard}
+                referrals={referrals}
+                animationsEnabled={animationsEnabled}
+                onRewardClaimed={handleRewardClaimed}
+                onGoToTasks={(platformFilter) => {
+                  setTasksPlatformFilter(platformFilter || "all");
+                  setTasksSubTab("available");
+                  handleSelectTab("tasks");
+                }}
+                onToast={pushToast}
+              />
+            </ErrorBoundary>
+          </motion.div>
+        )}
+
+        {activeTab === "payout" && (
+          <motion.div
+            key="tab-payout"
+            initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16 }}
+          >
+            <ErrorBoundary title="Payout View Interrupted">
               <PayoutPage
                 user={user}
                 settings={settings}
@@ -624,33 +822,39 @@ function TaskMineApp({ preferences, setPreferences }) {
                 }}
                 onToast={pushToast}
               />
-            </motion.div>
-          )}
+            </ErrorBoundary>
+          </motion.div>
+        )}
 
-          {activeTab === "profile" && (
-            <motion.div
-              key="tab-profile"
-              initial={animationsEnabled ? { opacity: 0, x: -8 } : false}
-              animate={{ opacity: 1, x: 0 }}
-              exit={animationsEnabled ? { opacity: 0, x: 8 } : undefined}
-              transition={{ duration: 0.18 }}
-            >
+        {activeTab === "profile" && (
+          <motion.div
+            key="tab-profile"
+            initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16 }}
+          >
+            <ErrorBoundary title="Profile View Interrupted">
               <ProfilePage
                 user={user}
                 settings={settings}
                 referrals={referrals}
                 xAccount={xAccount}
+                commissionEarned={rewardsData?.commission?.total_earned ?? 0}
                 preferences={preferences}
                 onPreferencesChange={setPreferences}
                 onRecheckForceJoin={handleRecheckForceJoinFromProfile}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onXAccountUpdated={handleXAccountUpdated}
+                onNavigateRewardsTiers={() => {
+                  setRewardsSubTab("tiers");
+                  handleSelectTab("rewards");
+                }}
                 onToast={pushToast}
                 animationsEnabled={animationsEnabled}
               />
-            </motion.div>
-          )}
-        </AnimatePresence>
+            </ErrorBoundary>
+          </motion.div>
+        )}
       </AppShell>
 
       <XConnectModal

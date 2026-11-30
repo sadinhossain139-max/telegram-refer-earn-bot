@@ -19,6 +19,12 @@ from config import config
 from db import Database
 from emojis import btn, e
 from realtime import publish_global_event, publish_user_event
+from rewards_service import (
+    credit_task_commission,
+    evaluate_adv_referral_qualification,
+    get_qualified_referral_count,
+    get_user_active_commission_percent,
+)
 from x_service import (
     X_TASK_TYPE_LABELS,
     XServiceError,
@@ -461,6 +467,7 @@ async def cmd_start(
         user["force_join_passed"] = True
 
     await db.try_credit_referral(tg_user.id, bot)
+    await evaluate_adv_referral_qualification(db, tg_user.id, bot)
 
     # Jump directly to deep-linked task if available
     if not target_task_id:
@@ -522,6 +529,7 @@ async def cb_verify_join(callback: CallbackQuery, db: Database, bot: Bot) -> Non
 
     await db.set_force_join_passed(user_id, True)
     await db.try_credit_referral(user_id, bot)
+    await evaluate_adv_referral_qualification(db, user_id, bot)
 
     # Check if user arrived via /start task_{id}
     pending_task_id = await db.pop_pending_task_target(user_id)
@@ -582,6 +590,7 @@ async def cb_dashboard(
             return
         await db.set_force_join_passed(user_id, True)
         await db.try_credit_referral(user_id, bot)
+        await evaluate_adv_referral_qualification(db, user_id, bot)
         user = await db.get_user(user_id) or user
 
     ref_stats = await db.get_referral_stats(user_id)
@@ -611,10 +620,62 @@ async def cb_refer(callback: CallbackQuery, db: Database, bot: Bot) -> None:
     ref_link = f"https://t.me/{me.username}?start=ref_{user_id}"
 
     settings = await db.get_all_settings()
-    ref_reward = Decimal(settings.get("ref_reward", "0.05"))
-    ref_condition = settings.get("ref_condition", "BOTH").upper()
-    condition_desc = CONDITION_EXPLANATIONS.get(ref_condition, CONDITION_EXPLANATIONS["BOTH"])
     ref_stats = await db.get_referral_stats(user_id)
+    user = await db.get_user(user_id) or {}
+    qualified_refs = await get_qualified_referral_count(db, user_id)
+    active_comm_pct = await get_user_active_commission_percent(
+        db, user_id, settings=settings, qualified_ref_count=qualified_refs
+    )
+
+    simple_enabled = settings.get("simple_ref_enabled", "true").lower() == "true"
+    adv_enabled = settings.get("adv_ref_enabled", "true").lower() == "true"
+    comm_mode = (settings.get("commission_mode", "QUALIFIED_REFERRAL") or "OFF").upper()
+    comm_earned = Decimal(str(user.get("commission_earned") or 0))
+
+    lines: list[str] = [
+        f"{e('gift')} <b>Total Invited:</b> <b>{ref_stats['total_referrals']}</b>"
+        + (f" (Credited: <b>{ref_stats['credited_referrals']}</b>)" if simple_enabled else "")
+        + (f" | Qualified: <b>{qualified_refs}</b>" if adv_enabled else ""),
+    ]
+
+    if simple_enabled:
+        ref_reward = Decimal(settings.get("ref_reward", "0.05"))
+        ref_condition = settings.get("ref_condition", "BOTH").upper()
+        condition_desc = CONDITION_EXPLANATIONS.get(ref_condition, CONDITION_EXPLANATIONS["BOTH"])
+        lines.append(
+            f"\n{e('usdt')} <b>Simple Bonus:</b> <code>+${ref_reward:.4f} USDT</code> / referral\n"
+            f"<i>Rule: {condition_desc}</i>"
+        )
+
+    if adv_enabled:
+        req_fj = settings.get("adv_ref_require_force_join", "true").lower() == "true"
+        req_x = settings.get("adv_ref_require_x_connect", "true").lower() == "true"
+        min_tasks = max(0, int(settings.get("adv_ref_min_tasks", "1") or 0))
+        plat = (settings.get("adv_ref_task_platform", "twitter") or "any").lower()
+        plat_label = {"twitter": "X (Twitter)", "telegram": "Telegram"}.get(plat, "Any")
+        checklist: list[str] = []
+        if req_fj:
+            checklist.append("Join required channels")
+        if req_x:
+            checklist.append("Connect X account")
+        if min_tasks > 0:
+            checklist.append(f"Complete {min_tasks}+ {plat_label} task(s)")
+        rules_str = " + ".join(checklist) if checklist else "No extra requirements"
+        lines.append(
+            f"\n{e('trophy')} <b>Advanced Tiers:</b> Unlock milestone USDT bonuses\n"
+            f"<i>Qualification: {rules_str}</i>"
+        )
+
+    if comm_mode != "OFF":
+        mode_hint = {
+            "IMMEDIATE": "instant on every referral's tasks",
+            "QUALIFIED_REFERRAL": "once referral qualifies",
+            "TIER_ONLY": "unlocked via Referral Tiers",
+        }.get(comm_mode, comm_mode)
+        lines.append(
+            f"\n{e('sparkles')} <b>Lifetime Commission:</b> <code>{active_comm_pct:.2f}%</code> ({mode_hint})\n"
+            f"<i>Commission Earned:</i> <code>${comm_earned:.4f} USDT</code>"
+        )
 
     share_text = quote("Earn free USDT by completing simple tasks! Join using my link:")
     share_url = f"https://t.me/share/url?url={quote(ref_link)}&text={share_text}"
@@ -622,17 +683,27 @@ async def cb_refer(callback: CallbackQuery, db: Database, bot: Bot) -> None:
     text = (
         f"{e('refer')} <b>Refer &amp; Earn Program</b>\n\n"
         f"<blockquote>"
-        f"{e('usdt')} <b>Reward / Referral:</b> <code>+${ref_reward:.4f} USDT</code>\n"
-        f"{e('gift')} <b>Total Invited:</b> <b>{ref_stats['total_referrals']}</b> "
-        f"(Credited: <b>{ref_stats['credited_referrals']}</b>)\n"
-        f"{e('sparkles')} <b>Requirement:</b> {condition_desc}"
-        f"</blockquote>\n\n"
+        + "\n".join(lines)
+        + f"</blockquote>\n\n"
         f"{e('link')} <b>Your Referral Link:</b>\n"
         f"<code>{ref_link}</code>"
     )
 
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
+    kb_rows = []
+    base_url = config.webhook_url.rstrip("/")
+    if base_url.startswith("https://"):
+        kb_rows.append(
+            [
+                btn(
+                    "Open Rewards & Rank",
+                    web_app=WebAppInfo(url=f"{base_url}/app"),
+                    style="success",
+                    emoji_key="trophy",
+                ),
+            ]
+        )
+    kb_rows.extend(
+        [
             [
                 btn("Copy Link", copy_text=ref_link, style="success", emoji_key="copy"),
                 btn("Share Link", url=share_url, style="primary", emoji_key="share"),
@@ -640,6 +711,7 @@ async def cb_refer(callback: CallbackQuery, db: Database, bot: Bot) -> None:
             [btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")],
         ]
     )
+    markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     await safe_edit(callback.message, text, markup)
     await callback.answer()
 
@@ -1000,6 +1072,8 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
             logger.debug("Could not publish task balance_updated event: %s", exc)
 
         await db.try_credit_referral(user_id, bot)
+        await evaluate_adv_referral_qualification(db, user_id, bot)
+        await credit_task_commission(db, user_id, task_id, result["reward"], bot)
 
         expires_at: datetime = result["expires_at"]
         if expires_at.tzinfo is None:

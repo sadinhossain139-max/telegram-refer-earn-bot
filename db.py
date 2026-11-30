@@ -43,6 +43,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "payout_channel_enabled": "true",
     "x_tasks_enabled": "true",
     "x_sync_interval_days": "7",
+    "simple_ref_enabled": "true",
+    "adv_ref_enabled": "true",
+    "adv_ref_require_force_join": "true",
+    "adv_ref_require_x_connect": "true",
+    "adv_ref_min_tasks": "1",
+    "adv_ref_task_platform": "twitter",
+    "commission_mode": "QUALIFIED_REFERRAL",
+    "commission_base_percent": "5",
 }
 
 
@@ -81,6 +89,106 @@ class Database:
                 logger.warning("Redis unavailable (%s); continuing without Redis cache.", exc)
                 self.redis = None
         set_realtime_redis(self.redis)
+        await self.run_phase_r1_migration()
+
+    async def run_phase_r1_migration(self) -> None:
+        """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS adv_referral_qualified BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS commission_earned NUMERIC(12, 4) DEFAULT 0",
+            """
+            CREATE TABLE IF NOT EXISTS referral_tiers (
+                id                 SERIAL PRIMARY KEY,
+                title              TEXT NOT NULL,
+                required_referrals INT NOT NULL,
+                reward_usdt        NUMERIC(12, 4) DEFAULT 0,
+                commission_percent NUMERIC(5, 2) DEFAULT 0,
+                is_active          BOOLEAN DEFAULT TRUE,
+                sort_order         INT DEFAULT 0,
+                created_at         TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS reward_quests (
+                id              SERIAL PRIMARY KEY,
+                title           TEXT NOT NULL,
+                description     TEXT DEFAULT '',
+                platform_filter TEXT DEFAULT 'any',
+                target_count    INT NOT NULL,
+                reward_usdt     NUMERIC(12, 4) NOT NULL,
+                is_active       BOOLEAN DEFAULT TRUE,
+                sort_order      INT DEFAULT 0,
+                created_at      TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS user_reward_claims (
+                id            SERIAL PRIMARY KEY,
+                user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                reward_type   TEXT NOT NULL,
+                reward_ref_id INT NOT NULL,
+                reward_usdt   NUMERIC(12, 4) NOT NULL,
+                claimed_at    TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (user_id, reward_type, reward_ref_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS commission_logs (
+                id                 SERIAL PRIMARY KEY,
+                referrer_id        BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                referee_id         BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                source_task_id     INT,
+                source_amount      NUMERIC(12, 4) NOT NULL,
+                commission_percent NUMERIC(5, 2) NOT NULL,
+                commission_usdt    NUMERIC(12, 4) NOT NULL,
+                created_at         TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_users_referrer_id ON users (referrer_id)",
+            "CREATE INDEX IF NOT EXISTS idx_users_total_earned ON users (total_earned DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_users_tasks_completed_count ON users (tasks_completed_count DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_commission_logs_referrer_created ON commission_logs (referrer_id, created_at DESC)",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('simple_ref_enabled', 'true'),
+                ('adv_ref_enabled', 'true'),
+                ('adv_ref_require_force_join', 'true'),
+                ('adv_ref_require_x_connect', 'true'),
+                ('adv_ref_min_tasks', '1'),
+                ('adv_ref_task_platform', 'twitter'),
+                ('commission_mode', 'QUALIFIED_REFERRAL'),
+                ('commission_base_percent', '5')
+            ON CONFLICT (key) DO NOTHING
+            """,
+            """
+            INSERT INTO referral_tiers (title, required_referrals, reward_usdt, commission_percent, is_active, sort_order)
+            SELECT v.title, v.required_referrals, v.reward_usdt, v.commission_percent, TRUE, v.sort_order
+            FROM (VALUES
+                ('Tier 1 — Starter Squad', 3, 0.15::NUMERIC(12, 4), 0.00::NUMERIC(5, 2), 1),
+                ('Tier 2 — Growth Builder', 10, 0.60::NUMERIC(12, 4), 5.00::NUMERIC(5, 2), 2),
+                ('Tier 3 — Elite Partner', 25, 2.00::NUMERIC(12, 4), 10.00::NUMERIC(5, 2), 3)
+            ) AS v(title, required_referrals, reward_usdt, commission_percent, sort_order)
+            WHERE NOT EXISTS (SELECT 1 FROM referral_tiers LIMIT 1)
+            """,
+            """
+            INSERT INTO reward_quests (title, description, platform_filter, target_count, reward_usdt, is_active, sort_order)
+            SELECT v.title, v.description, v.platform_filter, v.target_count, v.reward_usdt, TRUE, v.sort_order
+            FROM (VALUES
+                ('Complete 10 X (Twitter) Tasks', 'Complete 10 valid X (Twitter) tasks to earn a bonus USDT reward.', 'twitter', 10, 0.25::NUMERIC(12, 4), 1),
+                ('Complete 15 Total Tasks', 'Complete 15 valid tasks across any platform to unlock this milestone reward.', 'any', 15, 0.30::NUMERIC(12, 4), 2)
+            ) AS v(title, description, platform_filter, target_count, reward_usdt, sort_order)
+            WHERE NOT EXISTS (SELECT 1 FROM reward_quests LIMIT 1)
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase R-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase R-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -274,6 +382,10 @@ class Database:
             return False
 
         settings = await self.get_all_settings()
+
+        # Simple Referral mode guard (allows disabling fixed per-referral bonus independently)
+        if settings.get("simple_ref_enabled", "true").lower() != "true":
+            return False
 
         # Strict IP Verification guard: block referral reward if unverified or duplicate IP
         if settings.get("ip_verify_enabled", "true").lower() == "true":
