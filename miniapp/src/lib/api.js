@@ -1,0 +1,200 @@
+const API_BASE = "/api/app";
+
+let _authToken = null;
+
+export class BannedError extends Error {
+  constructor(message = "Account suspended") {
+    super(message);
+    this.name = "BannedError";
+    this.status = 403;
+  }
+}
+
+export class ApiError extends Error {
+  constructor(message, status, data = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
+export function setAuthToken(token) {
+  _authToken = token || null;
+}
+
+export function getAuthToken() {
+  return _authToken;
+}
+
+async function request(path, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    ...(options.headers || {}),
+  };
+
+  if (_authToken && !options.skipAuth) {
+    headers.Authorization = `Bearer ${_authToken}`;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (res.status === 403 && data?.error === "banned") {
+    throw new BannedError();
+  }
+
+  if (!res.ok) {
+    const msg =
+      data?.message || data?.detail || data?.error || `Request failed (${res.status})`;
+    throw new ApiError(msg, res.status, data);
+  }
+
+  return data;
+}
+
+export const api = {
+  auth(initData, startParam = null) {
+    return request("/auth", {
+      method: "POST",
+      skipAuth: true,
+      body: JSON.stringify({ initData, startParam }),
+    });
+  },
+
+  bootstrap() {
+    return request("/bootstrap", { method: "GET" });
+  },
+
+  verifyForceJoin() {
+    return request("/force-join/verify", { method: "POST" });
+  },
+
+  getTasks() {
+    return request("/tasks", { method: "GET" });
+  },
+
+  verifyTask(taskId) {
+    return request(`/tasks/${taskId}/verify`, { method: "POST" });
+  },
+
+  saveWallet(wallet_bep20) {
+    return request("/wallet", {
+      method: "POST",
+      body: JSON.stringify({ wallet_bep20 }),
+    });
+  },
+
+  getWithdrawals() {
+    return request("/withdrawals", { method: "GET" });
+  },
+
+  createWithdrawal(amount) {
+    return request("/withdrawals", {
+      method: "POST",
+      body: JSON.stringify({ amount }),
+    });
+  },
+
+  getPreferences() {
+    return request("/settings/preferences", { method: "GET" });
+  },
+
+  savePreferences(prefs) {
+    return request("/settings/preferences", {
+      method: "POST",
+      body: JSON.stringify(prefs),
+    });
+  },
+};
+
+/**
+ * Managed WebSocket connection to /ws/app?token=<jwt> with auto-reconnect and heartbeat pong.
+ */
+export function createAppSocket(token, { onEvent, onStatus } = {}) {
+  let ws = null;
+  let closedManually = false;
+  let reconnectTimer = null;
+  let attempt = 0;
+
+  const buildUrl = () => {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}/ws/app?token=${encodeURIComponent(token)}`;
+  };
+
+  const connect = () => {
+    if (closedManually || !token) return;
+    onStatus?.("connecting");
+
+    try {
+      ws = new WebSocket(buildUrl());
+    } catch (_) {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.onopen = () => {
+      attempt = 0;
+      onStatus?.("connected");
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg?.type === "ping") {
+          ws?.readyState === WebSocket.OPEN &&
+            ws.send(JSON.stringify({ type: "pong" }));
+          return;
+        }
+        if (msg?.type === "pong") return;
+        onEvent?.(msg);
+      } catch (_) {
+        // Ignore malformed frames
+      }
+    };
+
+    ws.onclose = (evt) => {
+      onStatus?.("disconnected");
+      if (closedManually) return;
+      // Do not retry if server explicitly rejected auth or banned user
+      if (evt.code === 4001 || evt.code === 4003) {
+        return;
+      }
+      scheduleReconnect();
+    };
+
+    ws.onerror = () => {
+      try {
+        ws?.close();
+      } catch (_) {
+        // Ignore
+      }
+    };
+  };
+
+  const scheduleReconnect = () => {
+    if (closedManually) return;
+    attempt += 1;
+    const delay = Math.min(15000, 1000 * Math.pow(1.7, attempt - 1));
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, delay);
+  };
+
+  connect();
+
+  return {
+    close() {
+      closedManually = true;
+      clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch (_) {
+        // Ignore
+      }
+    },
+  };
+}

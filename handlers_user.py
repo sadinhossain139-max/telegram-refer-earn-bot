@@ -18,6 +18,7 @@ from channels import close_task_channel_post, parse_chat_id, resolve_channel_url
 from config import config
 from db import Database
 from emojis import btn, e
+from realtime import publish_global_event, publish_user_event
 
 logger = logging.getLogger(__name__)
 user_router = Router(name="user")
@@ -188,19 +189,35 @@ def build_dashboard_view(
         f"Select an action below:"
     )
 
-    rows = [
+    rows = []
+    base_url = config.webhook_url.rstrip("/")
+    if base_url.startswith("https://"):
+        rows.append(
+            [
+                btn(
+                    "Launch Task Mine App",
+                    web_app=WebAppInfo(url=f"{base_url}/app"),
+                    style="success",
+                    emoji_key="rocket",
+                ),
+            ]
+        )
+
+    rows.extend(
         [
-            btn("Earn USDT Tasks", callback_data="menu:tasks", style="success", emoji_key="rocket"),
-        ],
-        [
-            btn("Refer & Earn", callback_data="menu:refer", style="primary", emoji_key="refer"),
-            btn("Wallet", callback_data="menu:wallet", style="primary", emoji_key="wallet"),
-        ],
-        [
-            btn("Profile", callback_data="menu:profile", style="primary", emoji_key="profile"),
-            btn("Monitored Tasks", callback_data="profile:monitored", style="primary", emoji_key="clock"),
-        ],
-    ]
+            [
+                btn("Earn USDT Tasks", callback_data="menu:tasks", style="success", emoji_key="rocket"),
+            ],
+            [
+                btn("Refer & Earn", callback_data="menu:refer", style="primary", emoji_key="refer"),
+                btn("Wallet", callback_data="menu:wallet", style="primary", emoji_key="wallet"),
+            ],
+            [
+                btn("Profile", callback_data="menu:profile", style="primary", emoji_key="profile"),
+                btn("Monitored Tasks", callback_data="profile:monitored", style="primary", emoji_key="clock"),
+            ],
+        ]
+    )
 
     channel_row = []
     if task_channel_url:
@@ -778,6 +795,32 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
     # Auto-close Task Channel post if this completion filled the last slot
     if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
         await close_task_channel_post(bot, db, result)
+        try:
+            await publish_global_event(
+                "task_updated",
+                {
+                    "action": "closed",
+                    "task_id": task_id,
+                    "title": result["title"],
+                    "is_active": False,
+                },
+            )
+        except Exception as exc:
+            logger.debug("Could not publish task_updated auto-close event: %s", exc)
+
+    try:
+        await publish_user_event(
+            user_id,
+            "balance_updated",
+            {
+                "balance": float(result["new_balance"]),
+                "reason": "task",
+                "amount": float(result["reward"]),
+                "task_id": task_id,
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish task balance_updated event: %s", exc)
 
     await db.try_credit_referral(user_id, bot)
 
@@ -1112,14 +1155,34 @@ async def cb_wallet_confirm(
     await safe_edit(callback.message, user_text, user_kb)
     await callback.answer("Withdrawal submitted!")
 
+    try:
+        await publish_user_event(
+            user_id,
+            "balance_updated",
+            {
+                "balance": float(wd["new_balance"]),
+                "reason": "withdrawal_pending",
+                "amount": float(-amount),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish withdrawal balance_updated event: %s", exc)
+
+    await send_admin_payout_ticket(bot, wd)
+
+
+async def send_admin_payout_ticket(bot: Bot, wd: dict[str, Any]) -> None:
+    """Dispatch the Admin Payout Ticket (with Approve/Reject & CopyTextButton) to all ADMIN_IDS."""
+    user_id = wd["user_id"]
+    amount = Decimal(wd["amount"])
     uname = f"@{wd['username']}" if wd.get("username") else "N/A"
     ticket_text = (
         f"{e('bell')} <b>New Payout Ticket #{wd['id']}</b>\n\n"
         f"<blockquote>"
         f"{e('user')} <b>User:</b> {escape(wd.get('full_name') or 'User')} ({escape(uname)})\n"
         f"<b>User ID:</b> <code>{user_id}</code>\n"
-        f"<b>Remaining Balance:</b> <code>${wd['new_balance']:.4f} USDT</code>\n"
-        f"<b>Total Earned:</b> <code>${wd['total_earned']:.4f} USDT</code>\n"
+        f"<b>Remaining Balance:</b> <code>${Decimal(wd['new_balance']):.4f} USDT</code>\n"
+        f"<b>Total Earned:</b> <code>${Decimal(wd['total_earned']):.4f} USDT</code>\n"
         f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
         f"{e('money_bag')} <b>Amount:</b> <code>${amount:.4f} USDT (BEP-20)</code>\n"
         f"<b>BEP-20 Address:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"

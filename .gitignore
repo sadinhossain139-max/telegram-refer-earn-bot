@@ -8,3 +8,7 @@ venv/
 .idea/
 .vscode/
 *.log
+miniapp/node_modules/
+miniapp/dist/
+
+

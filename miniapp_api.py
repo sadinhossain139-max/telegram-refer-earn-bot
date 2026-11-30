@@ -1,0 +1,850 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import time
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Optional
+from urllib.parse import parse_qsl
+
+from aiogram import Bot
+from aiogram.enums import ChatMemberStatus
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from channels import close_task_channel_post, mask_display_name, parse_chat_id, resolve_channel_url
+from config import config
+from db import Database
+from handlers_user import (
+    BEP20_ADDRESS_RE,
+    JOINED_STATUSES,
+    get_unjoined_channels,
+    send_admin_payout_ticket,
+)
+from realtime import (
+    GLOBAL_CHANNEL,
+    get_realtime_redis,
+    publish_global_event,
+    publish_user_event,
+    user_channel,
+)
+from verify_web import extract_client_ip, validate_telegram_init_data
+
+logger = logging.getLogger(__name__)
+
+JWT_TTL_SECONDS = 1800  # 30 minutes
+WS_HEARTBEAT_SECONDS = 25
+
+
+class BannedUserError(Exception):
+    """Raised when a banned user accesses any Mini App endpoint."""
+
+
+# ------------------------------------------------------------------
+# Lightweight HS256 JWT (Zero External Dependencies)
+# ------------------------------------------------------------------
+def _jwt_secret() -> bytes:
+    raw = f"{config.bot_token}:{config.webhook_secret}:taskmine_jwt"
+    return hashlib.sha256(raw.encode("utf-8")).digest()
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(data: str) -> bytes:
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+def create_jwt_token(user_id: int, ttl_seconds: int = JWT_TTL_SECONDS) -> str:
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {"sub": user_id, "iat": now, "exp": now + ttl_seconds}
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    sig = hmac.new(_jwt_secret(), signing_input, hashlib.sha256).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(sig)}"
+
+
+def verify_jwt_token(token: str) -> Optional[int]:
+    """Verify HS256 JWT signature and expiration. Returns user_id or None."""
+    try:
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return None
+        header_b64, payload_b64, sig_b64 = parts
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        expected_sig = hmac.new(_jwt_secret(), signing_input, hashlib.sha256).digest()
+        received_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected_sig, received_sig):
+            return None
+
+        header = json.loads(_b64url_decode(header_b64))
+        if header.get("alg") != "HS256":
+            return None
+
+        payload = json.loads(_b64url_decode(payload_b64))
+        exp = int(payload.get("exp", 0))
+        if exp <= int(time.time()):
+            return None
+
+        return int(payload["sub"])
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------
+# Serialization Helpers
+# ------------------------------------------------------------------
+def _iso_utc(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _server_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "user_id": int(user["user_id"]),
+        "username": user.get("username"),
+        "full_name": user.get("full_name") or "User",
+        "balance": float(Decimal(user["balance"])),
+        "total_earned": float(Decimal(user["total_earned"])),
+        "wallet_bep20": user.get("wallet_bep20"),
+        "tasks_completed_count": int(user.get("tasks_completed_count", 0)),
+        "warnings_count": int(user.get("warnings_count", 0)),
+        "force_join_passed": bool(user.get("force_join_passed", False)),
+        "ip_verified": bool(user.get("ip_verified", False)),
+        "ip_is_duplicate": bool(user.get("ip_is_duplicate", False)),
+        "is_banned": bool(user.get("is_banned", False)),
+        "created_at": _iso_utc(user.get("created_at")),
+    }
+
+
+def _serialize_channel(ch: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(ch["id"]),
+        "chat_id": ch["chat_id"],
+        "title": ch["title"],
+        "invite_link": ch["invite_link"],
+    }
+
+
+def _serialize_available_task(t: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(t["id"]),
+        "chat_id": t["chat_id"],
+        "title": t["title"],
+        "invite_link": t["invite_link"],
+        "reward": float(Decimal(t["reward"])),
+        "stay_hours": int(t["stay_hours"]),
+        "max_users": int(t["max_users"]),
+        "current_users": int(t["current_users"]),
+        "is_active": bool(t["is_active"]),
+    }
+
+
+def _serialize_monitored_task(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "user_task_id": int(item["user_task_id"]),
+        "task_id": int(item["task_id"]),
+        "title": item["title"],
+        "invite_link": item.get("invite_link"),
+        "reward_paid": float(Decimal(item["reward_paid"])),
+        "stay_hours": int(item["stay_hours"]),
+        "status": item.get("status", "monitoring"),
+        "joined_at": _iso_utc(item.get("joined_at")),
+        "expires_at": _iso_utc(item.get("expires_at")),
+    }
+
+
+def _serialize_withdrawal(w: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(w["id"]),
+        "amount": float(Decimal(w["amount"])),
+        "wallet_bep20": w["wallet_bep20"],
+        "status": w["status"],
+        "tx_hash": w.get("tx_hash"),
+        "created_at": _iso_utc(w.get("created_at")),
+        "processed_at": _iso_utc(w.get("processed_at")),
+    }
+
+
+def _parse_start_param(raw_param: Optional[str]) -> tuple[Optional[int], Optional[int]]:
+    """Parse `ref_<id>` or `task_<id>` into (referrer_id, deep_link_task_id)."""
+    if not raw_param:
+        return None, None
+    cleaned = raw_param.strip()
+    if cleaned.startswith("ref_"):
+        val = cleaned[4:].strip()
+        if val.isdigit():
+            return int(val), None
+    elif cleaned.startswith("task_"):
+        val = cleaned[5:].strip()
+        if val.isdigit():
+            return None, int(val)
+    return None, None
+
+
+# ------------------------------------------------------------------
+# Request Models
+# ------------------------------------------------------------------
+class AuthRequest(BaseModel):
+    initData: str
+    startParam: Optional[str] = None
+
+
+class WalletRequest(BaseModel):
+    wallet_bep20: str
+
+
+class WithdrawRequest(BaseModel):
+    amount: float | str
+
+
+class PreferencesRequest(BaseModel):
+    haptics: Optional[bool] = None
+    animations: Optional[bool] = None
+    toasts: Optional[bool] = None
+
+
+# ------------------------------------------------------------------
+# Router Factory
+# ------------------------------------------------------------------
+def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
+    root_router = APIRouter()
+    api_router = APIRouter(prefix="/api/app", tags=["miniapp"])
+    _bot_username_cache: dict[str, str] = {}
+
+    async def _get_bot_username() -> str:
+        cached = _bot_username_cache.get("username")
+        if cached:
+            return cached
+        try:
+            me = await bot.get_me()
+            if me.username:
+                _bot_username_cache["username"] = me.username
+                return me.username
+        except Exception:
+            pass
+        return ""
+
+    async def _build_public_settings() -> dict[str, Any]:
+        settings = await db.get_all_settings()
+        task_ch_url = await resolve_channel_url(bot, settings.get("task_channel", ""))
+        payout_ch_url = await resolve_channel_url(bot, settings.get("payout_channel_id", ""))
+        bot_username = await _get_bot_username()
+        return {
+            "ref_reward": float(Decimal(settings.get("ref_reward", "0.05"))),
+            "ref_condition": settings.get("ref_condition", "BOTH").upper(),
+            "min_withdraw": float(Decimal(settings.get("min_withdraw", "1.00"))),
+            "max_warnings_ban": int(settings.get("max_warnings_ban", "3")),
+            "ip_verify_enabled": settings.get("ip_verify_enabled", "true").lower() == "true",
+            "task_channel_url": task_ch_url,
+            "payout_channel_url": payout_ch_url,
+            "bot_username": bot_username,
+        }
+
+    async def _check_force_join(user_id: int) -> dict[str, Any]:
+        channels = await db.get_active_force_channels()
+        missing = await get_unjoined_channels(bot, user_id, channels)
+        return {
+            "passed": len(missing) == 0,
+            "missing": [_serialize_channel(c) for c in missing],
+        }
+
+    async def get_current_user(
+        authorization: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="Missing Authorization Bearer token")
+        token = authorization[7:].strip()
+        user_id = verify_jwt_token(token)
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+        user = await db.get_user(user_id)
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        if user["is_banned"]:
+            raise BannedUserError()
+        return user
+
+    # --------------------------------------------------------------
+    # POST /api/app/auth
+    # --------------------------------------------------------------
+    @api_router.post("/auth")
+    async def api_auth(body: AuthRequest, request: Request) -> dict[str, Any]:
+        validated = validate_telegram_init_data(body.initData.strip(), config.bot_token)
+        user_id: int = validated["user_id"]
+        tg_u: dict[str, Any] = validated["user"]
+
+        # Resolve startParam from request body or fallback to initData's start_param
+        effective_start_param = body.startParam
+        if not effective_start_param:
+            pairs = dict(parse_qsl(body.initData.strip(), keep_blank_values=True))
+            effective_start_param = pairs.get("start_param") or None
+
+        referrer_id, deep_link_task_id = _parse_start_param(effective_start_param)
+
+        full_name = (
+            " ".join(
+                p for p in [tg_u.get("first_name", ""), tg_u.get("last_name", "")] if p
+            ).strip()
+            or "User"
+        )
+        user, _ = await db.register_or_update_user(
+            user_id=user_id,
+            username=tg_u.get("username"),
+            full_name=full_name,
+            referrer_id=referrer_id,
+        )
+
+        if user["is_banned"]:
+            raise BannedUserError()
+
+        # Automatic IP verification (duplicate IP blocks referral credit ONLY, never tasks)
+        ip_verify_enabled = (await db.get_setting("ip_verify_enabled", "true")).lower() == "true"
+        if ip_verify_enabled and not user.get("ip_verified"):
+            client_ip = extract_client_ip(request)
+            is_duplicate = await db.is_ip_duplicate_for_user(user_id, client_ip)
+            await db.mark_ip_verified(user_id, client_ip, is_duplicate)
+            if is_duplicate:
+                logger.info(
+                    "Mini App auth: user %s verified with duplicate IP %s (referral blocked).",
+                    user_id,
+                    client_ip,
+                )
+            else:
+                logger.info(
+                    "Mini App auth: user %s verified with unique IP %s.",
+                    user_id,
+                    client_ip,
+                )
+            user = await db.get_user(user_id) or user
+
+        # Live force-join status check
+        force_join_status = await _check_force_join(user_id)
+        if force_join_status["passed"]:
+            if not user.get("force_join_passed"):
+                await db.set_force_join_passed(user_id, True)
+            await db.try_credit_referral(user_id, bot)
+            user = await db.get_user(user_id) or user
+        elif user.get("force_join_passed"):
+            await db.set_force_join_passed(user_id, False)
+            user["force_join_passed"] = False
+
+        token = create_jwt_token(user_id)
+        public_settings = await _build_public_settings()
+
+        return {
+            "token": token,
+            "user": _serialize_user(user),
+            "settings": public_settings,
+            "force_join_status": force_join_status,
+            "deep_link_task_id": deep_link_task_id,
+        }
+
+    # --------------------------------------------------------------
+    # GET /api/app/bootstrap
+    # --------------------------------------------------------------
+    @api_router.get("/bootstrap")
+    async def api_bootstrap(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+
+        ref_stats, recent_refs, public_settings, force_join, recent_payouts = await asyncio.gather(
+            db.get_referral_stats(user_id),
+            db.get_recent_referrals(user_id, limit=20),
+            _build_public_settings(),
+            _check_force_join(user_id),
+            db.get_recent_approved_payouts(limit=10),
+        )
+
+        bot_username = public_settings.get("bot_username", "")
+        ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}" if bot_username else ""
+
+        formatted_refs = []
+        for r in recent_refs:
+            if r.get("referral_credited"):
+                status = "Credited"
+            elif r.get("ip_is_duplicate"):
+                status = "Duplicate IP"
+            else:
+                status = "Pending"
+            formatted_refs.append(
+                {
+                    "masked_name": mask_display_name(r.get("full_name"), r.get("username")),
+                    "status": status,
+                    "created_at": _iso_utc(r.get("created_at")),
+                }
+            )
+
+        formatted_payouts = [
+            {
+                "id": int(p["id"]),
+                "masked_user": mask_display_name(p.get("full_name"), p.get("username")),
+                "amount": float(Decimal(p["amount"])),
+                "tx_hash": p.get("tx_hash"),
+                "created_at": _iso_utc(p.get("created_at")),
+            }
+            for p in recent_payouts
+        ]
+
+        return {
+            "user": _serialize_user(user),
+            "balance": float(Decimal(user["balance"])),
+            "warnings": int(user.get("warnings_count", 0)),
+            "wallet_bep20": user.get("wallet_bep20"),
+            "referrals": {
+                "total_referrals": ref_stats["total_referrals"],
+                "credited_referrals": ref_stats["credited_referrals"],
+                "ref_link": ref_link,
+                "recent": formatted_refs,
+            },
+            "settings": public_settings,
+            "force_join": force_join,
+            "recent_payouts": formatted_payouts,
+            "server_now": _server_now_iso(),
+        }
+
+    # --------------------------------------------------------------
+    # POST /api/app/force-join/verify
+    # --------------------------------------------------------------
+    @api_router.post("/force-join/verify")
+    async def api_force_join_verify(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+        status = await _check_force_join(user_id)
+        if status["passed"]:
+            await db.set_force_join_passed(user_id, True)
+            await db.try_credit_referral(user_id, bot)
+            return {"passed": True, "missing": []}
+
+        await db.set_force_join_passed(user_id, False)
+        return {"passed": False, "missing": status["missing"]}
+
+    # --------------------------------------------------------------
+    # GET /api/app/tasks
+    # --------------------------------------------------------------
+    @api_router.get("/tasks")
+    async def api_get_tasks(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+        available, monitoring, history = await asyncio.gather(
+            db.get_available_tasks_for_user(user_id),
+            db.get_active_monitored_tasks(user_id),
+            db.get_user_task_history(user_id, limit=50),
+        )
+        return {
+            "available": [_serialize_available_task(t) for t in available],
+            "monitoring": [_serialize_monitored_task(m) for m in monitoring],
+            "history": [_serialize_monitored_task(h) for h in history],
+            "server_now": _server_now_iso(),
+        }
+
+    # --------------------------------------------------------------
+    # POST /api/app/tasks/{task_id}/verify
+    # --------------------------------------------------------------
+    @api_router.post("/tasks/{task_id}/verify")
+    async def api_verify_task(
+        task_id: int,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        lock_key = f"lock:task:{user_id}:{task_id}"
+        rl_key = f"rl:task:{user_id}"
+
+        if not await db.acquire_lock(rl_key, ttl=2):
+            return JSONResponse(
+                status_code=429,
+                content={"joined": False, "message": "Too many attempts. Please wait a moment."},
+            )
+        if not await db.acquire_lock(lock_key, ttl=5):
+            return JSONResponse(
+                status_code=429,
+                content={"joined": False, "message": "Verification already in progress."},
+            )
+
+        try:
+            # 1. Verify force-join compliance
+            force_join = await _check_force_join(user_id)
+            if not force_join["passed"]:
+                await db.set_force_join_passed(user_id, False)
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "joined": False,
+                        "force_join_required": True,
+                        "missing": force_join["missing"],
+                        "message": "Please join all required channels first!",
+                    },
+                )
+
+            # 2. Verify task active & capacity
+            task = await db.get_task_by_id(task_id)
+            if not task or not task["is_active"]:
+                return JSONResponse(
+                    status_code=400,
+                    content={"joined": False, "message": "This task is no longer active."},
+                )
+            if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
+                return JSONResponse(
+                    status_code=400,
+                    content={"joined": False, "message": "This task has reached its maximum participants."},
+                )
+
+            # 3. Live Telegram membership check
+            chat_id = parse_chat_id(task["chat_id"])
+            try:
+                member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+                is_joined = member.status in JOINED_STATUSES or (
+                    member.status == ChatMemberStatus.RESTRICTED
+                    and getattr(member, "is_member", False)
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Mini App task %s membership check failed for user %s: %s",
+                    task_id,
+                    user_id,
+                    exc,
+                )
+                is_joined = False
+
+            if not is_joined:
+                return JSONResponse(
+                    status_code=400,
+                    content={"joined": False, "message": "Please join the channel first!"},
+                )
+
+            # 4. Atomic claim & reward credit
+            result = await db.complete_task_atomic(user_id=user_id, task_id=task_id)
+            if not result:
+                return JSONResponse(
+                    status_code=409,
+                    content={"joined": True, "message": "Task already completed or no longer available."},
+                )
+
+            # 5. Auto-close Task Channel post if max_users reached
+            if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
+                await close_task_channel_post(bot, db, result)
+                await publish_global_event(
+                    "task_updated",
+                    {
+                        "action": "closed",
+                        "task_id": task_id,
+                        "title": result["title"],
+                        "is_active": False,
+                    },
+                )
+
+            # 6. Trigger referral credit & publish real-time balance update
+            await db.try_credit_referral(user_id, bot)
+            await publish_user_event(
+                user_id,
+                "balance_updated",
+                {
+                    "balance": float(result["new_balance"]),
+                    "reason": "task",
+                    "amount": float(result["reward"]),
+                    "task_id": task_id,
+                },
+            )
+
+            now_iso = _server_now_iso()
+            monitor_record = {
+                "user_task_id": int(result["user_task_id"]),
+                "task_id": int(result["task_id"]),
+                "title": result["title"],
+                "invite_link": task.get("invite_link"),
+                "reward_paid": float(result["reward"]),
+                "stay_hours": int(result["stay_hours"]),
+                "status": "monitoring",
+                "joined_at": now_iso,
+                "expires_at": _iso_utc(result["expires_at"]),
+            }
+
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "joined": True,
+                    "balance": float(result["new_balance"]),
+                    "reward": float(result["reward"]),
+                    "monitor": monitor_record,
+                    "server_now": now_iso,
+                },
+            )
+        finally:
+            await db.release_lock(lock_key)
+
+    # --------------------------------------------------------------
+    # POST /api/app/wallet
+    # --------------------------------------------------------------
+    @api_router.post("/wallet")
+    async def api_set_wallet(
+        body: WalletRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        address = body.wallet_bep20.strip()
+        if not BEP20_ADDRESS_RE.match(address):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid BEP-20 address. Must start with 0x followed by 40 hex characters.",
+            )
+        await db.set_user_wallet(int(user["user_id"]), address)
+        return {"ok": True, "wallet_bep20": address}
+
+    # --------------------------------------------------------------
+    # GET /api/app/withdrawals
+    # --------------------------------------------------------------
+    @api_router.get("/withdrawals")
+    async def api_get_withdrawals(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+        withdrawals, min_withdraw_raw = await asyncio.gather(
+            db.get_user_withdrawals(user_id, limit=50),
+            db.get_setting("min_withdraw", "1.00"),
+        )
+        return {
+            "withdrawals": [_serialize_withdrawal(w) for w in withdrawals],
+            "min_withdraw": float(Decimal(min_withdraw_raw)),
+            "balance": float(Decimal(user["balance"])),
+            "wallet_bep20": user.get("wallet_bep20"),
+        }
+
+    # --------------------------------------------------------------
+    # POST /api/app/withdrawals
+    # --------------------------------------------------------------
+    @api_router.post("/withdrawals")
+    async def api_create_withdrawal(
+        body: WithdrawRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+        lock_key = f"lock:wd:{user_id}"
+
+        if not await db.acquire_lock(lock_key, ttl=5):
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a few seconds before submitting another withdrawal.",
+            )
+
+        try:
+            # 1. Force-join check
+            force_join = await _check_force_join(user_id)
+            if not force_join["passed"]:
+                await db.set_force_join_passed(user_id, False)
+                raise HTTPException(
+                    status_code=400,
+                    detail="You must remain joined in all required channels to withdraw.",
+                )
+
+            # 2. Wallet validation
+            wallet = (user.get("wallet_bep20") or "").strip()
+            if not wallet or not BEP20_ADDRESS_RE.match(wallet):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please save a valid BEP-20 wallet address first.",
+                )
+
+            # 3. Amount validation
+            try:
+                amount = Decimal(str(body.amount).strip())
+            except InvalidOperation:
+                raise HTTPException(status_code=400, detail="Invalid withdrawal amount.")
+
+            if not amount.is_finite() or amount <= 0:
+                raise HTTPException(status_code=400, detail="Withdrawal amount must be positive.")
+
+            min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+            balance = Decimal(user["balance"])
+            if amount < min_withdraw:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Minimum withdrawal is ${min_withdraw:.2f} USDT.",
+                )
+            if amount > balance:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Insufficient balance. Available: ${balance:.4f} USDT.",
+                )
+
+            # 4. Atomic deduction + pending withdrawal insert
+            wd = await db.create_withdrawal_atomic(
+                user_id=user_id,
+                amount=amount,
+                wallet_bep20=wallet,
+            )
+            if not wd:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Insufficient balance or account restricted.",
+                )
+
+            # 5. Dispatch exact same Admin Payout Ticket to all ADMIN_IDS
+            await send_admin_payout_ticket(bot, wd)
+
+            # 6. Publish real-time balance update
+            await publish_user_event(
+                user_id,
+                "balance_updated",
+                {
+                    "balance": float(wd["new_balance"]),
+                    "reason": "withdrawal_pending",
+                    "amount": float(-amount),
+                },
+            )
+
+            return {
+                "ok": True,
+                "withdrawal": _serialize_withdrawal(wd),
+                "balance": float(wd["new_balance"]),
+            }
+        finally:
+            await db.release_lock(lock_key)
+
+    # --------------------------------------------------------------
+    # GET & POST /api/app/settings/preferences
+    # --------------------------------------------------------------
+    @api_router.get("/settings/preferences")
+    async def api_get_preferences(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, bool]:
+        return await db.get_user_preferences(int(user["user_id"]))
+
+    @api_router.post("/settings/preferences")
+    async def api_set_preferences(
+        body: PreferencesRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, bool]:
+        updates: dict[str, bool] = {}
+        if body.haptics is not None:
+            updates["haptics"] = body.haptics
+        if body.animations is not None:
+            updates["animations"] = body.animations
+        if body.toasts is not None:
+            updates["toasts"] = body.toasts
+        return await db.set_user_preferences(int(user["user_id"]), updates)
+
+    # --------------------------------------------------------------
+    # WS /ws/app?token=<jwt>
+    # --------------------------------------------------------------
+    @root_router.websocket("/ws/app")
+    async def ws_app(
+        websocket: WebSocket,
+        token: str = Query(default=""),
+    ) -> None:
+        user_id = verify_jwt_token(token)
+        if user_id is None:
+            await websocket.close(code=4001, reason="Unauthorized")
+            return
+
+        user = await db.get_user(user_id)
+        if not user:
+            await websocket.close(code=4001, reason="User not found")
+            return
+        if user["is_banned"]:
+            await websocket.close(code=4003, reason="Banned")
+            return
+
+        await websocket.accept()
+
+        redis = get_realtime_redis()
+        pubsub = None
+        channels = [user_channel(user_id), GLOBAL_CHANNEL]
+
+        async def _redis_forwarder() -> None:
+            nonlocal pubsub
+            if redis is None:
+                return
+            pubsub = redis.pubsub()
+            await pubsub.subscribe(*channels)
+            try:
+                async for msg in pubsub.listen():
+                    if msg.get("type") != "message":
+                        continue
+                    data = msg.get("data")
+                    if isinstance(data, bytes):
+                        data = data.decode("utf-8", errors="replace")
+                    if isinstance(data, str):
+                        await websocket.send_text(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("WS redis forwarder stopped for user %s: %s", user_id, exc)
+
+        async def _heartbeat_sender() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(WS_HEARTBEAT_SECONDS)
+                    await websocket.send_json(
+                        {"type": "ping", "ts": _server_now_iso()}
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+        async def _client_reader() -> None:
+            try:
+                while True:
+                    raw = await websocket.receive_text()
+                    if raw.strip().lower() == "ping":
+                        await websocket.send_json({"type": "pong", "ts": _server_now_iso()})
+                        continue
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                            await websocket.send_json({"type": "pong", "ts": _server_now_iso()})
+                    except Exception:
+                        pass
+            except WebSocketDisconnect:
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+        tasks = [
+            asyncio.create_task(_client_reader()),
+            asyncio.create_task(_heartbeat_sender()),
+        ]
+        if redis is not None:
+            tasks.append(asyncio.create_task(_redis_forwarder()))
+
+        try:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                _ = t.exception() if not t.cancelled() else None
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.unsubscribe(*channels)
+                except Exception:
+                    pass
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+
+    root_router.include_router(api_router)
+    return root_router

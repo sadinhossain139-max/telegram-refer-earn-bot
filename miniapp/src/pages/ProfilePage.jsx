@@ -1,0 +1,504 @@
+import { useState } from "react";
+import { motion } from "framer-motion";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Bell,
+  Bot,
+  Check,
+  Copy,
+  Gift,
+  Loader2,
+  Radio,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  Trophy,
+  Users,
+  Vibrate,
+} from "lucide-react";
+import { api } from "../lib/api";
+import {
+  copyToClipboard,
+  getTelegramWebApp,
+  haptic,
+  openTelegramLink,
+  setHapticsEnabled,
+} from "../lib/tg";
+import { formatShortDate, formatUsdt } from "../lib/time";
+
+const RULE_BADGES = {
+  JOIN_ONLY: "Join Required",
+  TASK_ONLY: "1 Task Required",
+  BOTH: "Join + 1 Task",
+};
+
+export function ProfilePage({
+  user,
+  settings,
+  referrals,
+  preferences,
+  onPreferencesChange,
+  onRecheckForceJoin,
+  onToast,
+  animationsEnabled = true,
+}) {
+  const [copiedId, setCopiedId] = useState(false);
+  const [copiedRef, setCopiedRef] = useState(false);
+  const [recheckingFj, setRecheckingFj] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  const tgUser = getTelegramWebApp()?.initDataUnsafe?.user;
+  const photoUrl = !avatarFailed ? tgUser?.photo_url : null;
+
+  const maxWarnings = Math.max(1, Number(settings?.max_warnings_ban || 3));
+  const warnings = Math.min(maxWarnings, Number(user?.warnings_count || 0));
+  const refReward = Number(settings?.ref_reward || 0.05);
+  const refCondition = (settings?.ref_condition || "BOTH").toUpperCase();
+  const ruleBadge = RULE_BADGES[refCondition] || RULE_BADGES.BOTH;
+
+  const totalInvited = Number(referrals?.total_referrals ?? 0);
+  const verifiedRefs = Number(referrals?.credited_referrals ?? 0);
+  const refEarnings = verifiedRefs * refReward;
+  const refLink = referrals?.ref_link || "";
+  const recentRefs = referrals?.recent || [];
+
+  const handleCopyId = async () => {
+    if (!user?.user_id) return;
+    const ok = await copyToClipboard(String(user.user_id));
+    if (ok) {
+      haptic("success");
+      setCopiedId(true);
+      setTimeout(() => setCopiedId(false), 1600);
+    }
+  };
+
+  const handleCopyRef = async () => {
+    if (!refLink) return;
+    const ok = await copyToClipboard(refLink);
+    if (ok) {
+      haptic("success");
+      setCopiedRef(true);
+      onToast?.({
+        type: "success",
+        title: "Referral Link Copied",
+        message: "Share with friends to earn instant USDT rewards.",
+      });
+      setTimeout(() => setCopiedRef(false), 1800);
+    }
+  };
+
+  const handleShareTelegram = () => {
+    if (!refLink) return;
+    haptic("light");
+    const text = encodeURIComponent(
+      `Mine free USDT (BEP-20) on Task Mine by joining channels & inviting friends! Start here:`
+    );
+    openTelegramLink(
+      `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${text}`
+    );
+  };
+
+  const handleTogglePref = async (key) => {
+    const nextVal = !preferences[key];
+    const nextPrefs = { ...preferences, [key]: nextVal };
+    if (key === "haptics") {
+      setHapticsEnabled(nextVal);
+    }
+    haptic("selection");
+    onPreferencesChange?.(nextPrefs);
+
+    try {
+      await api.savePreferences({ [key]: nextVal });
+    } catch (_) {
+      // Best-effort persistence
+    }
+  };
+
+  const handleRecheckForceJoin = async () => {
+    if (recheckingFj) return;
+    setRecheckingFj(true);
+    haptic("medium");
+    try {
+      await onRecheckForceJoin?.();
+    } finally {
+      setRecheckingFj(false);
+    }
+  };
+
+  const prefRows = [
+    {
+      key: "haptics",
+      label: "Haptic Feedback",
+      desc: "Tactile ticks on buttons & claims",
+      icon: Vibrate,
+    },
+    {
+      key: "animations",
+      label: "Confetti & Rich Animations",
+      desc: "Rolling counters & celebration bursts",
+      icon: Sparkles,
+    },
+    {
+      key: "toasts",
+      label: "Real-Time Toast Alerts",
+      desc: "Live pop-up updates for payouts & tasks",
+      icon: Bell,
+    },
+  ];
+
+  const botUrl = settings?.bot_username
+    ? `https://t.me/${settings.bot_username}`
+    : null;
+
+  const utilityLinks = [
+    {
+      label: "Open Bot Chat",
+      url: botUrl,
+      icon: Bot,
+      accent: "text-mint",
+    },
+    {
+      label: "Official Channel",
+      url: settings?.task_channel_url,
+      icon: Radio,
+      accent: "text-gold",
+    },
+    {
+      label: "Live Payouts Channel",
+      url: settings?.payout_channel_url,
+      icon: Trophy,
+      accent: "text-emerald-300",
+    },
+  ].filter((item) => Boolean(item.url));
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Identity & Trust Card */}
+      <motion.section
+        initial={animationsEnabled ? { opacity: 0, y: 8 } : false}
+        animate={{ opacity: 1, y: 0 }}
+        className="tm-card-glow p-5"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            {photoUrl ? (
+              <img
+                src={photoUrl}
+                alt={user?.full_name || "User"}
+                onError={() => setAvatarFailed(true)}
+                className="w-13 h-13 w-[52px] h-[52px] rounded-2xl object-cover border border-mint/40 shrink-0"
+              />
+            ) : (
+              <div className="w-[52px] h-[52px] rounded-2xl bg-gradient-to-br from-emeraldBrand to-mint text-[#05110E] font-extrabold text-xl flex items-center justify-center shrink-0 shadow-emerald-glow">
+                {(user?.full_name || "U").slice(0, 1).toUpperCase()}
+              </div>
+            )}
+
+            <div className="min-w-0">
+              <h2 className="text-base font-extrabold text-white truncate">
+                {user?.full_name || "Miner"}
+              </h2>
+              {user?.username && (
+                <p className="text-xs text-emerald-300/85 truncate">
+                  @{user.username}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={handleCopyId}
+                className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 hover:text-slate-200"
+              >
+                <span>ID: {user?.user_id}</span>
+                {copiedId ? (
+                  <Check className="w-3 h-3 text-mint" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {user?.ip_is_duplicate ? (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gold/15 border border-gold/35 text-[10px] font-bold text-gold shrink-0">
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>Shared Network</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>IP Verified</span>
+            </span>
+          )}
+        </div>
+
+        {/* Account Health / Warning Meter */}
+        <div className="mt-4 p-3.5 rounded-2xl bg-[#0B1215]/80 border border-white/10">
+          <div className="flex items-center justify-between text-xs mb-2">
+            <span className="font-semibold text-slate-300 flex items-center gap-1.5">
+              <AlertTriangle
+                className={`w-3.5 h-3.5 ${
+                  warnings >= maxWarnings - 1
+                    ? "text-red-400"
+                    : warnings > 0
+                    ? "text-gold"
+                    : "text-mint"
+                }`}
+              />
+              <span>Account Health</span>
+            </span>
+            <span className="font-mono font-bold text-slate-200">
+              {warnings} / {maxWarnings} Warnings
+            </span>
+          </div>
+
+          <div
+            className="grid gap-1.5"
+            style={{
+              gridTemplateColumns: `repeat(${maxWarnings}, minmax(0, 1fr))`,
+            }}
+          >
+            {Array.from({ length: maxWarnings }).map((_, idx) => {
+              const filled = idx < warnings;
+              const segColor = !filled
+                ? "bg-emeraldBrand/20 border-emerald-400/20"
+                : warnings >= maxWarnings - 1
+                ? "bg-red-500 border-red-400 shadow-[0_0_10px_rgba(239,68,68,0.5)]"
+                : "bg-gold border-amber-300 shadow-[0_0_10px_rgba(243,186,47,0.4)]";
+              return (
+                <div
+                  key={idx}
+                  className={`h-2.5 rounded-full border transition-all ${segColor}`}
+                />
+              );
+            })}
+          </div>
+
+          <p className="mt-2 text-[11px] text-slate-400">
+            {warnings === 0
+              ? "Excellent standing — stay in task channels until timers expire."
+              : `Warning: reaching ${maxWarnings} early-leave warnings triggers an automatic ban.`}
+          </p>
+        </div>
+      </motion.section>
+
+      {/* 2. Referral Hub */}
+      <section className="tm-card p-4 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Users className="w-4 h-4 text-gold" />
+            <h3 className="text-sm font-bold text-white">Referral Hub</h3>
+          </div>
+          <span className="px-2.5 py-0.5 rounded-full bg-gold/15 border border-gold/30 text-[10px] font-bold text-gold">
+            {ruleBadge}
+          </span>
+        </div>
+
+        {/* Stats Grid */}
+        <div className="grid grid-cols-3 gap-2">
+          <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+            <p className="text-[10px] text-slate-400">Total Invited</p>
+            <p className="font-mono text-sm font-extrabold text-white mt-0.5">
+              {totalInvited}
+            </p>
+          </div>
+          <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+            <p className="text-[10px] text-slate-400">Verified</p>
+            <p className="font-mono text-sm font-extrabold text-mint mt-0.5">
+              {verifiedRefs}
+            </p>
+          </div>
+          <div className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 text-center">
+            <p className="text-[10px] text-slate-400">Ref Earnings</p>
+            <p className="font-mono text-sm font-extrabold text-gold mt-0.5">
+              ${formatUsdt(refEarnings, 2)}
+            </p>
+          </div>
+        </div>
+
+        {/* Referral Link Box */}
+        <div className="p-3 rounded-2xl bg-[#0B1215]/85 border border-emerald-400/20 space-y-2.5">
+          <p className="text-[11px] font-mono text-emerald-200/90 truncate">
+            {refLink || "Loading referral link..."}
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={handleCopyRef}
+              className="py-2 px-3 rounded-xl bg-[#111C21] border border-emerald-400/25 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+            >
+              {copiedRef ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-mint" />
+                  <span className="text-mint">Copied!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleShareTelegram}
+              className="tm-btn-emerald py-2 px-3 text-xs flex items-center justify-center gap-1.5"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Share to Telegram</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Invited Friends List */}
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
+            Invited Friends
+          </p>
+          {recentRefs.length === 0 ? (
+            <div className="p-4 rounded-xl bg-[#0B1215]/60 border border-white/5 text-center">
+              <Gift className="w-5 h-5 text-slate-500 mx-auto mb-1" />
+              <p className="text-xs text-slate-400">
+                Invite friends to earn +${formatUsdt(refReward, 2)} USDT each!
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-60 overflow-y-auto no-scrollbar">
+              {recentRefs.map((ref, idx) => {
+                let statusLabel = "Pending Task";
+                let badgeCls =
+                  "bg-white/10 text-slate-300 border-white/15";
+
+                if (ref.status === "Credited") {
+                  statusLabel = `Credited +$${formatUsdt(refReward, 2)}`;
+                  badgeCls =
+                    "bg-emeraldBrand/20 text-mint border-mint/35";
+                } else if (ref.status === "Duplicate IP") {
+                  statusLabel = "Duplicate IP — Skipped";
+                  badgeCls = "bg-gold/15 text-gold border-gold/35";
+                }
+
+                return (
+                  <div
+                    key={`${ref.masked_name}-${idx}`}
+                    className="p-2.5 rounded-xl bg-[#0B1215]/80 border border-white/5 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-200 truncate">
+                        {ref.masked_name}
+                      </p>
+                      <p className="text-[10px] text-slate-500">
+                        {formatShortDate(ref.created_at)}
+                      </p>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-md border text-[10px] font-bold shrink-0 ${badgeCls}`}
+                    >
+                      {statusLabel}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 3. Settings Panel */}
+      <section className="tm-card p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <Sliders className="w-4 h-4 text-mint" />
+          <h3 className="text-sm font-bold text-white">Settings &amp; Utilities</h3>
+        </div>
+
+        <div className="space-y-2">
+          {prefRows.map((row) => {
+            const Icon = row.icon;
+            const enabled = Boolean(preferences?.[row.key]);
+            return (
+              <div
+                key={row.key}
+                className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0B1215]/80 border border-white/5"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 text-emerald-300 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-100">
+                      {row.label}
+                    </p>
+                    <p className="text-[10px] text-slate-400 truncate">
+                      {row.desc}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enabled}
+                  onClick={() => handleTogglePref(row.key)}
+                  className={`relative w-12 h-6 rounded-full transition-colors shrink-0 p-0.5 ${
+                    enabled ? "bg-emeraldBrand" : "bg-slate-700"
+                  }`}
+                >
+                  <motion.span
+                    layout
+                    transition={{ type: "spring", stiffness: 500, damping: 32 }}
+                    className={`block w-5 h-5 rounded-full bg-white shadow ${
+                      enabled ? "ml-auto" : "mr-auto"
+                    }`}
+                  />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Utility Actions */}
+        <div className="pt-2 space-y-2 border-t border-white/10">
+          <button
+            type="button"
+            disabled={recheckingFj}
+            onClick={handleRecheckForceJoin}
+            className="w-full py-2.5 px-3.5 rounded-xl bg-[#0B1215]/85 border border-emerald-400/20 hover:border-mint/40 text-xs font-bold text-slate-100 flex items-center justify-between active:scale-[0.99] transition-all"
+          >
+            <span className="inline-flex items-center gap-2">
+              {recheckingFj ? (
+                <Loader2 className="w-4 h-4 text-mint animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4 text-mint" />
+              )}
+              <span>Re-check Force-Join Status</span>
+            </span>
+            <span className="text-[10px] text-emerald-300/80 font-semibold">
+              Verify
+            </span>
+          </button>
+
+          {utilityLinks.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.label}
+                type="button"
+                onClick={() => {
+                  haptic("light");
+                  openTelegramLink(item.url);
+                }}
+                className="w-full py-2.5 px-3.5 rounded-xl bg-[#0B1215]/85 border border-white/10 hover:border-emerald-400/30 text-xs font-bold text-slate-200 flex items-center justify-between active:scale-[0.99] transition-all"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Icon className={`w-4 h-4 ${item.accent}`} />
+                  <span>{item.label}</span>
+                </span>
+                <ArrowUpRight className="w-4 h-4 text-slate-500" />
+              </button>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+}

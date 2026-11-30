@@ -9,6 +9,7 @@ from aiogram import Bot
 from redis.asyncio import Redis
 
 from emojis import e
+from realtime import publish_user_event, set_realtime_redis
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,14 @@ CHANNELS_CACHE_KEY = "bot:force_channels:active"
 IP_SEEN_KEY = "ip:seen"
 IP_RL_PREFIX = "ip:rl:"
 PENDING_TASK_PREFIX = "pending:task:"
+PREFS_PREFIX = "prefs:"
 CACHE_TTL_SECONDS = 60
+
+DEFAULT_USER_PREFS: dict[str, bool] = {
+    "haptics": True,
+    "animations": True,
+    "toasts": True,
+}
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "ref_reward": "0.05",
@@ -41,6 +49,8 @@ class Database:
         self.pool: Optional[asyncpg.Pool] = None
         self.redis: Optional[Redis] = None
         self._pending_tasks_fallback: dict[int, int] = {}
+        self._locks_fallback: set[str] = set()
+        self._prefs_fallback: dict[int, dict[str, bool]] = {}
 
     async def connect(self) -> None:
         if not self._database_url:
@@ -62,8 +72,10 @@ class Database:
             except Exception as exc:
                 logger.warning("Redis unavailable (%s); continuing without Redis cache.", exc)
                 self.redis = None
+        set_realtime_redis(self.redis)
 
     async def close(self) -> None:
+        set_realtime_redis(None)
         if self.pool:
             await self.pool.close()
         if self.redis:
@@ -306,6 +318,20 @@ class Database:
                     reward,
                 )
 
+        # Publish real-time balance update for Mini App clients (best-effort)
+        try:
+            await publish_user_event(
+                referrer_id,
+                "balance_updated",
+                {
+                    "balance": float(Decimal(new_balance)),
+                    "reason": "referral",
+                    "amount": float(reward),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Could not publish referral realtime event for %s: %s", referrer_id, exc)
+
         # Notify referrer via DM (best-effort)
         referred_label = (
             f"@{row['username']}"
@@ -492,18 +518,20 @@ class Database:
         return res.endswith("1")
 
     async def finalize_expired_user_tasks(self) -> int:
+        rows = await self.finalize_expired_user_tasks_returning()
+        return len(rows)
+
+    async def finalize_expired_user_tasks_returning(self) -> list[dict[str, Any]]:
         assert self.pool is not None
-        res = await self.pool.execute(
+        rows = await self.pool.fetch(
             """
             UPDATE user_tasks
             SET status = 'completed_safe'
             WHERE status = 'monitoring' AND expires_at <= NOW()
+            RETURNING id AS user_task_id, user_id, task_id
             """
         )
-        try:
-            return int(res.split()[-1])
-        except (ValueError, IndexError):
-            return 0
+        return [dict(r) for r in rows]
 
     async def get_all_monitoring_records(self) -> list[dict[str, Any]]:
         assert self.pool is not None
@@ -998,3 +1026,119 @@ class Database:
             except Exception:
                 pass
         return self._pending_tasks_fallback.pop(user_id, None)
+
+    # ------------------------------------------------------------------
+    # Mini App Queries, Locks & Preferences (Phase 1)
+    # ------------------------------------------------------------------
+    async def get_recent_referrals(
+        self, user_id: int, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id, username, full_name, referral_credited,
+                   ip_is_duplicate, created_at
+            FROM users
+            WHERE referrer_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            user_id,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_recent_approved_payouts(self, limit: int = 10) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT w.id, w.user_id, w.amount, w.tx_hash,
+                   COALESCE(w.processed_at, w.created_at) AS created_at,
+                   u.full_name, u.username
+            FROM withdrawals w
+            JOIN users u ON u.user_id = w.user_id
+            WHERE w.status = 'approved'
+            ORDER BY COALESCE(w.processed_at, w.created_at) DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_user_task_history(
+        self, user_id: int, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT ut.id AS user_task_id, ut.task_id, ut.reward_paid,
+                   ut.status, ut.joined_at, ut.expires_at,
+                   t.title, t.invite_link, t.stay_hours
+            FROM user_tasks ut
+            JOIN tasks t ON t.id = ut.task_id
+            WHERE ut.user_id = $1
+              AND (ut.status <> 'monitoring' OR ut.expires_at <= NOW())
+            ORDER BY ut.joined_at DESC
+            LIMIT $2
+            """,
+            user_id,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def acquire_lock(self, key: str, ttl: int = 5) -> bool:
+        """Acquire a short-lived distributed lock (Redis SET NX EX) with in-memory fallback."""
+        if self.redis:
+            try:
+                acquired = await self.redis.set(key, "1", nx=True, ex=ttl)
+                return bool(acquired)
+            except Exception as exc:
+                logger.debug("Redis acquire_lock(%s) failed; falling back: %s", key, exc)
+        if key in self._locks_fallback:
+            return False
+        self._locks_fallback.add(key)
+        return True
+
+    async def release_lock(self, key: str) -> None:
+        if self.redis:
+            try:
+                await self.redis.delete(key)
+            except Exception:
+                pass
+        self._locks_fallback.discard(key)
+
+    async def get_user_preferences(self, user_id: int) -> dict[str, bool]:
+        key = f"{PREFS_PREFIX}{user_id}"
+        if self.redis:
+            try:
+                raw = await self.redis.hgetall(key)
+                if raw:
+                    return {
+                        k: str(raw.get(k, str(default))).lower() == "true"
+                        for k, default in DEFAULT_USER_PREFS.items()
+                    }
+            except Exception as exc:
+                logger.debug("Redis get_user_preferences(%s) failed: %s", user_id, exc)
+        stored = self._prefs_fallback.get(user_id)
+        return {**DEFAULT_USER_PREFS, **(stored or {})}
+
+    async def set_user_preferences(
+        self, user_id: int, updates: dict[str, bool]
+    ) -> dict[str, bool]:
+        current = await self.get_user_preferences(user_id)
+        for k in DEFAULT_USER_PREFS:
+            if k in updates and updates[k] is not None:
+                current[k] = bool(updates[k])
+
+        key = f"{PREFS_PREFIX}{user_id}"
+        if self.redis:
+            try:
+                await self.redis.hset(
+                    key,
+                    mapping={k: "true" if v else "false" for k, v in current.items()},
+                )
+            except Exception as exc:
+                logger.debug("Redis set_user_preferences(%s) failed: %s", user_id, exc)
+        self._prefs_fallback[user_id] = dict(current)
+        return current
+

@@ -1,0 +1,120 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-obsidian: #0b1215;
+  --surface-card: #111c21;
+  --brand-emerald: #26a17b;
+  --brand-mint: #34d399;
+  --brand-gold: #f3ba2f;
+  --brand-danger: #ef4444;
+  --tg-viewport-stable-height: 100vh;
+}
+
+html,
+body,
+#root {
+  min-height: var(--tg-viewport-stable-height, 100vh);
+  background-color: var(--bg-obsidian);
+  color: #f1f5f9;
+  overflow-x: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  background-image: radial-gradient(
+      ellipse 85% 42% at 50% -10%,
+      rgba(38, 161, 123, 0.24),
+      rgba(11, 18, 21, 0) 70%
+    ),
+    radial-gradient(
+      circle at 85% 18%,
+      rgba(52, 211, 153, 0.08),
+      transparent 40%
+    );
+  background-attachment: fixed;
+}
+
+@layer components {
+  .tm-card {
+    @apply bg-[#111C21]/90 backdrop-blur-md border border-emerald-400/15 rounded-2xl;
+  }
+
+  .tm-card-glow {
+    @apply bg-gradient-to-br from-[#13262B]/95 via-[#111C21]/95 to-[#0D171B]/95 backdrop-blur-md border border-emerald-400/25 rounded-3xl;
+    box-shadow: 0 18px 40px -18px rgba(38, 161, 123, 0.45),
+      inset 0 1px 0 rgba(52, 211, 153, 0.16);
+  }
+
+  .tm-btn-emerald {
+    @apply bg-gradient-to-r from-[#26A17B] to-[#34D399] text-[#05110E] font-bold rounded-xl shadow-emerald-glow active:scale-[0.98] transition-all;
+  }
+
+  .tm-btn-gold {
+    @apply bg-gradient-to-r from-[#F3BA2F]/20 to-[#F3BA2F]/10 border border-[#F3BA2F]/35 text-[#F3BA2F] font-semibold rounded-xl hover:bg-[#F3BA2F]/20 active:scale-[0.98] transition-all;
+  }
+
+  .tm-skeleton {
+    position: relative;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .tm-skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgba(52, 211, 153, 0.11),
+      transparent
+    );
+    animation: tm-shimmer 1.5s infinite;
+  }
+}
+
+@keyframes tm-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes tm-marquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.tm-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: tm-marquee 26s linear infinite;
+}
+
+.tm-marquee-track:hover,
+.tm-marquee-track:active {
+  animation-play-state: paused;
+}
+
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 12px);
+}
+
+.pt-safe {
+  padding-top: max(env(safe-area-inset-top, 0px), 8px);
+}
+
+/* Hide scrollbars cleanly on mobile */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

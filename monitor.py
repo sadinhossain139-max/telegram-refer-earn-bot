@@ -12,6 +12,7 @@ from aiogram.types import ChatMemberUpdated
 
 from db import Database
 from emojis import e
+from realtime import publish_user_event
 
 logger = logging.getLogger(__name__)
 monitor_router = Router(name="monitor")
@@ -74,6 +75,21 @@ async def penalize_early_leave(
     except Exception as exc:
         logger.debug("Could not DM penalized user %s: %s", result["user_id"], exc)
 
+    try:
+        await publish_user_event(
+            result["user_id"],
+            "task_penalized",
+            {
+                "task_id": result["task_id"],
+                "deducted": float(deducted),
+                "warnings": warnings,
+                "is_banned": is_banned,
+                "balance": float(new_balance),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish task_penalized event for %s: %s", result["user_id"], exc)
+
     logger.info(
         "Penalized user %s for leaving '%s' early (-%s USDT, warnings=%s/%s, banned=%s)",
         result["user_id"],
@@ -116,7 +132,16 @@ async def on_chat_member_update(
     if now_utc < expires_at:
         await penalize_early_leave(bot, db, record)
     else:
-        await db.mark_user_task_completed_safe(record["user_task_id"])
+        marked = await db.mark_user_task_completed_safe(record["user_task_id"])
+        if marked:
+            try:
+                await publish_user_event(
+                    user_id,
+                    "task_safe",
+                    {"task_id": record["task_id"]},
+                )
+            except Exception as exc:
+                logger.debug("Could not publish task_safe event for %s: %s", user_id, exc)
 
 
 # ------------------------------------------------------------------
@@ -133,9 +158,25 @@ async def run_leave_monitor_worker(bot: Bot, db: Database) -> None:
     while True:
         try:
             # 1. Auto-Finalizer
-            finalized_count = await db.finalize_expired_user_tasks()
-            if finalized_count:
-                logger.info("Auto-finalized %d expired task(s) as completed_safe.", finalized_count)
+            finalized_rows = await db.finalize_expired_user_tasks_returning()
+            if finalized_rows:
+                logger.info(
+                    "Auto-finalized %d expired task(s) as completed_safe.",
+                    len(finalized_rows),
+                )
+                for row in finalized_rows:
+                    try:
+                        await publish_user_event(
+                            row["user_id"],
+                            "task_safe",
+                            {"task_id": row["task_id"]},
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Could not publish task_safe event for %s: %s",
+                            row["user_id"],
+                            exc,
+                        )
 
             # 2. Safety-Net Sweeper
             records = await db.get_all_monitoring_records()

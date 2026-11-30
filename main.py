@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
 import uvicorn
@@ -10,13 +11,15 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.storage.redis import RedisStorage
-from aiogram.types import Update
+from aiogram.types import MenuButtonWebApp, Update, WebAppInfo
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 
 from config import config
 from db import Database
 from handlers_admin import admin_router
 from handlers_user import user_router
+from miniapp_api import BannedUserError, create_miniapp_router
 from monitor import monitor_router, run_leave_monitor_worker
 from verify_web import create_verify_router
 
@@ -28,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_UPDATES = ["message", "callback_query", "chat_member"]
 WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+MINIAPP_DIST_DIR = (Path(__file__).resolve().parent / "miniapp" / "dist").resolve()
 
 
 def _validated_webhook_secret(secret: str) -> Optional[str]:
@@ -69,10 +73,27 @@ validated_secret: Optional[str] = _validated_webhook_secret(config.webhook_secre
 def _check_mini_app_url() -> None:
     if not config.webhook_url or not config.webhook_url.startswith("https://"):
         logger.warning(
-            "WEBHOOK_URL is missing or not HTTPS ('%s'). Telegram Mini App /verify "
-            "requires a public HTTPS URL (set WEBHOOK_URL on Render or use an HTTPS tunnel locally).",
+            "WEBHOOK_URL is missing or not HTTPS ('%s'). Telegram Mini App /verify and /app "
+            "require a public HTTPS URL (set WEBHOOK_URL on Render or use an HTTPS tunnel locally).",
             config.webhook_url,
         )
+
+
+async def _register_chat_menu_button() -> None:
+    """Register the bottom-left 'Open Task Mine' WebApp chat menu button."""
+    base_url = config.webhook_url.rstrip("/")
+    if not base_url.startswith("https://"):
+        return
+    try:
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="Open Task Mine",
+                web_app=WebAppInfo(url=f"{base_url}/app"),
+            )
+        )
+        logger.info("Registered chat menu button -> %s/app", base_url)
+    except Exception as exc:
+        logger.warning("Failed to set chat menu button: %s", exc)
 
 
 @asynccontextmanager
@@ -81,6 +102,7 @@ async def lifespan(_app: FastAPI):
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
+    await _register_chat_menu_button()
     if config.use_webhook:
         await bot.set_webhook(
             url=config.full_webhook_url,
@@ -108,7 +130,15 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Refer & Earn Telegram Bot", lifespan=lifespan)
+
+
+@app.exception_handler(BannedUserError)
+async def banned_user_exception_handler(_request: Request, _exc: BannedUserError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"error": "banned"})
+
+
 app.include_router(create_verify_router(bot, db))
+app.include_router(create_miniapp_router(bot, db))
 
 
 @app.get("/health")
@@ -133,11 +163,57 @@ async def telegram_webhook(
     return {"ok": True}
 
 
+# ------------------------------------------------------------------
+# Compiled Task Mine Mini App Static & SPA Fallback (/app)
+# ------------------------------------------------------------------
+def _serve_spa_index() -> FileResponse | JSONResponse:
+    index_file = MINIAPP_DIST_DIR / "index.html"
+    if not index_file.is_file():
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Task Mine Mini App frontend is not built yet."},
+        )
+    return FileResponse(
+        path=index_file,
+        media_type="text/html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
+
+
+@app.get("/app", include_in_schema=False)
+@app.get("/app/", include_in_schema=False)
+async def serve_miniapp_root():
+    return _serve_spa_index()
+
+
+@app.get("/app/{full_path:path}", include_in_schema=False)
+async def serve_miniapp_spa(full_path: str):
+    cleaned = full_path.lstrip("/")
+    if cleaned:
+        try:
+            candidate = (MINIAPP_DIST_DIR / cleaned).resolve()
+            if candidate.is_relative_to(MINIAPP_DIST_DIR) and candidate.is_file():
+                if candidate.name == "index.html":
+                    cache_control = "no-cache, no-store, must-revalidate"
+                elif cleaned.startswith("assets/"):
+                    cache_control = "public, max-age=31536000, immutable"
+                else:
+                    cache_control = "public, max-age=3600"
+                return FileResponse(
+                    path=candidate,
+                    headers={"Cache-Control": cache_control},
+                )
+        except Exception:
+            pass
+    return _serve_spa_index()
+
+
 async def run_polling() -> None:
     global monitor_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
+    await _register_chat_menu_button()
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     try:
         await bot.delete_webhook(drop_pending_updates=True)

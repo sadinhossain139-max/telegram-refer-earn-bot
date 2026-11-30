@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any, Optional
@@ -14,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from channels import (
     close_task_channel_post,
+    mask_display_name,
     parse_chat_id,
     post_new_task_to_channel,
     post_payout_proof,
@@ -24,6 +26,7 @@ from channels import (
 from config import config
 from db import Database
 from emojis import btn, e
+from realtime import publish_global_event, publish_user_event
 
 logger = logging.getLogger(__name__)
 admin_router = Router(name="admin")
@@ -202,6 +205,7 @@ async def _finalize_withdrawal_approval(
         logger.debug("Could not notify user %s about approved withdrawal: %s", wd["user_id"], exc)
 
     # Post rich Live Payout Proof to Payout Channel (Phase 5)
+    user_row = await db.get_user(wd["user_id"])
     await post_payout_proof(
         bot=bot,
         db=db,
@@ -209,7 +213,45 @@ async def _finalize_withdrawal_approval(
         amount=amount,
         wallet=wd["wallet_bep20"],
         tx_hash=tx_clean,
+        user_row=user_row,
     )
+
+    # Publish real-time updates for Mini App clients (best-effort)
+    try:
+        current_bal = float(Decimal(user_row["balance"])) if user_row else None
+        await publish_user_event(
+            wd["user_id"],
+            "withdrawal_updated",
+            {
+                "id": wd["id"],
+                "status": "approved",
+                "tx_hash": tx_clean,
+                "balance": current_bal,
+            },
+        )
+        masked_user = mask_display_name(
+            user_row.get("full_name") if user_row else None,
+            user_row.get("username") if user_row else None,
+        )
+        created_dt = wd.get("processed_at") or wd.get("created_at") or datetime.now(timezone.utc)
+        if isinstance(created_dt, datetime):
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=timezone.utc)
+            created_iso = created_dt.astimezone(timezone.utc).isoformat()
+        else:
+            created_iso = str(created_dt)
+        await publish_global_event(
+            "new_payout",
+            {
+                "masked_user": masked_user,
+                "amount": float(amount),
+                "tx_hash": tx_clean,
+                "created_at": created_iso,
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish approved withdrawal realtime events: %s", exc)
+
     return wd
 
 
@@ -347,6 +389,20 @@ async def cb_wd_reject(
         )
     except Exception as exc:
         logger.debug("Could not notify user %s about rejected withdrawal: %s", wd["user_id"], exc)
+
+    try:
+        await publish_user_event(
+            wd["user_id"],
+            "withdrawal_updated",
+            {
+                "id": wd["id"],
+                "status": "rejected",
+                "tx_hash": None,
+                "balance": float(new_balance),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish rejected withdrawal realtime event: %s", exc)
 
     text = (
         f"{e('error')} <b>Withdrawal #{wd_id} Rejected &amp; Refunded</b>\n\n"
@@ -716,6 +772,19 @@ async def cb_admin_task_toggle(callback: CallbackQuery, db: Database, bot: Bot) 
     new_state = await db.toggle_task(task_id)
     if task and new_state is False:
         await close_task_channel_post(bot, db, task)
+    if new_state is not None:
+        try:
+            await publish_global_event(
+                "task_updated",
+                {
+                    "action": "updated" if new_state else "closed",
+                    "task_id": task_id,
+                    "title": task["title"] if task else "",
+                    "is_active": bool(new_state),
+                },
+            )
+        except Exception as exc:
+            logger.debug("Could not publish task_updated toggle event: %s", exc)
     await callback.answer("Task enabled!" if new_state else "Task disabled & channel post closed!")
     if callback.message:
         await _render_tasks_admin(callback.message, db)
@@ -728,6 +797,18 @@ async def cb_admin_task_del(callback: CallbackQuery, db: Database, bot: Bot) -> 
     if task:
         await close_task_channel_post(bot, db, task)
     await db.delete_task(task_id)
+    try:
+        await publish_global_event(
+            "task_updated",
+            {
+                "action": "closed",
+                "task_id": task_id,
+                "title": task["title"] if task else "",
+                "is_active": False,
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish task_updated delete event: %s", exc)
     await callback.answer("Task deleted.")
     if callback.message:
         await _render_tasks_admin(callback.message, db)
@@ -870,6 +951,21 @@ async def msg_task_max_users(
 
     # Auto-post New Task Live alert to Task Channel if configured & enabled
     posted_msg_id = await post_new_task_to_channel(bot, db, task)
+    try:
+        await publish_global_event(
+            "task_updated",
+            {
+                "action": "created",
+                "task_id": task["id"],
+                "title": task["title"],
+                "reward": float(Decimal(task["reward"])),
+                "stay_hours": int(task["stay_hours"]),
+                "max_users": int(task["max_users"]),
+                "is_active": bool(task["is_active"]),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish task_updated create event: %s", exc)
     ch_note = (
         f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!"
         if posted_msg_id

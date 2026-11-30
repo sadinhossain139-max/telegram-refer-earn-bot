@@ -3,7 +3,7 @@ services:
     name: refer-earn-telegram-bot
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: cd miniapp && npm install && npm run build && cd .. && pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:

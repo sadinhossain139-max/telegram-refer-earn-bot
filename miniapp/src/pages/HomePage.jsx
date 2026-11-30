@@ -1,0 +1,393 @@
+import { useEffect, useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Bell,
+  Check,
+  Clock,
+  Copy,
+  ExternalLink,
+  Gift,
+  Rocket,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Trophy,
+  Wallet,
+} from "lucide-react";
+import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
+import { formatUsdt, getCountdownState } from "../lib/time";
+import { RollingNumber } from "../components/RollingNumber";
+
+const CONDITION_LABELS = {
+  JOIN_ONLY: "Your friend joins all required partner channels.",
+  TASK_ONLY: "Your friend completes at least 1 earning task.",
+  BOTH: "Your friend joins all required channels AND completes 1 task.",
+};
+
+function HomeSkeleton() {
+  return (
+    <div className="space-y-4">
+      <div className="tm-card p-5 space-y-4">
+        <div className="h-4 w-28 rounded-lg tm-skeleton" />
+        <div className="h-10 w-48 rounded-xl tm-skeleton" />
+        <div className="grid grid-cols-2 gap-2.5 pt-2">
+          <div className="h-11 rounded-xl tm-skeleton" />
+          <div className="h-11 rounded-xl tm-skeleton" />
+        </div>
+      </div>
+      <div className="h-10 rounded-2xl tm-skeleton" />
+      <div className="tm-card p-4 space-y-3">
+        <div className="h-4 w-36 rounded-lg tm-skeleton" />
+        <div className="h-16 rounded-xl tm-skeleton" />
+      </div>
+      <div className="tm-card p-4 space-y-3">
+        <div className="h-4 w-40 rounded-lg tm-skeleton" />
+        <div className="h-12 rounded-xl tm-skeleton" />
+      </div>
+    </div>
+  );
+}
+
+export function HomePage({
+  loading,
+  user,
+  settings,
+  referrals,
+  recentPayouts = [],
+  monitoringTasks = [],
+  serverOffsetMs = 0,
+  animationsEnabled = true,
+  onNavigateTasks,
+  onNavigateMonitoring,
+  onNavigatePayout,
+  onToast,
+}) {
+  const [nowTick, setNowTick] = useState(0);
+  const [copied, setCopied] = useState(false);
+
+  // Tick every second only when there are active monitored tasks
+  useEffect(() => {
+    if (!monitoringTasks.length) return;
+    const id = setInterval(() => setNowTick((t) => t + 1), 1000);
+    return () => clearInterval(id);
+  }, [monitoringTasks.length]);
+
+  const topMonitored = useMemo(
+    () => monitoringTasks.slice(0, 3),
+    [monitoringTasks]
+  );
+
+  if (loading && !user) {
+    return <HomeSkeleton />;
+  }
+
+  const balance = Number(user?.balance || 0);
+  const totalEarned = Number(user?.total_earned || 0);
+  const refReward = Number(settings?.ref_reward || 0.05);
+  const refCondition = (settings?.ref_condition || "BOTH").toUpperCase();
+  const refConditionText =
+    CONDITION_LABELS[refCondition] || CONDITION_LABELS.BOTH;
+  const refLink = referrals?.ref_link || "";
+
+  const handleCopyRef = async () => {
+    if (!refLink) return;
+    const ok = await copyToClipboard(refLink);
+    if (ok) {
+      haptic("success");
+      setCopied(true);
+      onToast?.({
+        type: "success",
+        title: "Referral Link Copied",
+        message: "Share with friends to earn instant USDT bonuses.",
+      });
+      setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
+  const handleInviteShare = () => {
+    if (!refLink) return;
+    haptic("light");
+    const shareText = encodeURIComponent(
+      `Earn free USDT (BEP-20) on Task Mine by completing quick channel tasks! Join with my link:`
+    );
+    openTelegramLink(
+      `https://t.me/share/url?url=${encodeURIComponent(refLink)}&text=${shareText}`
+    );
+  };
+
+  const botUrl = settings?.bot_username
+    ? `https://t.me/${settings.bot_username}`
+    : null;
+  const ecosystemItems = [
+    {
+      label: "Task Mine Official",
+      url: botUrl,
+      icon: Sparkles,
+      accent: "text-mint",
+    },
+    {
+      label: "Task Alerts",
+      url: settings?.task_channel_url,
+      icon: Bell,
+      accent: "text-gold",
+    },
+    {
+      label: "Live Payouts",
+      url: settings?.payout_channel_url,
+      icon: Trophy,
+      accent: "text-emerald-300",
+    },
+  ].filter((item) => Boolean(item.url));
+
+  // Duplicate payout items for seamless infinite marquee
+  const tickerItems =
+    recentPayouts.length > 0 ? [...recentPayouts, ...recentPayouts] : [];
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Hero Balance Card */}
+      <motion.section
+        initial={animationsEnabled ? { opacity: 0, y: 10 } : false}
+        animate={{ opacity: 1, y: 0 }}
+        className="tm-card-glow p-5 relative overflow-hidden"
+      >
+        <div className="pointer-events-none absolute -top-12 -right-12 w-36 h-36 rounded-full bg-mint/15 blur-2xl" />
+        <div className="pointer-events-none absolute -bottom-10 -left-10 w-32 h-32 rounded-full bg-gold/10 blur-2xl" />
+
+        <div className="relative z-10">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-emerald-200/75 uppercase tracking-wider">
+              Available Balance
+            </span>
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#0B1215]/70 border border-emerald-400/20 text-[11px] font-semibold text-slate-300">
+              <Clock className="w-3 h-3 text-mint" />
+              <span>{monitoringTasks.length} Active</span>
+            </span>
+          </div>
+
+          <div className="mt-2 flex items-baseline gap-2">
+            <RollingNumber
+              value={balance}
+              decimals={4}
+              prefix="$"
+              animate={animationsEnabled}
+              className="text-4xl font-extrabold tracking-tight text-white"
+            />
+            <span className="text-sm font-bold text-mint">USDT</span>
+          </div>
+
+          <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emeraldBrand/15 border border-emerald-400/20 text-xs">
+            <Sparkles className="w-3.5 h-3.5 text-gold" />
+            <span className="text-slate-300">Total Earned:</span>
+            <span className="font-mono font-bold text-emerald-200">
+              ${formatUsdt(totalEarned, 4)}
+            </span>
+          </div>
+
+          <div className="mt-5 grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                haptic("medium");
+                onNavigateTasks?.();
+              }}
+              className="tm-btn-emerald py-3 px-4 text-sm flex items-center justify-center gap-2"
+            >
+              <Rocket className="w-4 h-4" />
+              <span>Earn Tasks</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                haptic("light");
+                onNavigatePayout?.();
+              }}
+              className="tm-btn-gold py-3 px-4 text-sm flex items-center justify-center gap-2"
+            >
+              <Wallet className="w-4 h-4" />
+              <span>Withdraw</span>
+            </button>
+          </div>
+        </div>
+      </motion.section>
+
+      {/* 2. Live Payouts Ticker */}
+      {tickerItems.length > 0 && (
+        <section className="overflow-hidden rounded-2xl bg-[#111C21]/75 border border-emerald-400/15 py-2.5">
+          <div className="tm-marquee-track gap-2.5 px-2.5">
+            {tickerItems.map((p, idx) => (
+              <div
+                key={`${p.id || idx}-${idx}`}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#0B1215]/85 border border-emerald-400/15 text-xs shrink-0"
+              >
+                <span className="w-2 h-2 rounded-full bg-mint shrink-0" />
+                <span className="font-semibold text-slate-200">
+                  {p.masked_user}
+                </span>
+                <span className="text-slate-400">received</span>
+                <span className="font-mono font-bold text-gold">
+                  ${formatUsdt(p.amount, 2)} USDT
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 3. Active Monitoring Strip */}
+      <section className="tm-card p-4">
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-mint" />
+            <h2 className="text-sm font-bold text-white">Active Monitoring</h2>
+          </div>
+          {monitoringTasks.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                haptic("light");
+                onNavigateMonitoring?.();
+              }}
+              className="text-xs font-semibold text-mint hover:text-emerald-300 flex items-center gap-1"
+            >
+              <span>View All</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {topMonitored.length === 0 ? (
+          <div className="p-3.5 rounded-xl bg-[#0B1215]/70 border border-white/5 text-center">
+            <p className="text-xs text-slate-400">
+              No channels currently under stay monitoring. Complete a task to
+              start earning USDT!
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5" data-tick={nowTick}>
+            {topMonitored.map((item) => {
+              const cd = getCountdownState(
+                item.expires_at,
+                item.stay_hours,
+                serverOffsetMs
+              );
+              return (
+                <div
+                  key={item.user_task_id}
+                  onClick={() => {
+                    haptic("light");
+                    onNavigateMonitoring?.();
+                  }}
+                  className="p-3 rounded-xl bg-[#0B1215]/75 border border-emerald-400/15 cursor-pointer hover:border-emerald-400/30 transition-colors"
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <p className="text-xs font-bold text-slate-100 truncate">
+                      {item.title}
+                    </p>
+                    <span className="font-mono text-xs font-bold text-mint shrink-0">
+                      {cd.formatted}
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-emeraldBrand to-mint transition-all duration-500"
+                      style={{ width: `${cd.progressPct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 4. Quick Referral Promo Card */}
+      <section className="tm-card p-4 relative overflow-hidden">
+        <div className="pointer-events-none absolute -top-8 -right-8 w-24 h-24 rounded-full bg-gold/10 blur-xl" />
+        <div className="flex items-start justify-between gap-3 mb-2.5">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-gold/15 border border-gold/30 flex items-center justify-center shrink-0">
+              <Gift className="w-4 h-4 text-gold" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-white">Refer &amp; Earn</h2>
+              <p className="text-xs font-bold text-mint font-mono">
+                +${formatUsdt(refReward, 2)} USDT per friend
+              </p>
+            </div>
+          </div>
+          <span className="px-2 py-0.5 rounded-lg bg-emeraldBrand/15 border border-emerald-400/20 text-[11px] font-mono font-semibold text-emerald-200">
+            {referrals?.credited_referrals ?? 0} Credited
+          </span>
+        </div>
+
+        <p className="text-xs text-slate-400 leading-relaxed mb-3.5">
+          {refConditionText}
+        </p>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={handleCopyRef}
+            className="py-2.5 px-3 rounded-xl bg-[#0B1215]/85 border border-emerald-400/25 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-mint" />
+                <span className="text-mint">Copied!</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5 text-emerald-300" />
+                <span>Copy Link</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleInviteShare}
+            className="tm-btn-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5"
+          >
+            <Send className="w-3.5 h-3.5" />
+            <span>Invite</span>
+          </button>
+        </div>
+      </section>
+
+      {/* 5. Official Ecosystem Strip */}
+      {ecosystemItems.length > 0 && (
+        <section className="space-y-2">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 px-1">
+            Official Ecosystem
+          </p>
+          <div className="grid grid-cols-3 gap-2">
+            {ecosystemItems.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => {
+                    haptic("light");
+                    openTelegramLink(item.url);
+                  }}
+                  className="tm-card p-3 flex flex-col items-start gap-2 hover:border-emerald-400/35 active:scale-95 transition-all text-left"
+                >
+                  <div className="w-full flex items-center justify-between">
+                    <Icon className={`w-4 h-4 ${item.accent}`} />
+                    <ArrowUpRight className="w-3.5 h-3.5 text-slate-500" />
+                  </div>
+                  <span className="text-[11px] font-bold text-slate-200 leading-tight">
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
