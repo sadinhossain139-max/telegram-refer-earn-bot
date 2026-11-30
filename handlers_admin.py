@@ -8,7 +8,7 @@ from typing import Any, Optional
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.filters import BaseFilter
+from aiogram.filters import BaseFilter, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
@@ -16,6 +16,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from channels import (
     close_task_channel_post,
     mask_display_name,
+    normalize_channel_input,
     parse_chat_id,
     post_new_task_to_channel,
     post_payout_proof,
@@ -85,23 +86,57 @@ async def _safe_edit(
         )
 
 
-async def _verify_bot_is_admin(bot: Bot, chat_id: int | str) -> tuple[bool, Optional[str]]:
-    """Verify the bot is an admin in the target channel so get_chat_member & chat_member work."""
+def _extract_channel_from_message(message: Message) -> tuple[str, str]:
+    """
+    Extract (normalized_chat_id, auto_title) from a forwarded channel message
+    (supports both Telegram Bot API 7.0+ `forward_origin` and legacy `forward_from_chat`),
+    or from text input (`@username`, `https://t.me/...`, or numeric `-100...` ID).
+    """
     try:
-        me = await bot.get_me()
-        member = await bot.get_chat_member(chat_id=chat_id, user_id=me.id)
-        if member.status not in ADMIN_STATUSES:
-            return False, None
-        chat = await bot.get_chat(chat_id=chat_id)
-        return True, chat.title
+        origin = getattr(message, "forward_origin", None)
+        if origin is not None:
+            origin_chat = getattr(origin, "chat", None)
+            if origin_chat is not None and getattr(origin_chat, "id", None) is not None:
+                return str(origin_chat.id), (getattr(origin_chat, "title", None) or "")
     except Exception as exc:
-        logger.warning("Bot admin verification failed for %s: %s", chat_id, exc)
-        return False, None
+        logger.debug("Could not parse forward_origin: %s", exc)
+
+    try:
+        fwd_chat = getattr(message, "forward_from_chat", None)
+        if fwd_chat is not None and getattr(fwd_chat, "id", None) is not None:
+            return str(fwd_chat.id), (getattr(fwd_chat, "title", None) or "")
+    except Exception as exc:
+        logger.debug("Could not parse forward_from_chat: %s", exc)
+
+    raw_text = (message.text or message.caption or "").strip()
+    if not raw_text:
+        return "", ""
+    return normalize_channel_input(raw_text), ""
 
 
-def _cancel_kb(back_cb: str = "menu:admin") -> InlineKeyboardMarkup:
+async def _verify_bot_is_admin(
+    bot: Bot, raw_chat_id: str | int
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """
+    Verify the bot is an admin in the target channel so get_chat_member & chat_member work.
+    Returns (is_admin, chat_title, error_reason). Never raises.
+    """
+    try:
+        chat_id = parse_chat_id(str(raw_chat_id))
+        chat = await bot.get_chat(chat_id=chat_id)
+        me = await bot.get_me()
+        member = await bot.get_chat_member(chat_id=chat.id, user_id=me.id)
+        if member.status not in ADMIN_STATUSES:
+            return False, chat.title, "The bot is in this channel, but is not an Administrator."
+        return True, chat.title, None
+    except Exception as exc:
+        logger.warning("Bot admin verification failed for %s: %s", raw_chat_id, exc)
+        return False, None, str(exc)
+
+
+def _cancel_kb(back_cb: str = "admin_cancel") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[btn("Cancel", callback_data=back_cb, style="danger", emoji_key="back")]]
+        inline_keyboard=[[btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back")]]
     )
 
 
@@ -151,9 +186,20 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
 
 
 # ------------------------------------------------------------------
-# Admin Dashboard
+# Admin Dashboard & Global FSM Cancel
 # ------------------------------------------------------------------
-@admin_router.callback_query(F.data == "menu:admin")
+@admin_router.callback_query(StateFilter("*"), F.data == "admin_cancel")
+async def cb_admin_cancel(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, markup = await _build_admin_dashboard(db)
+        await _safe_edit(callback.message, text, markup)
+    await callback.answer("Cancelled.")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "menu:admin")
 async def cb_admin_dashboard(
     callback: CallbackQuery, db: Database, state: FSMContext
 ) -> None:
@@ -604,34 +650,44 @@ async def cb_admin_fc_add(callback: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.message(AdminStates.fc_chat_id)
 async def msg_fc_chat_id(message: Message, bot: Bot, state: FSMContext) -> None:
-    if message.forward_from_chat:
-        raw_chat_id = str(message.forward_from_chat.id)
-        auto_title = message.forward_from_chat.title or ""
-    else:
-        raw_chat_id = (message.text or "").strip()
-        auto_title = ""
+    try:
+        raw_chat_id, auto_title = _extract_channel_from_message(message)
+        if not raw_chat_id:
+            await message.answer(
+                f"{e('error')} <b>Invalid Channel Input</b>\n\n"
+                "Please forward a message from the channel, or send its <b>@username</b> "
+                "or numeric <b>-100...</b> ID (or tap Cancel below).",
+                reply_markup=_cancel_kb(),
+            )
+            return
 
-    if not raw_chat_id:
-        await message.answer("Please forward a channel message or send a valid Chat ID / @username.", reply_markup=_cancel_kb("admin:fc"))
-        return
+        is_admin, chat_title, err_reason = await _verify_bot_is_admin(bot, raw_chat_id)
+        if not is_admin:
+            detail = f"\n<i>Details: {escape(err_reason)}</i>" if err_reason else ""
+            await message.answer(
+                f"{e('error')} <b>Cannot Verify Admin Access for <code>{escape(raw_chat_id)}</code></b>\n\n"
+                "<blockquote>Make sure the channel ID/username is valid and the bot is added as an "
+                f"<b>Administrator</b> in that channel, then send it again or tap Cancel.{detail}</blockquote>",
+                reply_markup=_cancel_kb(),
+            )
+            return
 
-    is_admin, chat_title = await _verify_bot_is_admin(bot, parse_chat_id(raw_chat_id))
-    if not is_admin:
+        await state.update_data(fc_chat_id=raw_chat_id, fc_default_title=chat_title or auto_title)
+        await state.set_state(AdminStates.fc_invite_link)
         await message.answer(
-            f"{e('error')} <b>Bot is not an admin in <code>{escape(raw_chat_id)}</code>.</b>\n"
-            "Add the bot as an Administrator first, then try again.",
-            reply_markup=_cancel_kb("admin:fc"),
+            f"{e('success')} Bot admin verified in <b>{escape(chat_title or raw_chat_id)}</b>!\n\n"
+            "<b>Step 2/3:</b> Send the channel <b>Invite Link</b> (<code>https://t.me/...</code>):",
+            reply_markup=_cancel_kb(),
+            disable_web_page_preview=True,
         )
-        return
-
-    await state.update_data(fc_chat_id=raw_chat_id, fc_default_title=chat_title or auto_title)
-    await state.set_state(AdminStates.fc_invite_link)
-    await message.answer(
-        f"{e('success')} Bot admin verified in <b>{escape(chat_title or raw_chat_id)}</b>!\n\n"
-        "<b>Step 2/3:</b> Send the channel <b>Invite Link</b> (<code>https://t.me/...</code>):",
-        reply_markup=_cancel_kb("admin:fc"),
-        disable_web_page_preview=True,
-    )
+    except Exception as exc:
+        logger.exception("Unexpected error in msg_fc_chat_id: %s", exc)
+        await message.answer(
+            f"{e('error')} <b>Could not process channel input.</b>\n"
+            "Please try again with a valid <code>@username</code>, <code>-100...</code> ID, "
+            "or forwarded channel message, or tap Cancel.",
+            reply_markup=_cancel_kb(),
+        )
 
 
 @admin_router.message(AdminStates.fc_invite_link)
@@ -831,34 +887,44 @@ async def cb_admin_task_add(callback: CallbackQuery, state: FSMContext) -> None:
 
 @admin_router.message(AdminStates.task_chat_id)
 async def msg_task_chat_id(message: Message, bot: Bot, state: FSMContext) -> None:
-    if message.forward_from_chat:
-        raw_chat_id = str(message.forward_from_chat.id)
-        auto_title = message.forward_from_chat.title or ""
-    else:
-        raw_chat_id = (message.text or "").strip()
-        auto_title = ""
+    try:
+        raw_chat_id, auto_title = _extract_channel_from_message(message)
+        if not raw_chat_id:
+            await message.answer(
+                f"{e('error')} <b>Invalid Channel Input</b>\n\n"
+                "Please forward a message from the channel, or send its <b>@username</b> "
+                "or numeric <b>-100...</b> ID (or tap Cancel below).",
+                reply_markup=_cancel_kb(),
+            )
+            return
 
-    if not raw_chat_id:
-        await message.answer("Please send a valid Channel ID / @username.", reply_markup=_cancel_kb("admin:tasks"))
-        return
+        is_admin, chat_title, err_reason = await _verify_bot_is_admin(bot, raw_chat_id)
+        if not is_admin:
+            detail = f"\n<i>Details: {escape(err_reason)}</i>" if err_reason else ""
+            await message.answer(
+                f"{e('error')} <b>Cannot Verify Admin Access for <code>{escape(raw_chat_id)}</code></b>\n\n"
+                "<blockquote>Grant the bot <b>Administrator</b> access so real-time <code>chat_member</code> "
+                f"leave monitoring works, then try again or tap Cancel.{detail}</blockquote>",
+                reply_markup=_cancel_kb(),
+            )
+            return
 
-    is_admin, chat_title = await _verify_bot_is_admin(bot, parse_chat_id(raw_chat_id))
-    if not is_admin:
+        await state.update_data(task_chat_id=raw_chat_id, task_default_title=chat_title or auto_title)
+        await state.set_state(AdminStates.task_invite_link)
         await message.answer(
-            f"{e('error')} <b>Bot is not an Administrator in <code>{escape(raw_chat_id)}</code>.</b>\n"
-            "Grant admin access first so <code>chat_member</code> leave monitoring works, then try again.",
-            reply_markup=_cancel_kb("admin:tasks"),
+            f"{e('success')} Bot admin verified in <b>{escape(chat_title or raw_chat_id)}</b>!\n\n"
+            "<b>Step 2/6:</b> Send the channel <b>Invite Link</b> (<code>https://t.me/...</code>):",
+            reply_markup=_cancel_kb(),
+            disable_web_page_preview=True,
         )
-        return
-
-    await state.update_data(task_chat_id=raw_chat_id, task_default_title=chat_title or auto_title)
-    await state.set_state(AdminStates.task_invite_link)
-    await message.answer(
-        f"{e('success')} Bot admin verified in <b>{escape(chat_title or raw_chat_id)}</b>!\n\n"
-        "<b>Step 2/6:</b> Send the channel <b>Invite Link</b> (<code>https://t.me/...</code>):",
-        reply_markup=_cancel_kb("admin:tasks"),
-        disable_web_page_preview=True,
-    )
+    except Exception as exc:
+        logger.exception("Unexpected error in msg_task_chat_id: %s", exc)
+        await message.answer(
+            f"{e('error')} <b>Could not process channel input.</b>\n"
+            "Please try again with a valid <code>@username</code>, <code>-100...</code> ID, "
+            "or forwarded channel message, or tap Cancel.",
+            reply_markup=_cancel_kb(),
+        )
 
 
 @admin_router.message(AdminStates.task_invite_link)
@@ -1151,55 +1217,66 @@ async def cb_admin_ch_set(callback: CallbackQuery, state: FSMContext) -> None:
 async def msg_admin_edit_channel(
     message: Message, db: Database, bot: Bot, state: FSMContext
 ) -> None:
-    data = await state.get_data()
-    key = data.get("channel_setting_key", "")
-    if key not in {"task_channel", "payout_channel_id"}:
-        await state.clear()
-        return
+    try:
+        data = await state.get_data()
+        key = data.get("channel_setting_key", "")
+        if key not in {"task_channel", "payout_channel_id"}:
+            await state.clear()
+            return
 
-    raw = (
-        str(message.forward_from_chat.id)
-        if message.forward_from_chat
-        else (message.text or "").strip()
-    )
-    if not raw:
-        await message.answer("Please send a valid @username, -100... ID, or <code>clear</code>.", reply_markup=_cancel_kb("admin:channels"))
-        return
+        raw_text = (message.text or "").strip()
+        if raw_text.lower() == "clear":
+            await db.set_setting(key, "")
+            await state.clear()
+            await message.answer(
+                f"{e('success')} Channel cleared and disabled.",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[btn("Back to Channels", callback_data="admin:channels", style="primary", emoji_key="bell")]]
+                ),
+            )
+            return
 
-    if raw.lower() == "clear":
-        await db.set_setting(key, "")
+        raw, _ = _extract_channel_from_message(message)
+        if not raw:
+            await message.answer(
+                f"{e('error')} <b>Invalid Channel Input</b>\n\n"
+                "Please send a valid <b>@username</b>, numeric <b>-100...</b> ID, "
+                "forward a channel message, or send <code>clear</code>.",
+                reply_markup=_cancel_kb(),
+            )
+            return
+
+        ok, stored_id, chat_title = await verify_channel_post_permission(bot, raw)
+        if not ok or not stored_id:
+            await message.answer(
+                f"{e('error')} <b>Verification Failed for <code>{escape(raw)}</code></b>\n\n"
+                "<blockquote>Make sure the bot is added as an <b>Administrator</b> in that channel "
+                "with <b>Post Messages</b> permission, then try again or tap Cancel.</blockquote>",
+                reply_markup=_cancel_kb(),
+            )
+            return
+
+        await db.set_setting(key, stored_id)
         await state.clear()
         await message.answer(
-            f"{e('success')} Channel cleared and disabled.",
+            f"{e('success')} Saved <b>{escape(chat_title or stored_id)}</b> (<code>{escape(stored_id)}</code>)!",
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[btn("Back to Channels", callback_data="admin:channels", style="primary", emoji_key="bell")]]
+                inline_keyboard=[
+                    [
+                        btn("Channels & Notifications", callback_data="admin:channels", style="primary", emoji_key="bell"),
+                        btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
+                    ]
+                ]
             ),
         )
-        return
-
-    ok, stored_id, chat_title = await verify_channel_post_permission(bot, raw)
-    if not ok or not stored_id:
+    except Exception as exc:
+        logger.exception("Unexpected error in msg_admin_edit_channel: %s", exc)
         await message.answer(
-            f"{e('error')} <b>Verification Failed for <code>{escape(raw)}</code></b>\n\n"
-            "<blockquote>Make sure the bot is added as an <b>Administrator</b> in that channel "
-            "with <b>Post Messages</b> permission, then try again.</blockquote>",
-            reply_markup=_cancel_kb("admin:channels"),
+            f"{e('error')} <b>Could not process channel input.</b>\n"
+            "Please try again with a valid <code>@username</code>, <code>-100...</code> ID, "
+            "or forwarded channel message, or tap Cancel.",
+            reply_markup=_cancel_kb(),
         )
-        return
-
-    await db.set_setting(key, stored_id)
-    await state.clear()
-    await message.answer(
-        f"{e('success')} Saved <b>{escape(chat_title or stored_id)}</b> (<code>{escape(stored_id)}</code>)!",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    btn("Channels & Notifications", callback_data="admin:channels", style="primary", emoji_key="bell"),
-                    btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-                ]
-            ]
-        ),
-    )
 
 
 @admin_router.callback_query(F.data.startswith("admin:ch:test:"))

@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from config import config
 from db import Database
 from handlers_admin import admin_router
-from handlers_user import user_router
+from handlers_user import priority_router, user_router
 from miniapp_api import BannedUserError, create_miniapp_router
 from monitor import monitor_router, run_leave_monitor_worker
 from verify_web import create_verify_router
@@ -58,6 +58,8 @@ def build_bot_and_dispatcher(db: Database) -> tuple[Bot, Dispatcher]:
     storage = RedisStorage.from_url(config.redis_url) if config.redis_url else MemoryStorage()
     dp = Dispatcher(storage=storage)
     dp["db"] = db
+    # priority_router (/start and /cancel with StateFilter("*")) MUST be first
+    dp.include_router(priority_router)
     dp.include_router(admin_router)
     dp.include_router(user_router)
     dp.include_router(monitor_router)
@@ -103,14 +105,35 @@ async def lifespan(_app: FastAPI):
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
     await _register_chat_menu_button()
-    if config.use_webhook:
-        await bot.set_webhook(
-            url=config.full_webhook_url,
-            secret_token=validated_secret,
-            allowed_updates=ALLOWED_UPDATES,
-            drop_pending_updates=True,
+
+    webhook_base = config.webhook_url.rstrip("/")
+    if not webhook_base:
+        logger.error(
+            "CRITICAL: WEBHOOK_URL is not set! Telegram webhook cannot be registered in FastAPI mode."
         )
-        logger.info("Webhook registered at %s", config.full_webhook_url)
+    elif not webhook_base.startswith("https://"):
+        logger.error(
+            "CRITICAL: WEBHOOK_URL ('%s') must start with https:// for Telegram webhooks.",
+            webhook_base,
+        )
+    else:
+        try:
+            webhook_target = config.full_webhook_url
+            await bot.set_webhook(
+                url=webhook_target,
+                secret_token=validated_secret,
+                allowed_updates=ALLOWED_UPDATES,
+                drop_pending_updates=False,
+            )
+            info = await bot.get_webhook_info()
+            logger.info(
+                "Telegram webhook active -> url='%s' | pending_updates=%s | last_error='%s'",
+                info.url,
+                info.pending_update_count,
+                info.last_error_message or "none",
+            )
+        except Exception:
+            logger.exception("CRITICAL: Failed to register Telegram webhook on startup!")
 
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     try:
@@ -123,8 +146,9 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
             monitor_task = None
-        if config.use_webhook:
-            await bot.delete_webhook()
+        # IMPORTANT: Do NOT call bot.delete_webhook() on shutdown.
+        # On Render zero-downtime deploys, the old container shuts down AFTER the new
+        # container starts, which would wipe the active webhook to "".
         await bot.session.close()
         await db.close()
 
@@ -142,11 +166,28 @@ app.include_router(create_miniapp_router(bot, db))
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
+async def health() -> dict[str, object]:
     monitor_status = (
         "running" if monitor_task is not None and not monitor_task.done() else "stopped"
     )
-    return {"status": "ok", "monitor": monitor_status}
+    webhook_configured = False
+    pending_updates: Optional[int] = None
+    has_webhook_error = False
+    try:
+        info = await bot.get_webhook_info()
+        webhook_configured = bool(info.url)
+        pending_updates = info.pending_update_count
+        has_webhook_error = bool(info.last_error_message)
+    except Exception as exc:
+        logger.warning("Health check failed to fetch webhook info: %s", exc)
+
+    return {
+        "status": "ok",
+        "monitor": monitor_status,
+        "webhook_configured": webhook_configured,
+        "webhook_pending_updates": pending_updates,
+        "webhook_has_error": has_webhook_error,
+    }
 
 
 @app.post(config.webhook_path)
@@ -157,9 +198,12 @@ async def telegram_webhook(
     if validated_secret and x_telegram_bot_api_secret_token != validated_secret:
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
-    payload = await request.json()
-    update = Update.model_validate(payload, context={"bot": bot})
-    await dp.feed_update(bot, update)
+    try:
+        payload = await request.json()
+        update = Update.model_validate(payload, context={"bot": bot})
+        await dp.feed_update(bot, update)
+    except Exception:
+        logger.exception("Unhandled error while processing Telegram webhook update")
     return {"ok": True}
 
 

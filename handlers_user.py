@@ -9,7 +9,7 @@ from urllib.parse import quote
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, WebAppInfo
@@ -21,6 +21,7 @@ from emojis import btn, e
 from realtime import publish_global_event, publish_user_event
 
 logger = logging.getLogger(__name__)
+priority_router = Router(name="priority")
 user_router = Router(name="user")
 
 JOINED_STATUSES = {
@@ -341,9 +342,22 @@ async def cb_noop(callback: CallbackQuery) -> None:
 
 
 # ------------------------------------------------------------------
-# /start Command (Supports ref_{id} AND task_{id} Deep-Links)
+# Highest-Priority /cancel & /start (Match ANY FSM State)
 # ------------------------------------------------------------------
-@user_router.message(CommandStart())
+@priority_router.message(StateFilter("*"), Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    is_admin = bool(message.from_user and message.from_user.id in config.admin_ids)
+    rows = [[btn("Main Menu", callback_data="menu:dashboard", style="primary", emoji_key="home")]]
+    if is_admin:
+        rows.append([btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="admin")])
+    await message.answer(
+        f"{e('success')} <b>Action cancelled.</b> All active prompts have been cleared.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@priority_router.message(StateFilter("*"), CommandStart())
 async def cmd_start(
     message: Message, command: CommandObject, db: Database, bot: Bot, state: FSMContext
 ) -> None:
