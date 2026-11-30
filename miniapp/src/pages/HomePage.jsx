@@ -19,7 +19,7 @@ import {
 import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatUsdt, getCountdownState } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
-import { TikTokLogo } from "../components/BrandIcons";
+import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const CONDITION_LABELS = {
@@ -426,11 +426,14 @@ export function HomePage({
                 >
                   <div className="flex items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2 min-w-0">
-                      {plat === "tiktok" && (
-                        <TikTokLogo className="w-5 h-5 shrink-0" />
-                      )}
-                      {plat === "twitter" && (
-                        <XBrandIcon className="w-3.5 h-3.5 text-white shrink-0" />
+                      {plat === "tiktok" ? (
+                        <TikTokLogo className="w-7 h-7 shrink-0" />
+                      ) : plat === "twitter" ? (
+                        <div className="w-7 h-7 rounded-full bg-[#111C21] border border-white/15 flex items-center justify-center text-white shrink-0">
+                          <XBrandIcon className="w-3.5 h-3.5" />
+                        </div>
+                      ) : (
+                        <TelegramLogo className="w-7 h-7 shrink-0" />
                       )}
                       <p className="text-xs font-bold text-slate-100 truncate">
                         {item.title}

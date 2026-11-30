@@ -1,0 +1,173 @@
+import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+
+BEP20_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
+BINANCE_UID_RE = re.compile(r"^\d{6,15}$")
+
+VALID_PAYMENT_METHODS = ("binance_uid", "bep20")
+
+
+def _to_decimal(val: Any, default: str = "0") -> Decimal:
+    try:
+        d = Decimal(str(val).strip())
+        return d if d.is_finite() else Decimal(default)
+    except (InvalidOperation, TypeError, ValueError, AttributeError):
+        return Decimal(default)
+
+
+def normalize_payment_method(method: Any) -> str:
+    cleaned = str(method or "bep20").strip().lower()
+    if cleaned in ("binance", "binance_uid", "uid"):
+        return "binance_uid"
+    if cleaned in ("bep20", "usdt_bep20", "bsc"):
+        return "bep20"
+    return cleaned
+
+
+def get_payment_methods_config(settings: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """
+    Return structured configuration for both payment methods (`binance_uid` and `bep20`)
+    derived from the settings table.
+    """
+    bep20_enabled = str(settings.get("bep20_enabled", "true")).lower() == "true"
+    bep20_min = max(
+        Decimal("0.01"),
+        _to_decimal(settings.get("bep20_min_withdraw", settings.get("min_withdraw", "1.00")), "1.00"),
+    )
+    bep20_fee_type = str(settings.get("bep20_fee_type", "fixed")).strip().lower()
+    if bep20_fee_type not in ("fixed", "percent"):
+        bep20_fee_type = "fixed"
+    bep20_fee_val = max(Decimal("0"), _to_decimal(settings.get("bep20_fee_value", "0.30"), "0.30"))
+
+    uid_enabled = str(settings.get("binance_uid_enabled", "true")).lower() == "true"
+    uid_min = max(
+        Decimal("0.01"),
+        _to_decimal(settings.get("binance_uid_min_withdraw", "0.50"), "0.50"),
+    )
+    uid_fee_type = str(settings.get("binance_uid_fee_type", "fixed")).strip().lower()
+    if uid_fee_type not in ("fixed", "percent"):
+        uid_fee_type = "fixed"
+    uid_fee_val = max(Decimal("0"), _to_decimal(settings.get("binance_uid_fee_value", "0"), "0"))
+
+    return {
+        "binance_uid": {
+            "method": "binance_uid",
+            "enabled": uid_enabled,
+            "min_withdraw": float(uid_min),
+            "fee_type": uid_fee_type,
+            "fee_value": float(uid_fee_val),
+            "label": "Binance Pay (UID)",
+            "network_badge": "Binance UID",
+        },
+        "bep20": {
+            "method": "bep20",
+            "enabled": bep20_enabled,
+            "min_withdraw": float(bep20_min),
+            "fee_type": bep20_fee_type,
+            "fee_value": float(bep20_fee_val),
+            "label": "USDT (BEP-20)",
+            "network_badge": "BEP-20",
+        },
+    }
+
+
+def validate_destination(method: str, destination: str) -> tuple[bool, str]:
+    """
+    Validate withdrawal destination for the given payment method.
+    Returns (is_valid, error_message).
+    """
+    m = normalize_payment_method(method)
+    dest = (destination or "").strip()
+
+    if m == "bep20":
+        if not BEP20_ADDRESS_RE.match(dest):
+            return (
+                False,
+                "Invalid BEP-20 address. Must start with 0x followed by 40 hexadecimal characters.",
+            )
+        return True, ""
+
+    if m == "binance_uid":
+        if not BINANCE_UID_RE.match(dest):
+            return (
+                False,
+                "Invalid Binance UID. Must be 6 to 15 digits (numbers only).",
+            )
+        return True, ""
+
+    return False, "Unsupported payment method. Choose 'binance_uid' or 'bep20'."
+
+
+def calculate_payout_breakdown(
+    method: str,
+    gross_amount: Decimal,
+    settings: dict[str, str],
+) -> dict[str, Any]:
+    """
+    Compute fee_amount and net_amount for a requested withdrawal.
+    Raises ValueError if method is invalid/disabled, gross < min_withdraw, or net <= 0.
+    """
+    m = normalize_payment_method(method)
+    cfg_all = get_payment_methods_config(settings)
+    if m not in cfg_all:
+        raise ValueError("Unsupported payment method.")
+
+    cfg = cfg_all[m]
+    if not cfg["enabled"]:
+        raise ValueError(f"{cfg['label']} withdrawals are currently disabled.")
+
+    gross = _to_decimal(gross_amount, "0").quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    min_wd = _to_decimal(cfg["min_withdraw"], "0")
+    fee_type = cfg["fee_type"]
+    fee_val = _to_decimal(cfg["fee_value"], "0")
+
+    if gross <= 0:
+        raise ValueError("Withdrawal amount must be positive.")
+
+    if gross < min_wd:
+        raise ValueError(
+            f"Minimum withdrawal for {cfg['label']} is ${min_wd:.2f} USDT."
+        )
+
+    if fee_type == "percent":
+        fee_amount = (gross * fee_val / Decimal("100")).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+    else:
+        fee_amount = fee_val.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+    net_amount = (gross - fee_amount).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+    if net_amount <= 0:
+        raise ValueError("Amount must be greater than the withdrawal fee.")
+
+    return {
+        "method": m,
+        "label": cfg["label"],
+        "network_badge": cfg["network_badge"],
+        "gross_amount": gross,
+        "fee_type": fee_type,
+        "fee_value": fee_val,
+        "fee_amount": fee_amount,
+        "net_amount": net_amount,
+        "min_withdraw": min_wd,
+    }
+
+
+def format_fee_summary(fee_type: str, fee_value: Decimal | float) -> str:
+    val = _to_decimal(fee_value, "0")
+    if val <= 0:
+        return "0 Fee (Free)"
+    if str(fee_type).lower() == "percent":
+        return f"{val:.2f}%"
+    return f"${val:.2f} Fixed"
+
+
+def format_method_title(method: str, fee_amount: Decimal | float | None = None) -> str:
+    m = normalize_payment_method(method)
+    if m == "binance_uid":
+        if fee_amount is not None and _to_decimal(fee_amount, "0") == 0:
+            return "Binance Pay (UID) — 0 Fee"
+        return "Binance Pay (UID)"
+    return "USDT (BEP-20)"

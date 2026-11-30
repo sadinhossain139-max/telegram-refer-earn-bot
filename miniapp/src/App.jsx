@@ -136,6 +136,11 @@ function TaskMineApp({ preferences, setPreferences }) {
     try {
       const data = await api.getWithdrawals();
       setWithdrawals(data.withdrawals || []);
+      if (data.payment_methods) {
+        setSettings((prev) =>
+          prev ? { ...prev, payment_methods: data.payment_methods } : prev
+        );
+      }
     } catch (err) {
       if (err instanceof BannedError) {
         setPhase("banned");
@@ -311,6 +316,8 @@ function TaskMineApp({ preferences, setPreferences }) {
         refreshRewards();
       } else if (type === "rewards_updated") {
         refreshRewards();
+      } else if (type === "settings_updated") {
+        refreshWithdrawals();
       } else if (type === "balance_updated") {
         setUser((prev) =>
           prev
@@ -831,11 +838,30 @@ function TaskMineApp({ preferences, setPreferences }) {
               <PayoutPage
                 user={user}
                 settings={settings}
+                paymentMethods={settings?.payment_methods}
                 withdrawals={withdrawals}
                 animationsEnabled={animationsEnabled}
-                onWalletUpdated={(wallet_bep20) =>
-                  setUser((prev) => (prev ? { ...prev, wallet_bep20 } : prev))
-                }
+                onWalletUpdated={(res) => {
+                  if (typeof res === "string") {
+                    setUser((prev) => (prev ? { ...prev, wallet_bep20: res } : prev));
+                    return;
+                  }
+                  setUser((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          wallet_bep20:
+                            res?.method === "bep20"
+                              ? res.address
+                              : res?.wallet_bep20 ?? prev.wallet_bep20,
+                          binance_uid:
+                            res?.method === "binance_uid"
+                              ? res.address
+                              : res?.binance_uid ?? prev.binance_uid,
+                        }
+                      : prev
+                  );
+                }}
                 onWithdrawalCreated={(res) => {
                   setUser((prev) =>
                     prev ? { ...prev, balance: Number(res.balance) } : prev

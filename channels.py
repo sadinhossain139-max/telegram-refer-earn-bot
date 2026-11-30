@@ -335,26 +335,31 @@ def _build_payout_proof_post(
     wallet: str,
     tx_hash: Optional[str],
     bot_username: str,
+    payment_method: str = "bep20",
 ) -> tuple[str, InlineKeyboardMarkup]:
     masked_name = escape(mask_display_name(full_name, username))
     masked_uid = mask_user_id(user_id)
-    short_wallet = escape(mask_wallet(wallet))
+    method = (payment_method or "bep20").strip().lower()
+    is_uid = method == "binance_uid"
+    short_dest = escape(mask_user_id(int(wallet)) if is_uid and wallet.isdigit() else mask_wallet(wallet))
+    method_label = "Binance UID" if is_uid else "USDT (BEP-20)"
+    dest_label = "Binance UID" if is_uid else "Wallet"
     utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     text = (
         f"{e('trophy')} <b>LIVE PAYOUT SENT</b> {e('success')}\n\n"
         f"<blockquote>"
         f"{e('user')} <b>User:</b> {masked_name} (<code>{masked_uid}</code>)\n"
-        f"{e('money_bag')} <b>Amount:</b> <code>${amount:.4f} USDT</code>\n"
-        f"{e('bsc')} <b>Network:</b> <b>USDT (BEP-20)</b>\n"
-        f"{e('withdraw')} <b>Wallet:</b> <code>{short_wallet}</code>\n"
+        f"{e('money_bag')} <b>Net Paid:</b> <code>${amount:.4f} USDT</code>\n"
+        f"{e('bsc')} <b>Method:</b> <b>{method_label}</b>\n"
+        f"{e('withdraw')} <b>{dest_label}:</b> <code>{short_dest}</code>\n"
         f"{e('verified')} <b>Status:</b> <b>Paid Successfully</b>\n"
         f"{e('clock')} <b>Time:</b> <code>{utc_now}</code>"
         f"</blockquote>"
     )
 
     rows = []
-    if tx_hash:
+    if not is_uid and tx_hash:
         rows.append(
             [
                 btn(
@@ -386,6 +391,7 @@ async def post_payout_proof(
     wallet: str,
     tx_hash: Optional[str] = None,
     user_row: Optional[dict[str, Any]] = None,
+    payment_method: str = "bep20",
 ) -> bool:
     settings = await db.get_all_settings()
     if settings.get("payout_channel_enabled", "true").lower() != "true":
@@ -405,6 +411,7 @@ async def post_payout_proof(
             wallet=wallet,
             tx_hash=tx_hash,
             bot_username=me.username or "",
+            payment_method=payment_method,
         )
         await bot.send_message(
             chat_id=parse_chat_id(channel),

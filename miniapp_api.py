@@ -25,6 +25,12 @@ from handlers_user import (
     get_unjoined_channels,
     send_admin_payout_ticket,
 )
+from payments_service import (
+    calculate_payout_breakdown,
+    get_payment_methods_config,
+    normalize_payment_method,
+    validate_destination,
+)
 from realtime import (
     GLOBAL_CHANNEL,
     get_realtime_redis,
@@ -152,6 +158,7 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
         "balance": float(Decimal(user["balance"])),
         "total_earned": float(Decimal(user["total_earned"])),
         "wallet_bep20": user.get("wallet_bep20"),
+        "binance_uid": user.get("binance_uid"),
         "tasks_completed_count": int(user.get("tasks_completed_count", 0)),
         "warnings_count": int(user.get("warnings_count", 0)),
         "force_join_passed": bool(user.get("force_join_passed", False)),
@@ -216,10 +223,18 @@ def _serialize_monitored_task(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _serialize_withdrawal(w: dict[str, Any]) -> dict[str, Any]:
+    gross = Decimal(w["amount"])
+    fee = Decimal(w.get("fee_amount") or 0)
+    net = Decimal(w["net_amount"]) if w.get("net_amount") is not None else (gross - fee)
+    dest = w.get("wallet_bep20") or ""
     return {
         "id": int(w["id"]),
-        "amount": float(Decimal(w["amount"])),
-        "wallet_bep20": w["wallet_bep20"],
+        "payment_method": (w.get("payment_method") or "bep20").lower(),
+        "amount": float(gross),
+        "fee_amount": float(fee),
+        "net_amount": float(net),
+        "wallet_address": dest,
+        "wallet_bep20": dest,
         "status": w["status"],
         "tx_hash": w.get("tx_hash"),
         "created_at": _iso_utc(w.get("created_at")),
@@ -252,11 +267,14 @@ class AuthRequest(BaseModel):
 
 
 class WalletRequest(BaseModel):
-    wallet_bep20: str
+    method: Optional[str] = "bep20"
+    address: Optional[str] = None
+    wallet_bep20: Optional[str] = None
 
 
 class WithdrawRequest(BaseModel):
     amount: float | str
+    method: Optional[str] = "bep20"
 
 
 class PreferencesRequest(BaseModel):
@@ -320,6 +338,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "task_channel_url": task_ch_url,
             "payout_channel_url": payout_ch_url,
             "bot_username": bot_username,
+            "payment_methods": get_payment_methods_config(settings),
         }
 
     async def _check_force_join(user_id: int) -> dict[str, Any]:
@@ -523,6 +542,8 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "balance": float(Decimal(user["balance"])),
             "warnings": int(user.get("warnings_count", 0)),
             "wallet_bep20": user.get("wallet_bep20"),
+            "binance_uid": user.get("binance_uid"),
+            "payment_methods": public_settings.get("payment_methods"),
             "x_account": x_account,
             "tiktok_account": tiktok_account,
             "tt_tasks_enabled": bool(public_settings.get("tt_tasks_enabled", True)),
@@ -854,14 +875,31 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         body: WalletRequest,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        address = body.wallet_bep20.strip()
-        if not BEP20_ADDRESS_RE.match(address):
+        # Backward compatibility: accept { wallet_bep20 } OR { method, address }
+        if body.address is not None:
+            method = normalize_payment_method(body.method or "bep20")
+            destination = body.address.strip()
+        elif body.wallet_bep20 is not None:
+            method = "bep20"
+            destination = body.wallet_bep20.strip()
+        else:
             raise HTTPException(
                 status_code=400,
-                detail="Invalid BEP-20 address. Must start with 0x followed by 40 hex characters.",
+                detail="Please provide a valid payout destination.",
             )
-        await db.set_user_wallet(int(user["user_id"]), address)
-        return {"ok": True, "wallet_bep20": address}
+
+        valid, err_msg = validate_destination(method, destination)
+        if not valid:
+            raise HTTPException(status_code=400, detail=err_msg)
+
+        await db.set_user_payout_destination(int(user["user_id"]), method, destination)
+        return {
+            "ok": True,
+            "method": method,
+            "address": destination,
+            "wallet_bep20": destination if method == "bep20" else user.get("wallet_bep20"),
+            "binance_uid": destination if method == "binance_uid" else user.get("binance_uid"),
+        }
 
     # --------------------------------------------------------------
     # GET /api/app/withdrawals
@@ -871,15 +909,18 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
-        withdrawals, min_withdraw_raw = await asyncio.gather(
+        withdrawals, all_settings = await asyncio.gather(
             db.get_user_withdrawals(user_id, limit=50),
-            db.get_setting("min_withdraw", "1.00"),
+            db.get_all_settings(),
         )
+        pm_config = get_payment_methods_config(all_settings)
         return {
             "withdrawals": [_serialize_withdrawal(w) for w in withdrawals],
-            "min_withdraw": float(Decimal(min_withdraw_raw)),
+            "min_withdraw": float(Decimal(all_settings.get("min_withdraw", "1.00"))),
             "balance": float(Decimal(user["balance"])),
             "wallet_bep20": user.get("wallet_bep20"),
+            "binance_uid": user.get("binance_uid"),
+            "payment_methods": pm_config,
         }
 
     # --------------------------------------------------------------
@@ -909,15 +950,33 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     detail="You must remain joined in all required channels to withdraw.",
                 )
 
-            # 2. Wallet validation
-            wallet = (user.get("wallet_bep20") or "").strip()
-            if not wallet or not BEP20_ADDRESS_RE.match(wallet):
+            # 2. Method & destination validation
+            method = normalize_payment_method(body.method or "bep20")
+            all_settings = await db.get_all_settings()
+            pm_config = get_payment_methods_config(all_settings)
+            if method not in pm_config:
+                raise HTTPException(status_code=400, detail="Unsupported payment method.")
+            if not pm_config[method]["enabled"]:
                 raise HTTPException(
                     status_code=400,
-                    detail="Please save a valid BEP-20 wallet address first.",
+                    detail=f"{pm_config[method]['label']} withdrawals are currently disabled.",
                 )
 
-            # 3. Amount validation
+            destination = (
+                (user.get("binance_uid") or "").strip()
+                if method == "binance_uid"
+                else (user.get("wallet_bep20") or "").strip()
+            )
+            valid_dest, dest_err = validate_destination(method, destination)
+            if not valid_dest:
+                missing_hint = (
+                    "Please save a valid Binance UID first."
+                    if method == "binance_uid"
+                    else "Please save a valid BEP-20 wallet address first."
+                )
+                raise HTTPException(status_code=400, detail=missing_hint if not destination else dest_err)
+
+            # 3. Amount & fee breakdown validation
             try:
                 amount = Decimal(str(body.amount).strip())
             except InvalidOperation:
@@ -926,24 +985,26 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             if not amount.is_finite() or amount <= 0:
                 raise HTTPException(status_code=400, detail="Withdrawal amount must be positive.")
 
-            min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+            try:
+                breakdown = calculate_payout_breakdown(method, amount, all_settings)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+
             balance = Decimal(user["balance"])
-            if amount < min_withdraw:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Minimum withdrawal is ${min_withdraw:.2f} USDT.",
-                )
-            if amount > balance:
+            if breakdown["gross_amount"] > balance:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Insufficient balance. Available: ${balance:.4f} USDT.",
                 )
 
-            # 4. Atomic deduction + pending withdrawal insert
+            # 4. Atomic deduction of full gross amount + pending withdrawal insert
             wd = await db.create_withdrawal_atomic(
                 user_id=user_id,
-                amount=amount,
-                wallet_bep20=wallet,
+                amount=breakdown["gross_amount"],
+                wallet_bep20=destination,
+                payment_method=method,
+                fee_amount=breakdown["fee_amount"],
+                net_amount=breakdown["net_amount"],
             )
             if not wd:
                 raise HTTPException(
@@ -951,7 +1012,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     detail="Insufficient balance or account restricted.",
                 )
 
-            # 5. Dispatch exact same Admin Payout Ticket to all ADMIN_IDS
+            # 5. Dispatch upgraded Admin Payout Ticket to all ADMIN_IDS
             await send_admin_payout_ticket(bot, wd)
 
             # 6. Publish real-time balance update
@@ -961,7 +1022,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 {
                     "balance": float(wd["new_balance"]),
                     "reason": "withdrawal_pending",
-                    "amount": float(-amount),
+                    "amount": float(-breakdown["gross_amount"]),
                 },
             )
 

@@ -97,10 +97,14 @@ export const api = {
     return request(`/tasks/${taskId}/verify`, { method: "POST" });
   },
 
-  saveWallet(wallet_bep20) {
+  saveWallet(methodOrAddress, maybeAddress) {
+    const body =
+      maybeAddress !== undefined
+        ? { method: methodOrAddress, address: maybeAddress }
+        : { method: "bep20", address: methodOrAddress, wallet_bep20: methodOrAddress };
     return request("/wallet", {
       method: "POST",
-      body: JSON.stringify({ wallet_bep20 }),
+      body: JSON.stringify(body),
     });
   },
 
@@ -108,10 +112,17 @@ export const api = {
     return request("/withdrawals", { method: "GET" });
   },
 
-  createWithdrawal(amount) {
+  requestWithdrawal(amount, method = "bep20") {
     return request("/withdrawals", {
       method: "POST",
-      body: JSON.stringify({ amount }),
+      body: JSON.stringify({ amount, method }),
+    });
+  },
+
+  createWithdrawal(amount, method = "bep20") {
+    return request("/withdrawals", {
+      method: "POST",
+      body: JSON.stringify({ amount, method }),
     });
   },
 

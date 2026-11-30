@@ -25,57 +25,138 @@ import {
   openExternalLink,
   setupBackButton,
 } from "../lib/tg";
-import { formatShortDate, formatUsdt } from "../lib/time";
+import { formatShortDate } from "../lib/time";
+import { BinanceLogo, Bep20Logo } from "../components/BrandIcons";
 import { RollingNumber } from "../components/RollingNumber";
 
 const BEP20_RE = /^0x[a-fA-F0-9]{40}$/;
+const BINANCE_UID_RE = /^\d{6,15}$/;
+
+const DEFAULT_PAYMENT_METHODS = {
+  binance_uid: {
+    method: "binance_uid",
+    enabled: true,
+    min_withdraw: 0.5,
+    fee_type: "fixed",
+    fee_value: 0,
+    label: "Binance Pay (UID)",
+    network_badge: "Binance UID",
+  },
+  bep20: {
+    method: "bep20",
+    enabled: true,
+    min_withdraw: 1.0,
+    fee_type: "fixed",
+    fee_value: 0.3,
+    label: "USDT (BEP-20)",
+    network_badge: "BEP-20",
+  },
+};
+
+function safeFixed(val, decimals = 4) {
+  const n = Number(val || 0);
+  return Number.isFinite(n) ? n.toFixed(decimals) : (0).toFixed(decimals);
+}
 
 function shortWallet(addr) {
   if (!addr || addr.length <= 12) return addr || "";
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
 }
 
+function formatMethodFeePill(cfg) {
+  const fv = Number(cfg?.fee_value || 0);
+  if (fv <= 0) return "0 FEE";
+  if (String(cfg?.fee_type || "fixed").toLowerCase() === "percent") {
+    return `Fee: ${safeFixed(fv, 1)}%`;
+  }
+  return `Fee: $${safeFixed(fv, 2)}`;
+}
+
+function computeFee(gross, cfg) {
+  if (!Number.isFinite(gross) || gross <= 0 || !cfg) return 0;
+  const fv = Number(cfg.fee_value || 0);
+  if (fv <= 0) return 0;
+  if (String(cfg.fee_type || "fixed").toLowerCase() === "percent") {
+    return Number(((gross * fv) / 100).toFixed(4));
+  }
+  return Number(fv.toFixed(4));
+}
+
 export function PayoutPage({
   user,
   settings,
+  paymentMethods = null,
   withdrawals = [],
   onWalletUpdated,
   onWithdrawalCreated,
   onToast,
   animationsEnabled = true,
 }) {
-  const savedWallet = user?.wallet_bep20 || "";
-  const [walletInput, setWalletInput] = useState(savedWallet);
-  const [editingWallet, setEditingWallet] = useState(!savedWallet);
-  const [savingWallet, setSavingWallet] = useState(false);
-  const [copiedWallet, setCopiedWallet] = useState(false);
+  const pmConfig = useMemo(() => {
+    const src = paymentMethods || settings?.payment_methods || DEFAULT_PAYMENT_METHODS;
+    return {
+      binance_uid: { ...DEFAULT_PAYMENT_METHODS.binance_uid, ...(src?.binance_uid || {}) },
+      bep20: { ...DEFAULT_PAYMENT_METHODS.bep20, ...(src?.bep20 || {}) },
+    };
+  }, [paymentMethods, settings]);
+
+  const enabledMethods = useMemo(() => {
+    const list = [];
+    if (pmConfig.binance_uid.enabled) list.push("binance_uid");
+    if (pmConfig.bep20.enabled) list.push("bep20");
+    return list;
+  }, [pmConfig]);
+
+  const [selectedMethod, setSelectedMethod] = useState(() =>
+    pmConfig.binance_uid.enabled ? "binance_uid" : "bep20"
+  );
+
+  // Auto-switch if currently selected method becomes disabled
+  useEffect(() => {
+    if (enabledMethods.length > 0 && !enabledMethods.includes(selectedMethod)) {
+      setSelectedMethod(enabledMethods[0]);
+    }
+  }, [enabledMethods, selectedMethod]);
+
+  const activeCfg = pmConfig[selectedMethod] || pmConfig.bep20;
+  const isUid = selectedMethod === "binance_uid";
+
+  const savedDestination = isUid
+    ? user?.binance_uid || ""
+    : user?.wallet_bep20 || "";
+
+  const [destInput, setDestInput] = useState(savedDestination);
+  const [editingDest, setEditingDest] = useState(!savedDestination);
+  const [savingDest, setSavingDest] = useState(false);
+  const [copiedDest, setCopiedDest] = useState(false);
+  const [copiedRefId, setCopiedRefId] = useState(null);
 
   const [amountInput, setAmountInput] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submittingWd, setSubmittingWd] = useState(false);
 
+  // Sync destination input when switching payment method or after saving
   useEffect(() => {
-    if (savedWallet) {
-      setWalletInput(savedWallet);
-    }
-  }, [savedWallet]);
+    setDestInput(savedDestination);
+    setEditingDest(!savedDestination);
+  }, [selectedMethod, savedDestination]);
 
-  // Telegram BackButton closes confirmation drawer or wallet edit form
+  // Telegram BackButton closes confirmation drawer or destination edit form
   useEffect(() => {
     if (confirmOpen) {
       return setupBackButton(true, () => setConfirmOpen(false));
     }
-    if (editingWallet && savedWallet) {
+    if (editingDest && savedDestination) {
       return setupBackButton(true, () => {
-        setWalletInput(savedWallet);
-        setEditingWallet(false);
+        setDestInput(savedDestination);
+        setEditingDest(false);
       });
     }
     return undefined;
-  }, [confirmOpen, editingWallet, savedWallet]);
+  }, [confirmOpen, editingDest, savedDestination]);
 
   const balance = Number(user?.balance || 0);
-  const minWithdraw = Number(settings?.min_withdraw || 1.0);
+  const minWithdraw = Number(activeCfg?.min_withdraw || (isUid ? 0.5 : 1.0));
 
   const pendingTotal = useMemo(
     () =>
@@ -85,147 +166,189 @@ export function PayoutPage({
     [withdrawals]
   );
 
-  const trimmedWallet = walletInput.trim();
-  const isWalletValid = BEP20_RE.test(trimmedWallet);
-  const showWalletValidation = trimmedWallet.length > 0;
+  const trimmedDest = destInput.trim();
+  const isDestValid = isUid
+    ? BINANCE_UID_RE.test(trimmedDest)
+    : BEP20_RE.test(trimmedDest);
+  const showDestValidation = trimmedDest.length > 0;
 
   const numericAmount = Number(amountInput);
+  const hasAmountInput = amountInput.trim().length > 0;
+  const parsedGross =
+    Number.isFinite(numericAmount) && numericAmount > 0 ? numericAmount : 0;
+  const liveFee = computeFee(parsedGross, activeCfg);
+  const liveNet = Math.max(0, Number((parsedGross - liveFee).toFixed(4)));
+
+  let amountError = "";
+  if (hasAmountInput) {
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      amountError = "Enter a valid positive USDT amount.";
+    } else if (numericAmount < minWithdraw) {
+      amountError = `Minimum for ${activeCfg.label} is $${safeFixed(minWithdraw, 2)} USDT.`;
+    } else if (numericAmount > balance) {
+      amountError = `Exceeds available balance ($${safeFixed(balance, 4)} USDT).`;
+    } else if (liveNet <= 0) {
+      amountError = "Amount must be greater than the withdrawal fee.";
+    }
+  }
+
   const isAmountValid =
+    hasAmountInput &&
     Number.isFinite(numericAmount) &&
     numericAmount >= minWithdraw &&
-    numericAmount <= balance;
+    numericAmount <= balance &&
+    liveNet > 0;
 
-  const handleCopyWallet = async () => {
-    if (!savedWallet) return;
-    const ok = await copyToClipboard(savedWallet);
+  const handleCopyDestination = async () => {
+    if (!savedDestination) return;
+    const ok = await copyToClipboard(savedDestination);
     if (ok) {
       haptic("success");
-      setCopiedWallet(true);
+      setCopiedDest(true);
       onToast?.({
         type: "success",
-        title: "Wallet Copied",
-        message: "BEP-20 address copied to clipboard.",
+        title: isUid ? "Binance UID Copied" : "Wallet Copied",
+        message: isUid
+          ? "Binance UID copied to clipboard."
+          : "BEP-20 address copied to clipboard.",
       });
-      setTimeout(() => setCopiedWallet(false), 1800);
+      setTimeout(() => setCopiedDest(false), 1800);
     }
   };
 
-  const handleSaveWallet = async (e) => {
+  const handleCopyRef = async (wdId, refText) => {
+    if (!refText) return;
+    const ok = await copyToClipboard(refText);
+    if (ok) {
+      haptic("success");
+      setCopiedRefId(wdId);
+      onToast?.({
+        type: "success",
+        title: "Reference Copied",
+        message: `Transfer reference copied to clipboard.`,
+      });
+      setTimeout(() => setCopiedRefId(null), 1800);
+    }
+  };
+
+  const handleSaveDestination = async (e) => {
     e.preventDefault();
-    if (!isWalletValid) {
+    if (!isDestValid) {
       haptic("error");
       onToast?.({
         type: "error",
-        title: "Invalid BEP-20 Address",
-        message: "Address must start with 0x followed by 40 hex characters.",
+        title: isUid ? "Invalid Binance UID" : "Invalid BEP-20 Address",
+        message: isUid
+          ? "Binance UID must be 6 to 15 numeric digits."
+          : "Address must start with 0x followed by 40 hex characters.",
       });
       return;
     }
 
-    setSavingWallet(true);
-    haptic("medium");
+    setSavingDest(true);
     try {
-      const res = await api.saveWallet(trimmedWallet);
-      if (res?.ok) {
-        haptic("success");
-        onWalletUpdated?.(res.wallet_bep20);
-        setEditingWallet(false);
-        onToast?.({
-          type: "success",
-          title: "BEP-20 Wallet Connected",
-          message: `${shortWallet(res.wallet_bep20)} saved for payouts.`,
-        });
-      }
+      const res = await api.saveWallet(selectedMethod, trimmedDest);
+      haptic("success");
+      onWalletUpdated?.({
+        method: selectedMethod,
+        address: trimmedDest,
+        wallet_bep20: res?.wallet_bep20,
+        binance_uid: res?.binance_uid,
+      });
+      setEditingDest(false);
+      onToast?.({
+        type: "success",
+        title: isUid ? "Binance UID Saved" : "BEP-20 Wallet Saved",
+        message: isUid
+          ? "Your Binance Pay UID is ready for 0-fee payouts."
+          : "Your BEP-20 payout address is ready.",
+      });
     } catch (err) {
       haptic("error");
       onToast?.({
         type: "error",
-        title: "Could Not Save Wallet",
-        message: err?.message || "Please check the address and retry.",
+        title: "Save Failed",
+        message: err?.message || "Could not save payout destination.",
       });
     } finally {
-      setSavingWallet(false);
+      setSavingDest(false);
     }
   };
 
-  const handleQuickFill = (pct) => {
+  const handleQuickFill = (ratio) => {
     haptic("selection");
-    const val = pct === 1 ? balance : Math.floor(balance * pct * 10000) / 10000;
+    if (balance <= 0) {
+      setAmountInput("");
+      return;
+    }
+    const val = ratio >= 1 ? balance : Math.floor(balance * ratio * 10000) / 10000;
     setAmountInput(val > 0 ? val.toFixed(4) : "");
   };
 
   const handleOpenConfirm = (e) => {
     e.preventDefault();
-    if (!savedWallet) {
-      haptic("warning");
-      setEditingWallet(true);
+    if (enabledMethods.length === 0) {
+      haptic("error");
+      return;
+    }
+    if (!savedDestination) {
+      haptic("error");
+      setEditingDest(true);
       onToast?.({
         type: "warning",
-        title: "Set Wallet First",
-        message: "Connect your USDT (BEP-20) address before requesting a payout.",
+        title: isUid ? "Binance UID Required" : "Wallet Required",
+        message: isUid
+          ? "Please save your Binance UID first."
+          : "Please save your BEP-20 wallet address first.",
       });
       return;
     }
-    if (!Number.isFinite(numericAmount) || numericAmount < minWithdraw) {
+    if (!isAmountValid) {
       haptic("error");
       onToast?.({
         type: "error",
-        title: "Below Minimum",
-        message: `Minimum withdrawal is $${formatUsdt(minWithdraw, 2)} USDT.`,
+        title: "Invalid Amount",
+        message: amountError || `Enter an amount between $${safeFixed(minWithdraw, 2)} and $${safeFixed(balance, 4)}.`,
       });
       return;
     }
-    if (numericAmount > balance) {
-      haptic("error");
-      onToast?.({
-        type: "error",
-        title: "Insufficient Balance",
-        message: `Available balance is $${formatUsdt(balance, 4)} USDT.`,
-      });
-      return;
-    }
-
-    haptic("light");
+    haptic("medium");
     setConfirmOpen(true);
   };
 
-  const handleConfirmWithdraw = async () => {
+  const handleConfirmWithdrawal = async () => {
     if (submittingWd) return;
     setSubmittingWd(true);
-    haptic("medium");
-
     try {
-      const res = await api.createWithdrawal(amountInput);
-      if (res?.ok) {
-        haptic("success");
-        if (animationsEnabled) {
-          try {
-            confetti({
-              particleCount: 55,
-              spread: 65,
-              origin: { y: 0.7 },
-              colors: ["#34D399", "#26A17B", "#F3BA2F"],
-              disableForReducedMotion: true,
-            });
-          } catch (_) {
-            // Ignore canvas errors
-          }
+      const res = await api.requestWithdrawal(numericAmount, selectedMethod);
+      haptic("success");
+      if (animationsEnabled) {
+        try {
+          confetti({
+            particleCount: 55,
+            spread: 65,
+            origin: { y: 0.72 },
+            colors: ["#26A17B", "#34D399", "#F3BA2F", "#FFFFFF"],
+            disableForReducedMotion: true,
+          });
+        } catch (_) {
+          // Ignore confetti failure
         }
-        setConfirmOpen(false);
-        setAmountInput("");
-        onWithdrawalCreated?.(res);
-        onToast?.({
-          type: "success",
-          title: `Payout Ticket #${res.withdrawal.id} Submitted!`,
-          message: `$${formatUsdt(res.withdrawal.amount, 4)} USDT is pending admin approval.`,
-        });
       }
+      setConfirmOpen(false);
+      setAmountInput("");
+      onWithdrawalCreated?.(res);
+      onToast?.({
+        type: "success",
+        title: "Withdrawal Submitted!",
+        message: `$${safeFixed(liveNet, 4)} USDT (${activeCfg.network_badge}) queued for approval.`,
+      });
     } catch (err) {
       haptic("error");
       onToast?.({
         type: "error",
         title: "Withdrawal Failed",
-        message: err?.message || "Could not submit payout request.",
+        message: err?.message || "Could not submit withdrawal.",
       });
     } finally {
       setSubmittingWd(false);
@@ -234,310 +357,515 @@ export function PayoutPage({
 
   return (
     <div className="space-y-4">
-      {/* 1. USDT (BEP-20) Summary Header */}
-      <motion.section
-        initial={animationsEnabled ? { opacity: 0, y: 8 } : false}
-        animate={{ opacity: 1, y: 0 }}
-        className="tm-card-glow p-5 relative overflow-hidden"
-      >
-        <div className="pointer-events-none absolute -top-10 -right-10 w-32 h-32 rounded-full bg-gold/10 blur-2xl" />
-
-        <div className="flex items-center justify-between gap-2 mb-1">
-          <span className="text-xs font-semibold uppercase tracking-wider text-emerald-200/75">
-            Available Balance
-          </span>
-          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-gold/15 border border-gold/30 text-[10px] font-bold text-gold">
-            <Sparkles className="w-3 h-3" />
-            <span>BEP-20 • 0 Fee</span>
-          </span>
-        </div>
-
-        <div className="flex items-baseline gap-2">
-          <RollingNumber
-            value={balance}
-            decimals={4}
-            prefix="$"
-            animate={animationsEnabled}
-            className="text-3xl font-extrabold text-white"
-          />
-          <span className="text-sm font-bold text-mint">USDT</span>
-        </div>
-
-        <div className="mt-4 grid grid-cols-2 gap-2.5">
-          <div className="p-2.5 rounded-xl bg-[#0B1215]/75 border border-white/10">
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-400">
-              <Lock className="w-3 h-3 text-gold" />
-              <span>Locked / Pending</span>
-            </div>
-            <p className="mt-1 font-mono text-xs font-bold text-gold">
-              ${formatUsdt(pendingTotal, 4)} USDT
+      {/* 1. Balance Overview Card */}
+      <section className="tm-card-glow p-5 relative overflow-hidden">
+        <div className="pointer-events-none absolute -top-10 -right-10 w-32 h-32 rounded-full bg-mint/15 blur-2xl" />
+        <div className="relative z-10 flex items-center justify-between gap-2">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-200/75">
+              Withdrawable Balance
             </p>
-          </div>
-
-          <div className="p-2.5 rounded-xl bg-[#0B1215]/75 border border-white/10">
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-400">
-              <Wallet className="w-3 h-3 text-mint" />
-              <span>Min Withdrawal</span>
-            </div>
-            <p className="mt-1 font-mono text-xs font-bold text-emerald-200">
-              ${formatUsdt(minWithdraw, 2)} USDT
-            </p>
-          </div>
-        </div>
-      </motion.section>
-
-      {/* 2. BEP-20 Wallet Address Card */}
-      <section className="tm-card p-4">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-mint" />
-            <h2 className="text-sm font-bold text-white">
-              BEP-20 Wallet Address
-            </h2>
-          </div>
-          {savedWallet && !editingWallet && (
-            <button
-              type="button"
-              onClick={() => {
-                haptic("light");
-                setEditingWallet(true);
-              }}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-mint hover:text-emerald-300"
-            >
-              <Edit3 className="w-3.5 h-3.5" />
-              <span>Edit</span>
-            </button>
-          )}
-        </div>
-
-        {!editingWallet && savedWallet ? (
-          <div className="p-3 rounded-xl bg-[#0B1215]/85 border border-emerald-400/20 flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                Connected BSC Address
-              </p>
-              <code className="text-sm font-mono font-bold text-emerald-200">
-                {shortWallet(savedWallet)}
-              </code>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleCopyWallet}
-              className="px-3 py-1.5 rounded-xl bg-emeraldBrand/15 border border-emerald-400/25 text-xs font-bold text-mint flex items-center gap-1.5 active:scale-95 transition-transform shrink-0"
-            >
-              {copiedWallet ? (
-                <>
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span>Copy</span>
-                </>
-              )}
-            </button>
-          </div>
-        ) : (
-          <form onSubmit={handleSaveWallet} className="space-y-2.5">
-            <div className="relative">
-              <input
-                type="text"
-                value={walletInput}
-                onChange={(e) => setWalletInput(e.target.value)}
-                placeholder="0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-                className={`w-full pl-3.5 pr-10 py-3 rounded-xl bg-[#0B1215] border focus:outline-none text-xs font-mono text-white placeholder:text-slate-500 transition-colors ${
-                  !showWalletValidation
-                    ? "border-emerald-400/25 focus:border-mint"
-                    : isWalletValid
-                    ? "border-mint/70"
-                    : "border-red-500/70"
-                }`}
+            <div className="mt-1 flex items-baseline gap-2">
+              <RollingNumber
+                value={balance}
+                decimals={4}
+                prefix="$"
+                animate={animationsEnabled}
+                className="text-3xl font-extrabold text-white"
               />
-              {showWalletValidation && (
-                <div className="absolute right-3 top-1/2 -translate-y-1/2">
-                  {isWalletValid ? (
-                    <CheckCircle2 className="w-4 h-4 text-mint" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-red-400" />
-                  )}
-                </div>
-              )}
+              <span className="text-xs font-bold text-mint">USDT</span>
+            </div>
+          </div>
+
+          <div className="text-right">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              In Pending
+            </p>
+            <p className="font-mono text-sm font-extrabold text-gold mt-0.5">
+              ${safeFixed(pendingTotal, 4)}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Multi-Payment Method Selector */}
+      {enabledMethods.length === 0 ? (
+        <section className="tm-card p-5 text-center space-y-2 border-gold/30">
+          <Lock className="w-7 h-7 text-gold mx-auto" />
+          <h3 className="text-sm font-bold text-white">Withdrawals Temporarily Paused</h3>
+          <p className="text-xs text-slate-400">
+            All payout methods are currently paused by admin. Please check back shortly.
+          </p>
+        </section>
+      ) : (
+        <>
+          <section className="space-y-2">
+            <div className="flex items-center justify-between px-0.5">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                Select Payout Method
+              </h2>
+              <span className="text-[10px] font-semibold text-mint">
+                {enabledMethods.length === 2 ? "2 Methods Active" : "1 Method Active"}
+              </span>
             </div>
 
-            {showWalletValidation && !isWalletValid && (
-              <p className="text-[11px] text-red-400 flex items-center gap-1">
-                <span>
-                  Must start with <code>0x</code> followed by 40 hex characters (0-9, a-f).
-                </span>
-              </p>
-            )}
+            <div
+              className={`grid gap-2.5 ${
+                enabledMethods.length === 2 ? "grid-cols-2" : "grid-cols-1"
+              }`}
+            >
+              {pmConfig.binance_uid.enabled && (() => {
+                const active = selectedMethod === "binance_uid";
+                const feeZero = Number(pmConfig.binance_uid.fee_value || 0) <= 0;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!active) {
+                        haptic("light");
+                        setSelectedMethod("binance_uid");
+                      }
+                    }}
+                    className={`p-3.5 rounded-2xl text-left transition-all active:scale-[0.98] relative overflow-hidden border ${
+                      active
+                        ? "bg-gradient-to-br from-[#162825] to-[#111C21] border-mint/70 shadow-[0_0_22px_rgba(52,211,153,0.18)]"
+                        : "bg-[#111C21]/90 border-white/10 hover:border-white/20"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 mb-2">
+                      <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-gold/30 flex items-center justify-center shrink-0">
+                        <BinanceLogo className="w-5 h-5" />
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-wide ${
+                          feeZero
+                            ? "bg-mint/20 border border-mint/45 text-mint"
+                            : "bg-gold/15 border border-gold/35 text-gold"
+                        }`}
+                      >
+                        {formatMethodFeePill(pmConfig.binance_uid)}
+                      </span>
+                    </div>
+                    <p className="text-xs font-extrabold text-white truncate">
+                      Binance UID
+                    </p>
+                    <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+                      Instant &bull; Min ${safeFixed(pmConfig.binance_uid.min_withdraw, 2)}
+                    </p>
+                  </button>
+                );
+              })()}
 
-            <div className="flex gap-2">
-              {savedWallet && (
+              {pmConfig.bep20.enabled && (() => {
+                const active = selectedMethod === "bep20";
+                const feeZero = Number(pmConfig.bep20.fee_value || 0) <= 0;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!active) {
+                        haptic("light");
+                        setSelectedMethod("bep20");
+                      }
+                    }}
+                    className={`p-3.5 rounded-2xl text-left transition-all active:scale-[0.98] relative overflow-hidden border ${
+                      active
+                        ? "bg-gradient-to-br from-[#1B251F] to-[#111C21] border-gold/70 shadow-[0_0_22px_rgba(243,186,47,0.18)]"
+                        : "bg-[#111C21]/90 border-white/10 hover:border-white/20"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 mb-2">
+                      <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-emeraldBrand/40 flex items-center justify-center shrink-0">
+                        <Bep20Logo className="w-5 h-5" />
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-wide ${
+                          feeZero
+                            ? "bg-mint/20 border border-mint/45 text-mint"
+                            : "bg-gold/15 border border-gold/35 text-gold"
+                        }`}
+                      >
+                        {formatMethodFeePill(pmConfig.bep20)}
+                      </span>
+                    </div>
+                    <p className="text-xs font-extrabold text-white truncate">
+                      USDT (BEP-20)
+                    </p>
+                    <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+                      BSC Network &bull; Min ${safeFixed(pmConfig.bep20.min_withdraw, 2)}
+                    </p>
+                  </button>
+                );
+              })()}
+            </div>
+          </section>
+
+          {/* 3. Dynamic Destination Account Card */}
+          <section className="tm-card p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {isUid ? (
+                  <BinanceLogo className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Bep20Logo className="w-4 h-4 shrink-0" />
+                )}
+                <h3 className="text-sm font-bold text-white">
+                  {isUid ? "Binance Pay UID" : "USDT (BEP-20) Wallet"}
+                </h3>
+              </div>
+
+              {savedDestination && !editingDest && (
                 <button
                   type="button"
                   onClick={() => {
                     haptic("light");
-                    setWalletInput(savedWallet);
-                    setEditingWallet(false);
+                    setDestInput(savedDestination);
+                    setEditingDest(true);
                   }}
-                  className="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-300"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-300 hover:text-white"
                 >
-                  Cancel
+                  <Edit3 className="w-3 h-3" />
+                  <span>Edit</span>
                 </button>
               )}
+            </div>
+
+            {savedDestination && !editingDest ? (
+              <div className="p-3 rounded-2xl bg-[#0B1215]/85 border border-emerald-400/20 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[10px] text-slate-400 font-semibold">
+                    {isUid ? "Saved Binance UID" : "Saved BSC Address"}
+                  </p>
+                  <p className="font-mono text-xs font-bold text-emerald-200 truncate mt-0.5">
+                    {isUid ? `UID: ${savedDestination}` : savedDestination}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyDestination}
+                  className="px-2.5 py-1.5 rounded-xl bg-[#111C21] border border-emerald-400/25 text-xs font-bold text-slate-200 flex items-center gap-1 shrink-0 active:scale-95 transition-transform"
+                >
+                  {copiedDest ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-mint" />
+                      <span className="text-mint">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveDestination} className="space-y-2.5">
+                <div className="relative">
+                  <input
+                    type="text"
+                    inputMode={isUid ? "numeric" : "text"}
+                    value={destInput}
+                    onChange={(e) => setDestInput(e.target.value)}
+                    placeholder={isUid ? "Enter Binance UID (e.g. 284910472)" : "0x... (42-character BEP-20 address)"}
+                    className={`w-full px-3.5 py-3 rounded-xl bg-[#0B1215] border text-xs font-mono text-white placeholder-slate-500 focus:outline-none transition-colors ${
+                      showDestValidation
+                        ? isDestValid
+                          ? "border-mint/60"
+                          : "border-red-500/60"
+                        : "border-white/15 focus:border-mint/50"
+                    }`}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  {showDestValidation ? (
+                    isDestValid ? (
+                      <span className="text-mint flex items-center gap-1 font-semibold">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>{isUid ? "Valid Binance UID" : "Valid BEP-20 address"}</span>
+                      </span>
+                    ) : (
+                      <span className="text-red-400 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        <span>
+                          {isUid
+                            ? "Must be 6–15 numeric digits"
+                            : "Must start with 0x + 40 hex chars"}
+                        </span>
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-slate-400">
+                      {isUid
+                        ? "Find your UID in Binance App → Profile"
+                        : "BSC (BEP-20) USDT wallet address only"}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={savingDest || !isDestValid}
+                    className="flex-1 tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    {savingDest ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Saving...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{isUid ? "Save Binance UID" : "Save BEP-20 Wallet"}</span>
+                      </>
+                    )}
+                  </button>
+                  {savedDestination && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        haptic("light");
+                        setDestInput(savedDestination);
+                        setEditingDest(false);
+                      }}
+                      className="px-3.5 py-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </form>
+            )}
+          </section>
+
+          {/* 4. Withdraw Form with Live Fee Breakdown */}
+          <section className="tm-card p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Wallet className="w-4 h-4 text-mint" />
+                <h3 className="text-sm font-bold text-white">Request Payout</h3>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-400">
+                Min: <span className="font-mono text-gold">${safeFixed(minWithdraw, 2)}</span>
+              </span>
+            </div>
+
+            <form onSubmit={handleOpenConfirm} className="space-y-3">
+              {/* Amount Input */}
+              <div className="relative">
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder={`0.0000 (Min $${safeFixed(minWithdraw, 2)})`}
+                  className={`w-full pl-4 pr-16 py-3.5 rounded-xl bg-[#0B1215] border font-mono text-base font-bold text-white placeholder-slate-600 focus:outline-none transition-colors ${
+                    amountError
+                      ? "border-red-500/60"
+                      : "border-white/15 focus:border-mint/60"
+                  }`}
+                />
+                <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-extrabold text-mint">
+                  USDT
+                </span>
+              </div>
+
+              {/* Quick-fill Chips */}
+              <div className="grid grid-cols-4 gap-1.5">
+                {[
+                  { label: "25%", ratio: 0.25 },
+                  { label: "50%", ratio: 0.5 },
+                  { label: "75%", ratio: 0.75 },
+                  { label: "MAX", ratio: 1 },
+                ].map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => handleQuickFill(chip.ratio)}
+                    className="py-1.5 rounded-xl bg-[#0B1215]/80 border border-emerald-400/15 hover:border-mint/45 text-[11px] font-extrabold text-emerald-200 active:scale-95 transition-all"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Live Fee Breakdown Box */}
+              <div className="p-3.5 rounded-2xl bg-[#0B1215]/85 border border-white/10 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Withdraw Amount:</span>
+                  <span className="font-mono font-bold text-slate-200">
+                    ${safeFixed(parsedGross, 4)} USDT
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">Fee:</span>
+                  {liveFee <= 0 ? (
+                    <span className="font-mono font-extrabold text-mint">
+                      FREE ($0.00)
+                    </span>
+                  ) : (
+                    <span className="font-mono font-bold text-gold">
+                      -${safeFixed(liveFee, 4)} USDT
+                    </span>
+                  )}
+                </div>
+                <div className="pt-2 border-t border-white/10 flex items-center justify-between">
+                  <span className="font-bold text-white">You Will Receive:</span>
+                  <span className="font-mono text-sm font-extrabold text-mint">
+                    ${safeFixed(liveNet, 4)} USDT
+                  </span>
+                </div>
+              </div>
+
+              {amountError && (
+                <div className="flex items-center gap-1.5 text-xs text-red-400 font-medium px-1">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{amountError}</span>
+                </div>
+              )}
+
               <button
                 type="submit"
-                disabled={savingWallet || !isWalletValid}
-                className="flex-1 tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                disabled={!isAmountValid || !savedDestination}
+                className="w-full tm-btn-emerald py-3.5 px-4 text-sm font-extrabold flex items-center justify-center gap-2 disabled:opacity-45"
               >
-                {savingWallet ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
+                <ShieldCheck className="w-4 h-4" />
                 <span>
-                  {savedWallet ? "Update Address" : "Connect / Set BEP-20 Address"}
+                  Withdraw via {activeCfg.network_badge}
                 </span>
               </button>
-            </div>
-          </form>
-        )}
-      </section>
+            </form>
+          </section>
+        </>
+      )}
 
-      {/* 3. Withdraw Request Form */}
-      <section className="tm-card p-4">
-        <div className="flex items-center justify-between gap-2 mb-3">
-          <h2 className="text-sm font-bold text-white">Request Payout</h2>
-          <span className="text-[10px] font-semibold text-gold bg-gold/10 border border-gold/25 px-2 py-0.5 rounded-md">
-            BNB Smart Chain • BEP-20 • 0 Fee
-          </span>
-        </div>
-
-        <form onSubmit={handleOpenConfirm} className="space-y-3">
-          <div className="relative">
-            <input
-              type="number"
-              inputMode="decimal"
-              step="0.0001"
-              min={minWithdraw}
-              value={amountInput}
-              onChange={(e) => setAmountInput(e.target.value)}
-              placeholder={`Enter amount (min $${formatUsdt(minWithdraw, 2)})`}
-              className="w-full pl-3.5 pr-16 py-3 rounded-xl bg-[#0B1215] border border-emerald-400/25 focus:border-mint focus:outline-none text-sm font-mono font-bold text-white placeholder:text-slate-500"
-            />
-            <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-mint">
-              USDT
-            </span>
-          </div>
-
-          {/* Quick-Fill Chips */}
-          <div className="grid grid-cols-4 gap-2">
-            {[
-              { label: "25%", pct: 0.25 },
-              { label: "50%", pct: 0.5 },
-              { label: "75%", pct: 0.75 },
-              { label: "MAX", pct: 1 },
-            ].map((chip) => (
-              <button
-                key={chip.label}
-                type="button"
-                onClick={() => handleQuickFill(chip.pct)}
-                className={`py-1.5 rounded-lg text-xs font-bold border transition-all active:scale-95 ${
-                  chip.label === "MAX"
-                    ? "bg-gold/15 border-gold/35 text-gold"
-                    : "bg-[#0B1215]/85 border-emerald-400/20 text-slate-200 hover:border-mint/40"
-                }`}
-              >
-                {chip.label}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="submit"
-            disabled={!isAmountValid || !savedWallet}
-            className="w-full tm-btn-emerald py-3.5 px-4 text-sm flex items-center justify-center gap-2 disabled:opacity-50"
-          >
-            <Wallet className="w-4 h-4" />
-            <span>Request Payout</span>
-          </button>
-        </form>
-      </section>
-
-      {/* 4. Withdrawal History List */}
-      <section className="tm-card p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-bold text-white">Withdrawal History</h2>
-          <span className="text-[11px] font-mono text-slate-400">
-            {withdrawals.length} total
+      {/* 5. Upgraded Withdrawal History List */}
+      <section className="space-y-2.5">
+        <div className="flex items-center justify-between px-0.5">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+            Withdrawal History
+          </h3>
+          <span className="text-[11px] font-semibold text-slate-500">
+            {withdrawals.length} Total
           </span>
         </div>
 
         {withdrawals.length === 0 ? (
-          <div className="p-5 rounded-xl bg-[#0B1215]/70 border border-white/5 text-center">
-            <Wallet className="w-6 h-6 text-slate-500 mx-auto mb-1.5" />
-            <p className="text-xs text-slate-400">
-              Your BEP-20 payout tickets will appear here in real time.
+          <div className="tm-card p-6 text-center space-y-1.5">
+            <Sparkles className="w-6 h-6 text-slate-500 mx-auto" />
+            <p className="text-xs font-bold text-slate-300">No Withdrawals Yet</p>
+            <p className="text-[11px] text-slate-500">
+              Complete tasks and request your first USDT payout above.
             </p>
           </div>
         ) : (
           <div className="space-y-2.5">
             {withdrawals.map((w) => {
-              const isApproved = w.status === "approved";
-              const isRejected = w.status === "rejected";
+              const method = String(w.payment_method || "bep20").toLowerCase();
+              const isRowUid = method === "binance_uid";
+              const gross = Number(w.amount || 0);
+              const fee = Number(w.fee_amount || 0);
+              const net =
+                w.net_amount !== undefined && w.net_amount !== null
+                  ? Number(w.net_amount)
+                  : Math.max(0, gross - fee);
+              const dest = w.wallet_address || w.wallet_bep20 || "";
+
+              const statusMeta =
+                w.status === "approved"
+                  ? {
+                      label: "Paid",
+                      cls: "bg-emeraldBrand/20 text-mint border-mint/35",
+                      Icon: CheckCircle2,
+                    }
+                  : w.status === "rejected"
+                  ? {
+                      label: "Refunded",
+                      cls: "bg-red-500/15 text-red-300 border-red-500/30",
+                      Icon: XCircle,
+                    }
+                  : {
+                      label: "Pending",
+                      cls: "bg-gold/15 text-gold border-gold/35",
+                      Icon: Clock,
+                    };
+              const StatusIcon = statusMeta.Icon;
+
               return (
-                <div
-                  key={w.id}
-                  className="p-3.5 rounded-2xl bg-[#0B1215]/85 border border-white/10 space-y-2.5"
-                >
+                <div key={w.id} className="tm-card p-3.5 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="font-mono text-sm font-extrabold text-white">
-                        ${formatUsdt(w.amount, 4)}{" "}
-                        <span className="text-[11px] text-mint">USDT</span>
-                      </p>
-                      <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
-                        {shortWallet(w.wallet_bep20)} ·{" "}
-                        <span className="font-sans">
-                          {formatShortDate(w.created_at)}
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0B1215] border border-white/10 text-[10px] font-bold text-slate-200">
+                          {isRowUid ? (
+                            <BinanceLogo className="w-3 h-3" />
+                          ) : (
+                            <Bep20Logo className="w-3 h-3" />
+                          )}
+                          <span>{isRowUid ? "Binance UID" : "BEP-20"}</span>
                         </span>
+
+                        {fee > 0 ? (
+                          <span className="px-1.5 py-0.5 rounded-md bg-gold/10 border border-gold/25 text-[9px] font-bold text-gold">
+                            Fee ${safeFixed(fee, 2)}
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded-md bg-mint/15 border border-mint/30 text-[9px] font-bold text-mint">
+                            0 Fee
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="font-mono text-sm font-extrabold text-white">
+                        ${safeFixed(net, 4)}{" "}
+                        <span className="text-[11px] font-semibold text-emerald-300/80">
+                          net
+                        </span>
+                      </p>
+                      <p className="text-[10px] font-mono text-slate-400 truncate">
+                        {isRowUid ? `UID: ${dest}` : shortWallet(dest)}
+                        {w.created_at ? ` • ${formatShortDate(w.created_at)}` : ""}
                       </p>
                     </div>
 
-                    {isApproved ? (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>Approved / Paid</span>
-                      </span>
-                    ) : isRejected ? (
-                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-500/15 border border-red-500/35 text-[10px] font-bold text-red-300 shrink-0">
-                        <XCircle className="w-3 h-3" />
-                        <span>Rejected / Refunded</span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-gold/15 border border-gold/35 text-[10px] font-bold text-gold shrink-0">
-                        <span className="w-1.5 h-1.5 rounded-full bg-gold animate-pulse" />
-                        <span>Pending</span>
-                      </span>
-                    )}
+                    <span
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-bold shrink-0 ${statusMeta.cls}`}
+                    >
+                      <StatusIcon className="w-3 h-3" />
+                      <span>{statusMeta.label}</span>
+                    </span>
                   </div>
 
-                  {w.tx_hash && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        haptic("light");
-                        openExternalLink(`https://bscscan.com/tx/${w.tx_hash}`);
-                      }}
-                      className="w-full py-2 px-3 rounded-xl bg-emeraldBrand/15 border border-emerald-400/25 hover:border-mint/50 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
-                    >
-                      <span>View on BscScan</span>
-                      <ArrowUpRight className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  {/* TxHash / Binance Order Ref */}
+                  {w.tx_hash &&
+                    (isRowUid ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyRef(w.id, w.tx_hash)}
+                        className="w-full py-2 px-3 rounded-xl bg-[#0B1215]/80 border border-white/10 hover:border-mint/35 text-[11px] font-mono text-emerald-200 flex items-center justify-between gap-2 active:scale-[0.99] transition-all"
+                      >
+                        <span className="truncate">Ref: {w.tx_hash}</span>
+                        {copiedRefId === w.id ? (
+                          <Check className="w-3.5 h-3.5 text-mint shrink-0" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptic("light");
+                          openExternalLink(`https://bscscan.com/tx/${w.tx_hash}`);
+                        }}
+                        className="w-full py-2 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/30 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.99] transition-all"
+                      >
+                        <span>View on BscScan</span>
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </button>
+                    ))}
                 </div>
               );
             })}
@@ -545,28 +873,35 @@ export function PayoutPage({
         )}
       </section>
 
-      {/* Bottom-Sheet Confirmation Drawer */}
+      {/* 6. Confirmation Bottom-Sheet Drawer */}
       <AnimatePresence>
         {confirmOpen && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center"
             onClick={() => !submittingWd && setConfirmOpen(false)}
-            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end justify-center p-3 pb-safe"
           >
             <motion.div
               initial={{ y: "100%" }}
               animate={{ y: 0 }}
               exit={{ y: "100%" }}
-              transition={{ type: "spring", stiffness: 360, damping: 34 }}
+              transition={{ type: "spring", stiffness: 360, damping: 32 }}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md bg-[#111C21] border border-emerald-400/25 rounded-3xl p-5 shadow-2xl"
+              className="w-full max-w-md rounded-t-3xl bg-[#111C21] border-t border-emerald-400/25 p-5 pb-safe space-y-4 shadow-2xl"
             >
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-base font-extrabold text-white">
-                  Confirm Payout Request
-                </h3>
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  {isUid ? (
+                    <BinanceLogo className="w-5 h-5" />
+                  ) : (
+                    <Bep20Logo className="w-5 h-5" />
+                  )}
+                  <h3 className="text-base font-extrabold text-white">
+                    Confirm Withdrawal
+                  </h3>
+                </div>
                 <button
                   type="button"
                   disabled={submittingWd}
@@ -577,39 +912,46 @@ export function PayoutPage({
                 </button>
               </div>
 
-              <div className="space-y-2.5 p-3.5 rounded-2xl bg-[#0B1215]/90 border border-emerald-400/15 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Payout Amount</span>
-                  <span className="font-mono text-sm font-extrabold text-mint">
-                    ${formatUsdt(numericAmount, 4)} USDT
+              <div className="p-4 rounded-2xl bg-[#0B1215]/90 border border-white/10 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Method</span>
+                  <span className="font-bold text-white">{activeCfg.label}</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">
+                    {isUid ? "Binance UID" : "BEP-20 Address"}
+                  </span>
+                  <span className="font-mono font-bold text-emerald-200 truncate max-w-[200px]">
+                    {isUid ? savedDestination : shortWallet(savedDestination)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Network</span>
-                  <span className="font-bold text-gold">
-                    BNB Smart Chain (BEP-20)
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Gross Amount</span>
+                  <span className="font-mono font-bold text-slate-200">
+                    ${safeFixed(parsedGross, 4)} USDT
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Platform Fee</span>
-                  <span className="font-mono font-bold text-emerald-300">
-                    $0.0000 (0 Fee)
-                  </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Fee</span>
+                  {liveFee <= 0 ? (
+                    <span className="font-mono font-extrabold text-mint">
+                      FREE ($0.00)
+                    </span>
+                  ) : (
+                    <span className="font-mono font-bold text-gold">
+                      -${safeFixed(liveFee, 4)} USDT
+                    </span>
+                  )}
                 </div>
-                <div className="pt-2 border-t border-white/10">
-                  <p className="text-slate-400 mb-1">Destination Wallet</p>
-                  <code className="block font-mono text-[11px] text-emerald-200 break-all bg-[#111C21] p-2 rounded-lg border border-white/5">
-                    {savedWallet}
-                  </code>
+                <div className="pt-2.5 border-t border-white/10 flex items-center justify-between gap-2">
+                  <span className="font-bold text-white">Net to Receive</span>
+                  <span className="font-mono text-base font-extrabold text-mint">
+                    ${safeFixed(liveNet, 4)} USDT
+                  </span>
                 </div>
               </div>
 
-              <p className="mt-3 text-[11px] text-slate-400 text-center">
-                Double-check your BEP-20 address. Blockchain transfers cannot be
-                reversed once sent.
-              </p>
-
-              <div className="mt-4 grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   disabled={submittingWd}
@@ -621,17 +963,17 @@ export function PayoutPage({
                 <button
                   type="button"
                   disabled={submittingWd}
-                  onClick={handleConfirmWithdraw}
-                  className="tm-btn-emerald py-3 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  onClick={handleConfirmWithdrawal}
+                  className="tm-btn-emerald py-3 px-4 text-xs font-extrabold flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
                   {submittingWd ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Sending...</span>
+                      <span>Submitting...</span>
                     </>
                   ) : (
                     <>
-                      <CheckCircle2 className="w-4 h-4" />
+                      <Check className="w-4 h-4" />
                       <span>Confirm Payout</span>
                     </>
                   )}

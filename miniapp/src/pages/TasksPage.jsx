@@ -391,7 +391,7 @@ export function TasksPage({
                   : "text-slate-400 border-white/10 bg-[#111C21]/70 hover:text-slate-200"
               }`}
             >
-              {pill.id === "telegram" && <TelegramLogo className="w-3.5 h-3.5" />}
+              {pill.id === "telegram" && <TelegramLogo className="w-4 h-4 shrink-0" />}
               {pill.id === "twitter" && <XBrandIcon className="w-3 h-3" />}
               {pill.id === "tiktok" && <TikTokLogo className="w-3.5 h-3.5" />}
               <span>{pill.label}</span>
@@ -543,8 +543,8 @@ export function TasksPage({
                               <XBrandIcon className="w-5 h-5" />
                             </div>
                           ) : (
-                            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emeraldBrand/25 to-emeraldBrand/5 border border-emerald-400/25 flex items-center justify-center shrink-0">
-                              <Radio className="w-5 h-5 text-mint" />
+                            <div className="w-11 h-11 rounded-2xl bg-[#0B1215]/70 border border-sky-400/25 flex items-center justify-center shrink-0">
+                              <TelegramLogo className="w-9 h-9" />
                             </div>
                           )}
 
@@ -872,24 +872,38 @@ export function TasksPage({
                   return (
                     <div key={item.user_task_id} className="tm-card p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-mint mb-1">
-                            <span className="relative flex h-2 w-2">
-                              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-mint opacity-75" />
-                              <span className="relative inline-flex rounded-full h-2 w-2 bg-mint" />
-                            </span>
-                            {isTikTok && <TikTokLogo className="w-3.5 h-3.5" />}
-                            <span>
-                              {isTikTok
-                                ? "TikTok Hold Active"
-                                : isX
-                                ? "X Hold Active"
-                                : "24/7 Protected"}
-                            </span>
+                        <div className="flex items-center gap-3 min-w-0">
+                          {isTikTok ? (
+                            <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center shrink-0">
+                              <TikTokLogo className="w-8 h-8" />
+                            </div>
+                          ) : isX ? (
+                            <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center text-white shrink-0">
+                              <XBrandIcon className="w-4 h-4" />
+                            </div>
+                          ) : (
+                            <div className="w-10 h-10 rounded-xl bg-[#0B1215]/70 border border-sky-400/25 flex items-center justify-center shrink-0">
+                              <TelegramLogo className="w-9 h-9" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-mint mb-0.5">
+                              <span className="relative flex h-2 w-2">
+                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-mint opacity-75" />
+                                <span className="relative inline-flex rounded-full h-2 w-2 bg-mint" />
+                              </span>
+                              <span>
+                                {isTikTok
+                                  ? "TikTok Hold Active"
+                                  : isX
+                                  ? "X Hold Active"
+                                  : "24/7 Protected"}
+                              </span>
+                            </div>
+                            <h3 className="text-sm font-bold text-white truncate">
+                              {item.title}
+                            </h3>
                           </div>
-                          <h3 className="text-sm font-bold text-white truncate">
-                            {item.title}
-                          </h3>
                         </div>
 
                         <div className="text-right shrink-0">
@@ -955,6 +969,7 @@ export function TasksPage({
                 </div>
               ) : (
                 filteredHistory.map((item) => {
+                  const isX = (item.platform || "telegram").toLowerCase() === "twitter";
                   const isPenalized = item.status === "penalized";
                   return (
                     <div
@@ -964,18 +979,27 @@ export function TasksPage({
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                            isPenalized
-                              ? "bg-red-500/15 border border-red-500/30"
-                              : "bg-emeraldBrand/15 border border-emerald-400/25"
-                          }`}
-                        >
-                          {isPenalized ? (
-                            <XCircle className="w-4 h-4 text-red-400" />
+                        <div className="relative shrink-0">
+                          {isX ? (
+                            <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center text-white">
+                              <XBrandIcon className="w-4 h-4" />
+                            </div>
                           ) : (
-                            <CheckCircle2 className="w-4 h-4 text-mint" />
+                            <div className="w-10 h-10 rounded-xl bg-[#0B1215]/70 border border-sky-400/25 flex items-center justify-center">
+                              <TelegramLogo className="w-9 h-9" />
+                            </div>
                           )}
+                          <span
+                            className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center border border-[#0B1215] ${
+                              isPenalized ? "bg-red-500 text-white" : "bg-mint text-[#05110E]"
+                            }`}
+                          >
+                            {isPenalized ? (
+                              <XCircle className="w-3 h-3" />
+                            ) : (
+                              <CheckCircle2 className="w-3 h-3" />
+                            )}
+                          </span>
                         </div>
                         <div className="min-w-0">
                           <p className="text-xs font-bold text-white truncate">

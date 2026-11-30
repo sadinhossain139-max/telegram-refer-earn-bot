@@ -27,6 +27,12 @@ from channels import (
 from config import config
 from db import Database
 from emojis import btn, e
+from payments_service import (
+    format_fee_summary,
+    format_method_title,
+    get_payment_methods_config,
+    normalize_payment_method,
+)
 from realtime import publish_global_event, publish_user_event
 from rewards_service import (
     create_referral_tier,
@@ -122,6 +128,8 @@ class AdminStates(StatesGroup):
     quest_add_target = State()
     quest_add_reward = State()
     quest_edit_value = State()
+    # Phase P-1: Payment Methods FSM state
+    pm_edit_value = State()
 
 
 # ------------------------------------------------------------------
@@ -280,18 +288,28 @@ async def _finalize_withdrawal_approval(
     if not wd:
         return None
 
-    amount = Decimal(wd["amount"])
+    gross_amount = Decimal(wd["amount"])
+    fee_amount = Decimal(wd.get("fee_amount") or 0)
+    net_amount = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross_amount - fee_amount)
+    method = normalize_payment_method(wd.get("payment_method") or "bep20")
+    is_uid = method == "binance_uid"
+    method_title = format_method_title(method, fee_amount)
+    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
     wallet = escape(wd["wallet_bep20"])
     tx_clean = tx_hash.strip() if tx_hash else None
-    tx_url = f"https://bscscan.com/tx/{tx_clean}" if tx_clean else None
+    tx_url = f"https://bscscan.com/tx/{tx_clean}" if (tx_clean and not is_uid) else None
+    ref_label = "Transfer / Order ID" if is_uid else "TxHash"
 
     # Notify user
     user_lines = [
         f"{e('success')} <b>Withdrawal Approved!</b>\n",
         f"<blockquote>"
-        f"{e('usdt')} <b>Amount:</b> <code>${amount:.4f} USDT (BEP-20)</code>\n"
-        f"{e('withdraw')} <b>Wallet:</b> <code>{wallet}</code>"
-        + (f"\n{e('tx_hash')} <b>TxHash:</b> <code>{escape(tx_clean)}</code>" if tx_clean else "")
+        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
+        f"{e('usdt')} <b>Gross:</b> <code>${gross_amount:.4f}</code> | "
+        f"<b>Fee:</b> <code>${fee_amount:.4f}</code>\n"
+        f"{e('money_bag')} <b>Net Paid:</b> <code>${net_amount:.4f} USDT</code>\n"
+        f"{e('withdraw')} <b>{dest_label}:</b> <code>{wallet}</code>"
+        + (f"\n{e('tx_hash')} <b>{ref_label}:</b> <code>{escape(tx_clean)}</code>" if tx_clean else "")
         + "</blockquote>",
     ]
     user_kb_rows = []
@@ -309,16 +327,17 @@ async def _finalize_withdrawal_approval(
     except Exception as exc:
         logger.debug("Could not notify user %s about approved withdrawal: %s", wd["user_id"], exc)
 
-    # Post rich Live Payout Proof to Payout Channel (Phase 5)
+    # Post rich Live Payout Proof to Payout Channel (Phase 5 + Phase P-1)
     user_row = await db.get_user(wd["user_id"])
     await post_payout_proof(
         bot=bot,
         db=db,
         user_id=wd["user_id"],
-        amount=amount,
+        amount=net_amount,
         wallet=wd["wallet_bep20"],
         tx_hash=tx_clean,
         user_row=user_row,
+        payment_method=method,
     )
 
     # Publish real-time updates for Mini App clients (best-effort)
@@ -330,6 +349,8 @@ async def _finalize_withdrawal_approval(
             {
                 "id": wd["id"],
                 "status": "approved",
+                "payment_method": method,
+                "net_amount": float(net_amount),
                 "tx_hash": tx_clean,
                 "balance": current_bal,
             },
@@ -349,8 +370,9 @@ async def _finalize_withdrawal_approval(
             "new_payout",
             {
                 "masked_user": masked_user,
-                "amount": float(amount),
-                "tx_hash": tx_clean,
+                "amount": float(net_amount),
+                "payment_method": method,
+                "tx_hash": tx_clean if not is_uid else None,
                 "created_at": created_iso,
             },
         )
@@ -377,19 +399,36 @@ async def cb_wd_approve_start(
         await callback.answer("This withdrawal has already been processed.", show_alert=True)
         return
 
+    method = normalize_payment_method(wd.get("payment_method") or "bep20")
+    is_uid = method == "binance_uid"
+    gross_amount = Decimal(wd["amount"])
+    fee_amount = Decimal(wd.get("fee_amount") or 0)
+    net_amount = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross_amount - fee_amount)
+    method_title = format_method_title(method, fee_amount)
+    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
+
     await state.set_state(AdminStates.wd_tx_hash)
-    await state.update_data(wd_id=wd_id)
+    await state.update_data(wd_id=wd_id, wd_method=method)
+    prompt_line = (
+        "Paste an optional <b>Binance Transfer / Order ID</b> below, or tap <b>1-Tap Instant Approve</b>:"
+        if is_uid
+        else "Paste the <b>BscScan TxHash</b> below, or approve without a TxHash:"
+    )
+    instant_btn_label = "1-Tap Instant Approve" if is_uid else "Approve Without TxHash"
     text = (
         f"{e('tx_hash')} <b>Approve Withdrawal #{wd_id}</b>\n\n"
         f"<blockquote>"
-        f"{e('usdt')} <b>Amount:</b> <code>${Decimal(wd['amount']):.4f} USDT</code>\n"
-        f"{e('withdraw')} <b>Wallet:</b> <code>{escape(wd['wallet_bep20'])}</code>"
+        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
+        f"{e('usdt')} <b>Gross:</b> <code>${gross_amount:.4f}</code> | "
+        f"<b>Fee:</b> <code>${fee_amount:.4f}</code>\n"
+        f"{e('money_bag')} <b>Net to Send:</b> <code>${net_amount:.4f} USDT</code>\n"
+        f"{e('withdraw')} <b>{dest_label}:</b> <code>{escape(wd['wallet_bep20'])}</code>"
         f"</blockquote>\n\n"
-        "Paste the <b>BscScan TxHash</b> below, or approve without a TxHash:"
+        f"{prompt_line}"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
-            [btn("Approve Without TxHash", callback_data=f"wd_approve_notx:{wd_id}", style="success", emoji_key="success")],
+            [btn(instant_btn_label, callback_data=f"wd_approve_notx:{wd_id}", style="success", emoji_key="success")],
             [btn("Cancel", callback_data="admin:wd:page:0", style="danger", emoji_key="back")],
         ]
     )
@@ -410,10 +449,17 @@ async def cb_wd_approve_notx(
         await callback.answer("Withdrawal already processed.", show_alert=True)
         return
 
+    gross = Decimal(wd["amount"])
+    fee = Decimal(wd.get("fee_amount") or 0)
+    net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
+    method_title = format_method_title(wd.get("payment_method") or "bep20", fee)
     text = (
-        f"{e('success')} <b>Withdrawal #{wd_id} Approved</b> (No TxHash)\n\n"
-        f"<blockquote>Amount: <code>${Decimal(wd['amount']):.4f} USDT</code>\n"
-        f"User <code>{wd['user_id']}</code> has been notified.</blockquote>"
+        f"{e('success')} <b>Withdrawal #{wd_id} Approved!</b>\n\n"
+        f"<blockquote>"
+        f"Method: <b>{escape(method_title)}</b>\n"
+        f"Net Paid: <code>${net:.4f} USDT</code> (Gross: <code>${gross:.4f}</code>)\n"
+        f"User <code>{wd['user_id']}</code> has been notified."
+        f"</blockquote>"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -433,9 +479,10 @@ async def msg_wd_tx_hash(
 ) -> None:
     data = await state.get_data()
     wd_id = data.get("wd_id")
+    wd_method = normalize_payment_method(data.get("wd_method") or "bep20")
     tx_hash = (message.text or "").strip()
     if not tx_hash:
-        await message.answer("Please paste a valid TxHash.", reply_markup=_cancel_kb("admin:wd:page:0"))
+        await message.answer("Please paste a valid reference / TxHash.", reply_markup=_cancel_kb("admin:wd:page:0"))
         return
 
     await state.clear()
@@ -444,20 +491,29 @@ async def msg_wd_tx_hash(
         await message.answer("Withdrawal was already processed.", reply_markup=_cancel_kb("admin:wd:page:0"))
         return
 
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [btn("View on BscScan", url=f"https://bscscan.com/tx/{tx_hash}", style="primary", emoji_key="bsc")],
-            [
-                btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
-                btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-            ],
+    method = normalize_payment_method(wd.get("payment_method") or wd_method)
+    is_uid = method == "binance_uid"
+    gross = Decimal(wd["amount"])
+    fee = Decimal(wd.get("fee_amount") or 0)
+    net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
+    ref_label = "Transfer / Order ID" if is_uid else "TxHash"
+
+    kb_rows = []
+    if not is_uid:
+        kb_rows.append([btn("View on BscScan", url=f"https://bscscan.com/tx/{tx_hash}", style="primary", emoji_key="bsc")])
+    kb_rows.append(
+        [
+            btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
+            btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
         ]
     )
     await message.answer(
         f"{e('success')} <b>Withdrawal #{wd_id} Approved!</b>\n\n"
-        f"<blockquote>Amount: <code>${Decimal(wd['amount']):.4f} USDT</code>\n"
-        f"TxHash: <code>{escape(tx_hash)}</code></blockquote>",
-        reply_markup=markup,
+        f"<blockquote>"
+        f"Net Paid: <code>${net:.4f} USDT</code> (Gross: <code>${gross:.4f}</code>)\n"
+        f"{ref_label}: <code>{escape(tx_hash)}</code>"
+        f"</blockquote>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
         disable_web_page_preview=True,
     )
 
@@ -558,6 +614,14 @@ async def cb_admin_wd_queue(
     idx = (int(raw_page) if raw_page.isdigit() else 0) % len(pending)
     wd = pending[idx]
     uname = f"@{wd['username']}" if wd.get("username") else "N/A"
+    method = normalize_payment_method(wd.get("payment_method") or "bep20")
+    is_uid = method == "binance_uid"
+    gross = Decimal(wd["amount"])
+    fee = Decimal(wd.get("fee_amount") or 0)
+    net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
+    method_title = format_method_title(method, fee)
+    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
+    copy_label = "Copy Binance UID" if is_uid else "Copy BEP-20 Address"
 
     text = (
         f"{e('withdraw')} <b>Pending Withdrawal #{wd['id']}</b>\n\n"
@@ -567,18 +631,31 @@ async def cb_admin_wd_queue(
         f"<b>Balance:</b> <code>${Decimal(wd['balance']):.4f}</code> | "
         f"<b>Earned:</b> <code>${Decimal(wd['total_earned']):.4f}</code>\n"
         f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
-        f"{e('money_bag')} <b>Amount:</b> <code>${Decimal(wd['amount']):.4f} USDT</code>\n"
-        f"<b>BEP-20 Address:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
+        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
+        f"{e('usdt')} <b>Gross:</b> <code>${gross:.4f}</code> | <b>Fee:</b> <code>${fee:.4f}</code>\n"
+        f"{e('money_bag')} <b>Net to Send:</b> <code>${net:.4f} USDT</code>\n"
+        f"<b>{dest_label}:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
         f"</blockquote>"
     )
 
     rows = [
-        [btn("Copy BEP-20 Address", copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
-        [
-            btn("Approve & Send TxHash", callback_data=f"wd_approve:{wd['id']}", style="success", emoji_key="success"),
-            btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
-        ],
+        [btn(copy_label, copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
     ]
+    if is_uid:
+        rows.append(
+            [
+                btn("1-Tap Instant Approve", callback_data=f"wd_approve_notx:{wd['id']}", style="success", emoji_key="success"),
+                btn("Approve + Order ID", callback_data=f"wd_approve:{wd['id']}", style="primary", emoji_key="tx_hash"),
+            ]
+        )
+        rows.append([btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error")])
+    else:
+        rows.append(
+            [
+                btn("Approve & Send TxHash", callback_data=f"wd_approve:{wd['id']}", style="success", emoji_key="success"),
+                btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
+            ]
+        )
     if len(pending) > 1:
         rows.append(
             [
@@ -2062,6 +2139,7 @@ async def _render_settings(message: Message, db: Database) -> None:
                 ),
             ],
             [
+                btn("Payment Methods", callback_data="admin:pm", style="success", emoji_key="withdraw"),
                 btn("Channels & Notifications", callback_data="admin:channels", style="primary", emoji_key="bell"),
             ],
             [
@@ -3972,3 +4050,229 @@ async def msg_quest_add_reward(
             ]
         ),
     )
+
+
+# ==================================================================
+# Phase P-1: Admin Payment Methods Settings (USDT BEP-20 & Binance UID)
+# ==================================================================
+async def _broadcast_payments_updated(db: Database) -> None:
+    await db.invalidate_settings_cache()
+    try:
+        await publish_global_event("settings_updated", {"section": "payments"})
+    except Exception as exc:
+        logger.debug("Could not publish settings_updated(payments): %s", exc)
+
+
+async def _render_payment_methods_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    s = await db.get_all_settings()
+    pm = get_payment_methods_config(s)
+    uid_cfg = pm["binance_uid"]
+    bep_cfg = pm["bep20"]
+
+    uid_fee_str = format_fee_summary(uid_cfg["fee_type"], uid_cfg["fee_value"])
+    bep_fee_str = format_fee_summary(bep_cfg["fee_type"], bep_cfg["fee_value"])
+
+    text = (
+        f"{e('withdraw')} <b>Payment Methods Configuration</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Binance Pay (UID)</b> — <b>{'ON' if uid_cfg['enabled'] else 'OFF'}</b>\n"
+        f"• Min Withdraw: <code>${uid_cfg['min_withdraw']:.2f} USDT</code>\n"
+        f"• Fee: <code>{uid_fee_str}</code> (Type: <code>{uid_cfg['fee_type'].upper()}</code>)\n\n"
+        f"{e('bsc')} <b>USDT (BEP-20)</b> — <b>{'ON' if bep_cfg['enabled'] else 'OFF'}</b>\n"
+        f"• Min Withdraw: <code>${bep_cfg['min_withdraw']:.2f} USDT</code>\n"
+        f"• Fee: <code>{bep_fee_str}</code> (Type: <code>{bep_cfg['fee_type'].upper()}</code>)"
+        f"</blockquote>\n\n"
+        f"Tap any control below to update live:"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            # Binance UID controls
+            [
+                btn(
+                    f"Binance UID: {'ON' if uid_cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:pm:toggle:binance_uid",
+                    style="success" if uid_cfg["enabled"] else "danger",
+                    emoji_key="usdt",
+                ),
+                btn(
+                    f"UID Min: ${uid_cfg['min_withdraw']:.2f}",
+                    callback_data="admin:pm:edit:binance_uid:min",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    f"UID Fee Type: {'Fixed $' if uid_cfg['fee_type'] == 'fixed' else 'Percent %'}",
+                    callback_data="admin:pm:feetype:binance_uid",
+                    style="primary",
+                    emoji_key="refresh",
+                ),
+                btn(
+                    f"UID Fee: {uid_cfg['fee_value']:.2f}",
+                    callback_data="admin:pm:edit:binance_uid:fee",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+            ],
+            # BEP-20 controls
+            [
+                btn(
+                    f"BEP-20: {'ON' if bep_cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:pm:toggle:bep20",
+                    style="success" if bep_cfg["enabled"] else "danger",
+                    emoji_key="bsc",
+                ),
+                btn(
+                    f"BEP-20 Min: ${bep_cfg['min_withdraw']:.2f}",
+                    callback_data="admin:pm:edit:bep20:min",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    f"BEP-20 Fee Type: {'Fixed $' if bep_cfg['fee_type'] == 'fixed' else 'Percent %'}",
+                    callback_data="admin:pm:feetype:bep20",
+                    style="primary",
+                    emoji_key="refresh",
+                ),
+                btn(
+                    f"BEP-20 Fee: {bep_cfg['fee_value']:.2f}",
+                    callback_data="admin:pm:edit:bep20:fee",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+            ],
+            [
+                btn("Back to Settings", callback_data="admin:settings", style="primary", emoji_key="settings"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:pm")
+async def cb_admin_pm_menu(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_payment_methods_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:pm:toggle:"))
+async def cb_admin_pm_toggle(callback: CallbackQuery, db: Database) -> None:
+    method = normalize_payment_method(callback.data.split(":")[-1])
+    if method not in ("bep20", "binance_uid"):
+        await callback.answer("Invalid payment method.", show_alert=True)
+        return
+    key = f"{method}_enabled"
+    cur = (await db.get_setting(key, "true")).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting(key, new_val)
+    await _broadcast_payments_updated(db)
+    if callback.message:
+        await _render_payment_methods_menu(callback.message, db, edit=True)
+    label = "Binance UID" if method == "binance_uid" else "USDT (BEP-20)"
+    await callback.answer(f"{label} turned {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:pm:feetype:"))
+async def cb_admin_pm_feetype(callback: CallbackQuery, db: Database) -> None:
+    method = normalize_payment_method(callback.data.split(":")[-1])
+    if method not in ("bep20", "binance_uid"):
+        await callback.answer("Invalid payment method.", show_alert=True)
+        return
+    key = f"{method}_fee_type"
+    cur = (await db.get_setting(key, "fixed")).strip().lower()
+    new_val = "percent" if cur == "fixed" else "fixed"
+    await db.set_setting(key, new_val)
+    await _broadcast_payments_updated(db)
+    if callback.message:
+        await _render_payment_methods_menu(callback.message, db, edit=True)
+    await callback.answer(f"Fee type switched to {'Percent %' if new_val == 'percent' else 'Fixed $'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:pm:edit:"))
+async def cb_admin_pm_edit_start(callback: CallbackQuery, state: FSMContext) -> None:
+    parts = callback.data.split(":")
+    method = normalize_payment_method(parts[3])
+    field = parts[4]
+    if method not in ("bep20", "binance_uid") or field not in ("min", "fee"):
+        await callback.answer("Invalid option.", show_alert=True)
+        return
+
+    label = "Binance UID" if method == "binance_uid" else "USDT (BEP-20)"
+    await state.set_state(AdminStates.pm_edit_value)
+    await state.update_data(pm_method=method, pm_field=field)
+
+    if field == "min":
+        prompt = (
+            f"{e('withdraw')} <b>Edit {label} Min Withdraw (USDT)</b>\n\n"
+            "<blockquote>Send a positive decimal amount, e.g. <code>0.50</code> or <code>1.00</code>:</blockquote>"
+        )
+    else:
+        prompt = (
+            f"{e('settings')} <b>Edit {label} Fee Value</b>\n\n"
+            "<blockquote>Send a non-negative number:\n"
+            "• <code>0</code> for Free (0 Fee)\n"
+            "• e.g. <code>0.30</code> for Fixed $ fee\n"
+            "• e.g. <code>2</code> for 2% Percent fee</blockquote>"
+        )
+
+    if callback.message:
+        await _safe_edit(callback.message, prompt, _cancel_kb("admin:pm"))
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.pm_edit_value)
+async def msg_admin_pm_edit_value(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    method = data.get("pm_method", "bep20")
+    field = data.get("pm_field", "min")
+    raw = (message.text or "").strip().replace("$", "").replace("%", "")
+
+    try:
+        val = Decimal(raw)
+        if not val.is_finite():
+            raise InvalidOperation()
+    except InvalidOperation:
+        await message.answer(
+            f"{e('error')} Invalid number. Please send a valid decimal:",
+            reply_markup=_cancel_kb("admin:pm"),
+        )
+        return
+
+    if field == "min":
+        if val <= 0:
+            await message.answer(
+                f"{e('error')} Min withdrawal must be greater than <code>0</code>:",
+                reply_markup=_cancel_kb("admin:pm"),
+            )
+            return
+        await db.set_setting(f"{method}_min_withdraw", f"{val:.2f}")
+    else:
+        fee_type = (await db.get_setting(f"{method}_fee_type", "fixed")).strip().lower()
+        if val < 0 or (fee_type == "percent" and val > 50):
+            hint = "between <code>0</code> and <code>50</code>" if fee_type == "percent" else "<code>&gt;= 0</code>"
+            await message.answer(
+                f"{e('error')} Invalid fee value. Must be {hint}:",
+                reply_markup=_cancel_kb("admin:pm"),
+            )
+            return
+        await db.set_setting(f"{method}_fee_value", f"{val:.4f}".rstrip("0").rstrip(".") or "0")
+
+    await _broadcast_payments_updated(db)
+    await state.clear()
+    await _render_payment_methods_menu(message, db, edit=False)

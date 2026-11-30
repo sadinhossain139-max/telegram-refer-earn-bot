@@ -18,6 +18,14 @@ from channels import close_task_channel_post, parse_chat_id, resolve_channel_url
 from config import config
 from db import Database
 from emojis import btn, e
+from payments_service import (
+    calculate_payout_breakdown,
+    format_fee_summary,
+    format_method_title,
+    get_payment_methods_config,
+    normalize_payment_method,
+    validate_destination,
+)
 from realtime import publish_global_event, publish_user_event
 from rewards_service import (
     credit_task_commission,
@@ -1310,41 +1318,88 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
 async def _build_wallet_view(
     user: dict[str, Any], db: Database
 ) -> tuple[str, InlineKeyboardMarkup]:
-    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    settings = await db.get_all_settings()
+    pm = get_payment_methods_config(settings)
+    uid_cfg = pm["binance_uid"]
+    bep_cfg = pm["bep20"]
+
     balance = Decimal(user["balance"])
-    wallet = escape(user["wallet_bep20"]) if user["wallet_bep20"] else "Not set"
+    wallet_bep20 = escape(user["wallet_bep20"]) if user.get("wallet_bep20") else "Not set"
+    binance_uid = escape(user["binance_uid"]) if user.get("binance_uid") else "Not set"
     recent = await db.get_user_withdrawals(user["user_id"], limit=3)
 
     recent_block = ""
     if recent:
         status_icons = {"pending": e("pending"), "approved": e("success"), "rejected": e("error")}
-        rec_lines = [
-            f"{status_icons.get(w['status'], '•')} <b>#{w['id']}</b> — "
-            f"<code>${Decimal(w['amount']):.4f} USDT</code> ({w['status']})"
-            for w in recent
-        ]
+        rec_lines = []
+        for w in recent:
+            m_tag = "UID" if (w.get("payment_method") or "bep20") == "binance_uid" else "BEP-20"
+            net_v = Decimal(w.get("net_amount") if w.get("net_amount") is not None else w["amount"])
+            rec_lines.append(
+                f"{status_icons.get(w['status'], '•')} <b>#{w['id']}</b> [{m_tag}] — "
+                f"<code>${net_v:.4f} USDT</code> ({w['status']})"
+            )
         recent_block = "\n\n<b>Recent Withdrawals:</b>\n<blockquote>" + "\n".join(rec_lines) + "</blockquote>"
 
+    uid_fee_str = format_fee_summary(uid_cfg["fee_type"], uid_cfg["fee_value"])
+    bep_fee_str = format_fee_summary(bep_cfg["fee_type"], bep_cfg["fee_value"])
+
+    method_lines: list[str] = []
+    if uid_cfg["enabled"]:
+        method_lines.append(
+            f"{e('usdt')} <b>Binance UID:</b> <code>{binance_uid}</code>\n"
+            f"<i>Min: ${uid_cfg['min_withdraw']:.2f} | Fee: {uid_fee_str}</i>"
+        )
+    if bep_cfg["enabled"]:
+        method_lines.append(
+            f"{e('bsc')} <b>BEP-20 Address:</b>\n<code>{wallet_bep20}</code>\n"
+            f"<i>Min: ${bep_cfg['min_withdraw']:.2f} | Fee: {bep_fee_str}</i>"
+        )
+    if not method_lines:
+        method_lines.append("<i>Withdrawals are temporarily paused by admin.</i>")
+
     text = (
-        f"{e('wallet')} <b>Wallet &amp; Withdraw (USDT BEP-20)</b>\n\n"
+        f"{e('wallet')} <b>Wallet &amp; Withdraw</b>\n\n"
         f"<blockquote>"
-        f"{e('usdt')} <b>Available Balance:</b> <code>${balance:.4f} USDT</code>\n"
-        f"{e('withdraw')} <b>Min Withdrawal:</b> <code>${min_withdraw:.2f} USDT</code>\n"
-        f"{e('bsc')} <b>BEP-20 Address:</b>\n<code>{wallet}</code>"
-        f"</blockquote>"
+        f"{e('money_bag')} <b>Available Balance:</b> <code>${balance:.4f} USDT</code>\n\n"
+        + "\n\n".join(method_lines)
+        + f"</blockquote>"
         f"{recent_block}"
     )
 
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [btn("Request Withdrawal", callback_data="wallet:withdraw", style="success", emoji_key="withdraw")],
-            [
-                btn("Set / Update Wallet", callback_data="wallet:set", style="primary", emoji_key="settings"),
-                btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
-            ],
-        ]
-    )
-    return text, markup
+    kb_rows = []
+    wd_row = []
+    if uid_cfg["enabled"]:
+        wd_row.append(
+            btn(
+                "Withdraw Binance UID",
+                callback_data="wallet:withdraw:binance_uid",
+                style="success",
+                emoji_key="usdt",
+            )
+        )
+    if bep_cfg["enabled"]:
+        wd_row.append(
+            btn(
+                "Withdraw BEP-20",
+                callback_data="wallet:withdraw:bep20",
+                style="success",
+                emoji_key="bsc",
+            )
+        )
+    if wd_row:
+        kb_rows.append(wd_row)
+
+    set_row = []
+    if uid_cfg["enabled"]:
+        set_row.append(btn("Set Binance UID", callback_data="wallet:set:binance_uid", style="primary", emoji_key="settings"))
+    if bep_cfg["enabled"]:
+        set_row.append(btn("Set BEP-20", callback_data="wallet:set:bep20", style="primary", emoji_key="settings"))
+    if set_row:
+        kb_rows.append(set_row)
+
+    kb_rows.append([btn("Back to Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
 @user_router.callback_query(F.data == "menu:wallet")
@@ -1363,16 +1418,26 @@ async def cb_wallet(callback: CallbackQuery, db: Database, state: FSMContext) ->
     await callback.answer()
 
 
-@user_router.callback_query(F.data == "wallet:set")
+@user_router.callback_query(F.data.in_({"wallet:set", "wallet:set:bep20", "wallet:set:binance_uid"}))
 async def cb_wallet_set(callback: CallbackQuery, state: FSMContext) -> None:
     if not callback.message:
         return
+    method = "binance_uid" if callback.data.endswith(":binance_uid") else "bep20"
     await state.set_state(WithdrawStates.waiting_wallet)
-    text = (
-        f"{e('withdraw')} <b>Set BEP-20 Wallet Address</b>\n\n"
-        f"<blockquote>Send your <b>USDT (BEP-20 / BSC)</b> wallet address.\n"
-        f"Format: starts with <code>0x</code> followed by 40 hex characters.</blockquote>"
-    )
+    await state.update_data(set_dest_method=method)
+
+    if method == "binance_uid":
+        text = (
+            f"{e('usdt')} <b>Set Binance Pay UID</b>\n\n"
+            f"<blockquote>Send your numeric <b>Binance UID</b> (6 to 15 digits).\n"
+            f"Example: <code>123456789</code></blockquote>"
+        )
+    else:
+        text = (
+            f"{e('withdraw')} <b>Set BEP-20 Wallet Address</b>\n\n"
+            f"<blockquote>Send your <b>USDT (BEP-20 / BSC)</b> wallet address.\n"
+            f"Format: starts with <code>0x</code> followed by 40 hex characters.</blockquote>"
+        )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
     )
@@ -1384,32 +1449,37 @@ async def cb_wallet_set(callback: CallbackQuery, state: FSMContext) -> None:
 async def msg_wallet_set(message: Message, db: Database, state: FSMContext) -> None:
     if not message.from_user:
         return
-    address = (message.text or "").strip()
-    if not BEP20_ADDRESS_RE.match(address):
+    data = await state.get_data()
+    method = normalize_payment_method(data.get("set_dest_method") or "bep20")
+    destination = (message.text or "").strip()
+
+    valid, err_msg = validate_destination(method, destination)
+    if not valid:
         await message.answer(
-            f"{e('error')} <b>Invalid BEP-20 Address</b>\n\n"
-            "<blockquote>Please send a valid BSC/BEP-20 address starting with <code>0x</code> "
-            "followed by exactly 40 hexadecimal characters (0-9, a-f).\n"
-            "Example: <code>0x71C7656EC7ab88b098defB751B7401B5f6d8976F</code></blockquote>",
+            f"{e('error')} <b>Invalid Destination</b>\n\n"
+            f"<blockquote>{escape(err_msg)}</blockquote>",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
             ),
         )
         return
 
-    await db.set_user_wallet(message.from_user.id, address)
+    await db.set_user_payout_destination(message.from_user.id, method, destination)
     await state.clear()
     user = await db.get_user(message.from_user.id)
+    saved_label = "Binance UID" if method == "binance_uid" else "BEP-20 Wallet"
     if user:
         text, markup = await _build_wallet_view(user, db)
         await message.answer(
-            f"{e('success')} <b>BEP-20 Wallet Saved!</b>\n\n{text}",
+            f"{e('success')} <b>{saved_label} Saved!</b>\n\n{text}",
             reply_markup=markup,
             disable_web_page_preview=True,
         )
 
 
-@user_router.callback_query(F.data == "wallet:withdraw")
+@user_router.callback_query(
+    F.data.in_({"wallet:withdraw", "wallet:withdraw:bep20", "wallet:withdraw:binance_uid"})
+)
 async def cb_wallet_withdraw(
     callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
 ) -> None:
@@ -1434,27 +1504,49 @@ async def cb_wallet_withdraw(
         )
         return
 
-    if not user["wallet_bep20"]:
-        await callback.answer("Please set your BEP-20 wallet address first!", show_alert=True)
+    method = "binance_uid" if callback.data.endswith(":binance_uid") else "bep20"
+    settings = await db.get_all_settings()
+    pm = get_payment_methods_config(settings)
+    cfg = pm.get(method)
+    if not cfg or not cfg["enabled"]:
+        await callback.answer("This payment method is currently disabled.", show_alert=True)
         return
 
-    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    destination = (
+        (user.get("binance_uid") or "").strip()
+        if method == "binance_uid"
+        else (user.get("wallet_bep20") or "").strip()
+    )
+    if not destination:
+        missing_msg = (
+            "Please set your Binance UID first!"
+            if method == "binance_uid"
+            else "Please set your BEP-20 wallet address first!"
+        )
+        await callback.answer(missing_msg, show_alert=True)
+        return
+
+    min_withdraw = Decimal(str(cfg["min_withdraw"]))
     balance = Decimal(user["balance"])
     if balance < min_withdraw:
         await callback.answer(
-            f"Insufficient balance! Minimum withdrawal is ${min_withdraw:.2f} USDT.",
+            f"Insufficient balance! Min for {cfg['label']} is ${min_withdraw:.2f} USDT.",
             show_alert=True,
         )
         return
 
+    fee_str = format_fee_summary(cfg["fee_type"], cfg["fee_value"])
     await state.set_state(WithdrawStates.waiting_amount)
+    await state.update_data(wd_method=method)
+
     text = (
-        f"{e('withdraw')} <b>Request Withdrawal</b>\n\n"
+        f"{e('withdraw')} <b>Request Withdrawal ({escape(cfg['label'])})</b>\n\n"
         f"<blockquote>"
         f"{e('usdt')} <b>Available Balance:</b> <code>${balance:.4f} USDT</code>\n"
-        f"<b>Minimum Withdrawal:</b> <code>${min_withdraw:.2f} USDT</code>"
+        f"<b>Min Withdrawal:</b> <code>${min_withdraw:.2f} USDT</code>\n"
+        f"<b>Fee:</b> <code>{fee_str}</code>"
         f"</blockquote>\n\n"
-        "Type the USDT amount you want to withdraw, or tap <b>Withdraw All</b>:"
+        "Type the gross USDT amount you want to withdraw, or tap <b>Withdraw All</b>:"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1474,16 +1566,21 @@ async def cb_wallet_withdraw(
 
 
 def _build_withdraw_confirm_view(
-    amount: Decimal, wallet_bep20: str
+    breakdown: dict[str, Any], destination: str
 ) -> tuple[str, InlineKeyboardMarkup]:
+    method = breakdown["method"]
+    dest_label = "Binance UID" if method == "binance_uid" else "BEP-20 Address"
+    method_title = format_method_title(method, breakdown["fee_amount"])
     text = (
         f"{e('withdraw')} <b>Confirm Withdrawal</b>\n\n"
         f"<blockquote>"
-        f"{e('usdt')} <b>Amount:</b> <code>${amount:.4f} USDT</code>\n"
-        f"{e('bsc')} <b>Network:</b> <b>USDT (BEP-20)</b>\n"
-        f"<b>Wallet Address:</b>\n<code>{escape(wallet_bep20)}</code>"
+        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
+        f"{e('usdt')} <b>Gross Amount:</b> <code>${breakdown['gross_amount']:.4f} USDT</code>\n"
+        f"<b>Fee:</b> <code>${breakdown['fee_amount']:.4f} USDT</code>\n"
+        f"{e('money_bag')} <b>Net You Receive:</b> <code>${breakdown['net_amount']:.4f} USDT</code>\n"
+        f"<b>{dest_label}:</b>\n<code>{escape(destination)}</code>"
         f"</blockquote>\n\n"
-        "Double-check your BEP-20 address before confirming."
+        f"Double-check your {dest_label} before confirming."
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1501,16 +1598,33 @@ async def cb_wallet_withdraw_all(
     if not callback.from_user or not callback.message:
         return
 
+    data = await state.get_data()
+    method = normalize_payment_method(data.get("wd_method") or "bep20")
     user = await db.get_user(callback.from_user.id)
-    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
-    if not user or not user["wallet_bep20"] or Decimal(user["balance"]) < min_withdraw:
+    settings = await db.get_all_settings()
+    if not user:
         await state.clear()
-        await callback.answer("Insufficient balance or wallet not set.", show_alert=True)
         return
 
+    destination = (
+        (user.get("binance_uid") or "").strip()
+        if method == "binance_uid"
+        else (user.get("wallet_bep20") or "").strip()
+    )
     amount = Decimal(user["balance"])
-    await state.update_data(wd_amount=str(amount))
-    text, markup = _build_withdraw_confirm_view(amount, user["wallet_bep20"])
+    try:
+        breakdown = calculate_payout_breakdown(method, amount, settings)
+    except ValueError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+
+    if not destination:
+        await state.clear()
+        await callback.answer("Payout destination not set.", show_alert=True)
+        return
+
+    await state.update_data(wd_amount=str(breakdown["gross_amount"]), wd_method=method)
+    text, markup = _build_withdraw_confirm_view(breakdown, destination)
     await safe_edit(callback.message, text, markup)
     await callback.answer()
 
@@ -1522,28 +1636,32 @@ async def msg_wallet_amount(
     if not message.from_user:
         return
 
+    data = await state.get_data()
+    method = normalize_payment_method(data.get("wd_method") or "bep20")
     user = await db.get_user(message.from_user.id)
-    if not user or user["is_banned"] or not user["wallet_bep20"]:
+    if not user or user["is_banned"]:
         await state.clear()
         return
 
-    min_withdraw = Decimal(await db.get_setting("min_withdraw", "1.00"))
+    destination = (
+        (user.get("binance_uid") or "").strip()
+        if method == "binance_uid"
+        else (user.get("wallet_bep20") or "").strip()
+    )
+    if not destination:
+        await state.clear()
+        return
+
+    settings = await db.get_all_settings()
     balance = Decimal(user["balance"])
     cancel_kb = InlineKeyboardMarkup(
         inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
     )
 
     try:
-        amount = Decimal((message.text or "").strip())
+        amount = Decimal((message.text or "").strip().replace("$", ""))
     except InvalidOperation:
         await message.answer("Please enter a valid number (e.g. <code>1.50</code>).", reply_markup=cancel_kb)
-        return
-
-    if amount < min_withdraw:
-        await message.answer(
-            f"Minimum withdrawal is <code>${min_withdraw:.2f} USDT</code>. Enter a higher amount:",
-            reply_markup=cancel_kb,
-        )
         return
 
     if amount > balance:
@@ -1553,8 +1671,14 @@ async def msg_wallet_amount(
         )
         return
 
-    await state.update_data(wd_amount=str(amount))
-    text, markup = _build_withdraw_confirm_view(amount, user["wallet_bep20"])
+    try:
+        breakdown = calculate_payout_breakdown(method, amount, settings)
+    except ValueError as exc:
+        await message.answer(f"{e('error')} {escape(str(exc))}", reply_markup=cancel_kb)
+        return
+
+    await state.update_data(wd_amount=str(breakdown["gross_amount"]), wd_method=method)
+    text, markup = _build_withdraw_confirm_view(breakdown, destination)
     await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
@@ -1567,22 +1691,44 @@ async def cb_wallet_confirm(
 
     data = await state.get_data()
     raw_amount = data.get("wd_amount")
+    method = normalize_payment_method(data.get("wd_method") or "bep20")
     if not raw_amount:
         await callback.answer("Withdrawal session expired. Please start again.", show_alert=True)
         return
 
     user_id = callback.from_user.id
     user = await db.get_user(user_id)
-    if not user or user["is_banned"] or not user["wallet_bep20"]:
+    if not user or user["is_banned"]:
         await state.clear()
         await callback.answer("Unable to process withdrawal.", show_alert=True)
         return
 
-    amount = Decimal(raw_amount)
+    destination = (
+        (user.get("binance_uid") or "").strip()
+        if method == "binance_uid"
+        else (user.get("wallet_bep20") or "").strip()
+    )
+    valid_dest, _ = validate_destination(method, destination)
+    if not valid_dest:
+        await state.clear()
+        await callback.answer("Invalid payout destination.", show_alert=True)
+        return
+
+    settings = await db.get_all_settings()
+    try:
+        breakdown = calculate_payout_breakdown(method, Decimal(raw_amount), settings)
+    except ValueError as exc:
+        await state.clear()
+        await callback.answer(str(exc), show_alert=True)
+        return
+
     wd = await db.create_withdrawal_atomic(
         user_id=user_id,
-        amount=amount,
-        wallet_bep20=user["wallet_bep20"],
+        amount=breakdown["gross_amount"],
+        wallet_bep20=destination,
+        payment_method=method,
+        fee_amount=breakdown["fee_amount"],
+        net_amount=breakdown["net_amount"],
     )
     await state.clear()
 
@@ -1590,12 +1736,17 @@ async def cb_wallet_confirm(
         await callback.answer("Insufficient balance or account restricted.", show_alert=True)
         return
 
+    dest_label = "Binance UID" if method == "binance_uid" else "Wallet"
+    method_title = format_method_title(method, breakdown["fee_amount"])
     user_text = (
         f"{e('success')} <b>Withdrawal Request Submitted!</b>\n\n"
         f"<blockquote>"
         f"<b>Ticket ID:</b> <code>#{wd['id']}</code>\n"
-        f"{e('usdt')} <b>Amount:</b> <code>${amount:.4f} USDT (BEP-20)</code>\n"
-        f"<b>Wallet:</b> <code>{escape(wd['wallet_bep20'])}</code>\n"
+        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
+        f"{e('usdt')} <b>Gross:</b> <code>${breakdown['gross_amount']:.4f}</code> | "
+        f"<b>Fee:</b> <code>${breakdown['fee_amount']:.4f}</code>\n"
+        f"{e('money_bag')} <b>Net to Receive:</b> <code>${breakdown['net_amount']:.4f} USDT</code>\n"
+        f"<b>{dest_label}:</b> <code>{escape(destination)}</code>\n"
         f"{e('pending')} <b>Status:</b> Pending Admin Approval"
         f"</blockquote>\n\n"
         "You will be notified as soon as your payout is processed."
@@ -1613,7 +1764,7 @@ async def cb_wallet_confirm(
             {
                 "balance": float(wd["new_balance"]),
                 "reason": "withdrawal_pending",
-                "amount": float(-amount),
+                "amount": float(-breakdown["gross_amount"]),
             },
         )
     except Exception as exc:
@@ -1623,10 +1774,18 @@ async def cb_wallet_confirm(
 
 
 async def send_admin_payout_ticket(bot: Bot, wd: dict[str, Any]) -> None:
-    """Dispatch the Admin Payout Ticket (with Approve/Reject & CopyTextButton) to all ADMIN_IDS."""
+    """Dispatch the upgraded Multi-Payment Admin Payout Ticket to all ADMIN_IDS."""
     user_id = wd["user_id"]
-    amount = Decimal(wd["amount"])
+    gross = Decimal(wd["amount"])
+    fee = Decimal(wd.get("fee_amount") or 0)
+    net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
+    method = normalize_payment_method(wd.get("payment_method") or "bep20")
+    is_uid = method == "binance_uid"
+    method_title = format_method_title(method, fee)
+    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
+    copy_label = "Copy Binance UID" if is_uid else "Copy BEP-20 Address"
     uname = f"@{wd['username']}" if wd.get("username") else "N/A"
+
     ticket_text = (
         f"{e('bell')} <b>New Payout Ticket #{wd['id']}</b>\n\n"
         f"<blockquote>"
@@ -1635,19 +1794,33 @@ async def send_admin_payout_ticket(bot: Bot, wd: dict[str, Any]) -> None:
         f"<b>Remaining Balance:</b> <code>${Decimal(wd['new_balance']):.4f} USDT</code>\n"
         f"<b>Total Earned:</b> <code>${Decimal(wd['total_earned']):.4f} USDT</code>\n"
         f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
-        f"{e('money_bag')} <b>Amount:</b> <code>${amount:.4f} USDT (BEP-20)</code>\n"
-        f"<b>BEP-20 Address:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
+        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
+        f"{e('usdt')} <b>Gross:</b> <code>${gross:.4f}</code> | <b>Fee:</b> <code>${fee:.4f}</code>\n"
+        f"{e('money_bag')} <b>Net to Send:</b> <code>${net:.4f} USDT</code>\n"
+        f"<b>{dest_label}:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
         f"</blockquote>"
     )
-    ticket_kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [btn("Copy BEP-20 Address", copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
+
+    kb_rows = [
+        [btn(copy_label, copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
+    ]
+    if is_uid:
+        kb_rows.append(
+            [
+                btn("1-Tap Instant Approve", callback_data=f"wd_approve_notx:{wd['id']}", style="success", emoji_key="success"),
+                btn("Approve + Order ID", callback_data=f"wd_approve:{wd['id']}", style="primary", emoji_key="tx_hash"),
+            ]
+        )
+        kb_rows.append([btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error")])
+    else:
+        kb_rows.append(
             [
                 btn("Approve & Send TxHash", callback_data=f"wd_approve:{wd['id']}", style="success", emoji_key="success"),
                 btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
-            ],
-        ]
-    )
+            ]
+        )
+
+    ticket_kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     for admin_id in config.admin_ids:
         try:
             await bot.send_message(

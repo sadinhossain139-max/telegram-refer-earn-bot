@@ -254,5 +254,27 @@ INSERT INTO settings (key, value) VALUES
     ('adv_ref_require_tt_connect', 'false')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase P-1 Migration: Multi-Payment System (BEP-20 & Binance UID)
+-- ------------------------------------------------------------------
+ALTER TABLE users ADD COLUMN IF NOT EXISTS binance_uid TEXT;
 
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS payment_method TEXT DEFAULT 'bep20';
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(12, 4) DEFAULT 0;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS net_amount NUMERIC(12, 4);
+
+UPDATE withdrawals SET payment_method = 'bep20' WHERE payment_method IS NULL;
+UPDATE withdrawals SET fee_amount = 0 WHERE fee_amount IS NULL;
+UPDATE withdrawals SET net_amount = amount WHERE net_amount IS NULL;
+
+INSERT INTO settings (key, value) VALUES
+    ('bep20_enabled', 'true'),
+    ('bep20_min_withdraw', '1.00'),
+    ('bep20_fee_type', 'fixed'),
+    ('bep20_fee_value', '0.30'),
+    ('binance_uid_enabled', 'true'),
+    ('binance_uid_min_withdraw', '0.50'),
+    ('binance_uid_fee_type', 'fixed'),
+    ('binance_uid_fee_value', '0')
+ON CONFLICT (key) DO NOTHING;
 

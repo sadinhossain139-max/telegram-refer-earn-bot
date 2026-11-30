@@ -56,6 +56,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "adv_ref_task_platform": "twitter",
     "commission_mode": "QUALIFIED_REFERRAL",
     "commission_base_percent": "5",
+    "bep20_enabled": "true",
+    "bep20_min_withdraw": "1.00",
+    "bep20_fee_type": "fixed",
+    "bep20_fee_value": "0.30",
+    "binance_uid_enabled": "true",
+    "binance_uid_min_withdraw": "0.50",
+    "binance_uid_fee_type": "fixed",
+    "binance_uid_fee_value": "0",
 }
 
 
@@ -98,6 +106,7 @@ class Database:
         set_realtime_redis(self.redis)
         await self.run_phase_r1_migration()
         await self.run_phase_tt1_migration()
+        await self.run_phase_p1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -240,6 +249,39 @@ class Database:
             logger.info("Phase TT-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase TT-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_p1_migration(self) -> None:
+        """Safely apply Phase P-1 Multi-Payment columns, backfills, and default settings."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS binance_uid TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS payment_method TEXT DEFAULT 'bep20'",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(12, 4) DEFAULT 0",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS net_amount NUMERIC(12, 4)",
+            "UPDATE withdrawals SET payment_method = 'bep20' WHERE payment_method IS NULL",
+            "UPDATE withdrawals SET fee_amount = 0 WHERE fee_amount IS NULL",
+            "UPDATE withdrawals SET net_amount = amount WHERE net_amount IS NULL",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('bep20_enabled', 'true'),
+                ('bep20_min_withdraw', '1.00'),
+                ('bep20_fee_type', 'fixed'),
+                ('bep20_fee_value', '0.30'),
+                ('binance_uid_enabled', 'true'),
+                ('binance_uid_min_withdraw', '0.50'),
+                ('binance_uid_fee_type', 'fixed'),
+                ('binance_uid_fee_value', '0')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase P-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase P-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -868,7 +910,7 @@ class Database:
                 }
 
     # ------------------------------------------------------------------
-    # Withdrawals (Phase 3)
+    # Withdrawals (Phase 3 + Phase P-1 Multi-Payment)
     # ------------------------------------------------------------------
     async def set_user_wallet(self, user_id: int, wallet_bep20: str) -> None:
         assert self.pool is not None
@@ -878,11 +920,31 @@ class Database:
             wallet_bep20,
         )
 
+    async def set_user_binance_uid(self, user_id: int, binance_uid: str) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            "UPDATE users SET binance_uid = $2 WHERE user_id = $1",
+            user_id,
+            binance_uid,
+        )
+
+    async def set_user_payout_destination(
+        self, user_id: int, method: str, destination: str
+    ) -> None:
+        if method == "binance_uid":
+            await self.set_user_binance_uid(user_id, destination)
+        else:
+            await self.set_user_wallet(user_id, destination)
+
     async def get_user_withdrawals(self, user_id: int, limit: int = 5) -> list[dict[str, Any]]:
         assert self.pool is not None
         rows = await self.pool.fetch(
             """
-            SELECT id, amount, wallet_bep20, status, tx_hash, created_at, processed_at
+            SELECT id, amount,
+                   COALESCE(payment_method, 'bep20') AS payment_method,
+                   COALESCE(fee_amount, 0) AS fee_amount,
+                   COALESCE(net_amount, amount) AS net_amount,
+                   wallet_bep20, status, tx_hash, created_at, processed_at
             FROM withdrawals
             WHERE user_id = $1
             ORDER BY created_at DESC
@@ -894,10 +956,18 @@ class Database:
         return [dict(r) for r in rows]
 
     async def create_withdrawal_atomic(
-        self, user_id: int, amount: Decimal, wallet_bep20: str
+        self,
+        user_id: int,
+        amount: Decimal,
+        wallet_bep20: str,
+        payment_method: str = "bep20",
+        fee_amount: Decimal = Decimal("0"),
+        net_amount: Optional[Decimal] = None,
     ) -> Optional[dict[str, Any]]:
-        """Atomically verify balance, deduct USDT, and insert a pending withdrawal."""
+        """Atomically verify balance, deduct full gross USDT, and insert a pending withdrawal."""
         assert self.pool is not None
+        effective_net = net_amount if net_amount is not None else (amount - fee_amount)
+        method_clean = (payment_method or "bep20").strip().lower()
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 user = await conn.fetchrow(
@@ -919,13 +989,22 @@ class Database:
                 )
                 wd = await conn.fetchrow(
                     """
-                    INSERT INTO withdrawals (user_id, amount, wallet_bep20, status)
-                    VALUES ($1, $2, $3, 'pending')
-                    RETURNING id, user_id, amount, wallet_bep20, status, created_at
+                    INSERT INTO withdrawals (
+                        user_id, amount, wallet_bep20, payment_method, fee_amount, net_amount, status
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+                    RETURNING id, user_id, amount, wallet_bep20,
+                              COALESCE(payment_method, 'bep20') AS payment_method,
+                              COALESCE(fee_amount, 0) AS fee_amount,
+                              COALESCE(net_amount, amount) AS net_amount,
+                              status, created_at
                     """,
                     user_id,
                     amount,
                     wallet_bep20,
+                    method_clean,
+                    fee_amount,
+                    effective_net,
                 )
                 return {
                     **dict(wd),
