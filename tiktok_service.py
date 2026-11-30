@@ -182,7 +182,7 @@ async def verify_tiktok_connect(
             ) from exc
         except TikTokRateLimitError as exc:
             raise TikTokServiceError(
-                "TikTok verification service is busy. Please retry in a minute.",
+                "TikTok verification service is temporarily busy. Please try again in 30 seconds.",
                 status_code=429,
             ) from exc
         except TikTokProviderError as exc:
@@ -193,7 +193,8 @@ async def verify_tiktok_connect(
                 exc,
             )
             raise TikTokServiceError(
-                "Could not reach TikTok verification service right now. Please try again shortly.",
+                str(exc)
+                or "TikTok verification service is temporarily busy. Please try again in 30 seconds.",
                 status_code=502,
             ) from exc
 
@@ -289,13 +290,14 @@ async def sync_tiktok_account(
             ) from exc
         except TikTokRateLimitError as exc:
             raise TikTokServiceError(
-                "TikTok sync service is rate limited. Please retry shortly.",
+                "TikTok verification service is temporarily busy. Please try again in 30 seconds.",
                 status_code=429,
             ) from exc
         except TikTokProviderError as exc:
             logger.warning("TikTok sync failed for user %s: %s", user_id, exc)
             raise TikTokServiceError(
-                "Could not sync TikTok profile right now. Please try again later.",
+                str(exc)
+                or "TikTok verification service is temporarily busy. Please try again in 30 seconds.",
                 status_code=502,
             ) from exc
 

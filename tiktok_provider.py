@@ -128,15 +128,27 @@ def _is_private_liked_response(resp: dict[str, Any]) -> bool:
     return False
 
 
+TT_CACHED_DEVICE_KEY = "tt:cached_device_json"
+_REHYDRATION_SCRIPT_RE = re.compile(
+    r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
+_WEB_NOT_FOUND_STATUS_CODES = {10221, 10202}
+_BUSY_ERROR_MSG = (
+    "TikTok verification service is temporarily busy. Please try again in 30 seconds."
+)
+
+
 # ------------------------------------------------------------------
-# Hybrid TikTok Provider (socially + tiktok-private-api)
+# Hybrid TikTok Provider (socially + web rehydration + tiktok-private-api)
 # ------------------------------------------------------------------
 class HybridTikTokProvider:
     """
     Async TikTok provider combining:
       1. `socially` (fast, authless public profile lookup)
-      2. `tiktok-private-api` (`tiktokflow.TikTokAPI`) for private API endpoints
-         (follower/following lists, video comments, liked videos, and profile fallback/enrichment).
+      2. Direct TikTok Web Rehydration HTML parser (`__UNIVERSAL_DATA_FOR_REHYDRATION__`)
+      3. `tiktok-private-api` (`tiktokflow.TikTokAPI`) with Redis-cached auto-registered
+         device for mobile search/info, follower/following lists, video comments, and likes.
 
     All synchronous SDK calls are executed via `asyncio.to_thread(...)` so
     FastAPI and Aiogram event loops are never blocked.
@@ -160,50 +172,143 @@ class HybridTikTokProvider:
         ).strip().lower() or "socially"
         self.timeout = timeout
         self._private_api: Any = None
+        self._device_init_lock: Optional[asyncio.Lock] = None
 
-    def _load_device(self) -> Any:
-        if not self.device_json:
+    def _get_init_lock(self) -> asyncio.Lock:
+        if self._device_init_lock is None:
+            self._device_init_lock = asyncio.Lock()
+        return self._device_init_lock
+
+    @staticmethod
+    def _parse_device_json(raw: str, source_label: str) -> Any:
+        if not raw:
             return None
         try:
             from tiktokflow.android.device import Device
 
-            raw = self.device_json
-            if raw.startswith("{"):
-                data = json.loads(raw)
+            text = raw.strip()
+            if text.startswith("{"):
+                data = json.loads(text)
                 if isinstance(data, dict):
                     return Device.from_dict(data)
-            elif os.path.isfile(raw):
-                return Device.load(raw)
+            elif os.path.isfile(text):
+                return Device.load(text)
             else:
                 logger.warning(
-                    "TIKTOK_DEVICE_JSON path '%s' does not exist; using default Device.",
-                    raw,
+                    "%s path '%s' does not exist; ignoring.",
+                    source_label,
+                    text,
                 )
         except Exception as exc:
-            logger.warning("Failed to load TIKTOK_DEVICE_JSON (%s); using default Device.", exc)
+            logger.warning("Failed to load %s (%s); ignoring.", source_label, exc)
         return None
 
-    def _get_private_api(self) -> Any:
-        """Lazily initialize `tiktokflow.TikTokAPI` (trial mode if TIKTOK_API_KEY is empty)."""
+    def _register_device_sync(self) -> Any:
+        from tiktokflow import DEFAULT_SIGNING_SERVER, SIGNING_SERVER_ENV
+        from tiktokflow.android.register import register_device
+        from tiktokflow.android.remote_signer import RemoteSigner
+
+        signing_server = os.environ.get(SIGNING_SERVER_ENV) or DEFAULT_SIGNING_SERVER
+        signer = RemoteSigner(
+            signing_server,
+            self.api_key,
+            timeout=min(self.timeout, 10.0),
+        )
+        return register_device(
+            signer=signer,
+            timeout=self.timeout,
+            persist_cookies=True,
+        )
+
+    async def _ensure_private_api(self) -> Any:
+        """
+        Lazily initialize `tiktokflow.TikTokAPI`:
+          1. Load device from `TIKTOK_DEVICE_JSON` env var if provided.
+          2. Else check Redis key `tt:cached_device_json`.
+          3. If neither exists and `TIKTOK_API_KEY` is set, auto-register a device
+             once via `register_device(...)` and persist it in Redis (no expiry).
+        """
         if self._private_api is not None:
             return self._private_api
 
-        try:
-            from tiktokflow import TikTokAPI
-        except ImportError as exc:
-            raise TikTokProviderError(
-                "tiktok-private-api is not installed. Run `pip install tiktok-private-api`."
-            ) from exc
+        async with self._get_init_lock():
+            if self._private_api is not None:
+                return self._private_api
 
-        device = self._load_device()
-        # Verified against tiktokflow 0.4.5: TikTokAPI(api_key: str, *, device=None, timeout=30.0)
-        # Passing api_key="" omits the X-API-Key header in RemoteSigner (trial mode).
-        self._private_api = TikTokAPI(
-            api_key=self.api_key or "",
-            device=device,
-            timeout=self.timeout,
-        )
-        return self._private_api
+            try:
+                from tiktokflow import TikTokAPI
+            except ImportError as exc:
+                raise TikTokProviderError(
+                    "tiktok-private-api is not installed. Run `pip install tiktok-private-api`."
+                ) from exc
+
+            from realtime import get_realtime_redis
+
+            redis = get_realtime_redis()
+            device: Any = None
+
+            # 1. Explicit TIKTOK_DEVICE_JSON env var
+            if self.device_json:
+                device = self._parse_device_json(self.device_json, "TIKTOK_DEVICE_JSON")
+
+            # 2. Cached device JSON in Redis
+            if device is None and redis is not None:
+                try:
+                    cached_raw = await redis.get(TT_CACHED_DEVICE_KEY)
+                    if cached_raw:
+                        device = self._parse_device_json(
+                            str(cached_raw), f"Redis:{TT_CACHED_DEVICE_KEY}"
+                        )
+                        if device is not None:
+                            logger.info(
+                                "Loaded cached tiktokflow Device from Redis (device_id=%s).",
+                                getattr(device, "device_id", ""),
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed reading cached TikTok device from Redis (%s).", exc
+                    )
+
+            # 3. Auto-register once if TIKTOK_API_KEY is configured
+            if device is None and self.api_key:
+                try:
+                    logger.info(
+                        "No cached TikTok device found; auto-registering tiktokflow Device..."
+                    )
+                    device = await asyncio.to_thread(self._register_device_sync)
+                    logger.info(
+                        "Auto-registered tiktokflow Device successfully (device_id=%s, install_id=%s).",
+                        getattr(device, "device_id", ""),
+                        getattr(device, "install_id", ""),
+                    )
+                    if redis is not None:
+                        try:
+                            device_payload = json.dumps(
+                                device.to_dict(), separators=(",", ":")
+                            )
+                            await redis.set(TT_CACHED_DEVICE_KEY, device_payload)
+                            logger.info(
+                                "Saved auto-registered tiktokflow Device to Redis (%s).",
+                                TT_CACHED_DEVICE_KEY,
+                            )
+                        except Exception as cache_exc:
+                            logger.warning(
+                                "Failed saving TikTok device to Redis (%s).", cache_exc
+                            )
+                except Exception as reg_exc:
+                    logger.warning(
+                        "Auto-registration of tiktokflow Device failed (%s); falling back to default Device.",
+                        reg_exc,
+                    )
+                    device = None
+
+            # Verified against tiktokflow 0.4.5: TikTokAPI(api_key: str, *, device=None, timeout=30.0)
+            self._private_api = TikTokAPI(
+                api_key=self.api_key or "",
+                device=device,
+                timeout=self.timeout,
+            )
+            return self._private_api
 
     @staticmethod
     def _map_tiktokflow_error(exc: Exception, context: str = "TikTok API") -> TikTokProviderError:
@@ -216,8 +321,6 @@ class HybridTikTokProvider:
         lower = msg.lower()
         if isinstance(exc, RateLimitError) or "429" in lower or "rate limit" in lower:
             return TikTokRateLimitError(f"{context} rate limited: {msg}")
-        if "not found" in lower or "doesn't exist" in lower or "404" in lower:
-            return TikTokAccountNotFoundError(msg)
         if "private" in lower or "secret" in lower:
             return TikTokPrivateAccountError(msg)
         if isinstance(exc, (AuthError, InvalidRequest, ServerError, TikTokError)):
@@ -225,12 +328,11 @@ class HybridTikTokProvider:
         return TikTokProviderError(f"{context} error: {msg}")
 
     # --------------------------------------------------------------
-    # Internal Sync Helpers (invoked inside asyncio.to_thread)
+    # Layer 1: socially (sync, invoked inside asyncio.to_thread)
     # --------------------------------------------------------------
     def _lookup_profile_socially_sync(self, handle: str) -> TikTokProfile:
         try:
             import socially
-            from socially import PlatformError, RateLimited, RequestError, SociallyError, UserNotFound
         except ImportError as exc:
             raise TikTokProviderError(
                 "socially is not installed. Run `pip install socially`."
@@ -238,160 +340,71 @@ class HybridTikTokProvider:
 
         try:
             user_obj = socially.lookup("tiktok", handle)
-        except UserNotFound as exc:
-            raise TikTokAccountNotFoundError(
-                f"TikTok account @{handle} was not found."
-            ) from exc
-        except RateLimited as exc:
-            raise TikTokRateLimitError(
-                f"TikTok profile lookup rate limited: {exc}"
-            ) from exc
-        except (RequestError, PlatformError, SociallyError) as exc:
-            raise TikTokProviderError(f"socially TikTok error: {exc}") from exc
         except Exception as exc:
-            raise TikTokProviderError(f"socially unexpected error: {exc}") from exc
+            raise TikTokProviderError(
+                f"socially lookup error ({type(exc).__name__}): {exc}"
+            ) from exc
 
         raw = user_obj.raw if isinstance(getattr(user_obj, "raw", None), dict) else {}
         raw_user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
-        raw_stats = (
-            raw.get("stats")
-            or raw.get("statsV2")
-            or {}
-        )
+        raw_stats = raw.get("stats") or raw.get("statsV2") or {}
         if not isinstance(raw_stats, dict):
             raw_stats = {}
 
         tt_user_id = str(
-            user_obj.id or raw_user.get("id") or raw_user.get("uid") or ""
+            getattr(user_obj, "id", None)
+            or raw_user.get("id")
+            or raw_user.get("uid")
+            or ""
         ).strip()
+        resolved_username = _clean_handle(
+            getattr(user_obj, "username", None)
+            or raw_user.get("uniqueId")
+            or raw_user.get("unique_id")
+            or ""
+        )
+        if not tt_user_id or not resolved_username:
+            raise TikTokProviderError(
+                f"socially returned incomplete profile (id={tt_user_id!r}, username={resolved_username!r})"
+            )
+
         sec_uid = str(
             raw_user.get("secUid") or raw_user.get("sec_uid") or ""
         ).strip()
-        username = _clean_handle(
-            user_obj.username or raw_user.get("uniqueId") or handle
-        )
         display_name = str(
-            user_obj.display_name or raw_user.get("nickname") or username
+            getattr(user_obj, "display_name", None)
+            or raw_user.get("nickname")
+            or resolved_username
         )
         bio = str(
             user_obj.bio
-            if user_obj.bio is not None
+            if getattr(user_obj, "bio", None) is not None
             else (raw_user.get("signature") or "")
         )
         followers = _safe_int(
             user_obj.followers
-            if user_obj.followers is not None
+            if getattr(user_obj, "followers", None) is not None
             else raw_stats.get("followerCount")
         )
         following = _safe_int(
             user_obj.following
-            if user_obj.following is not None
+            if getattr(user_obj, "following", None) is not None
             else raw_stats.get("followingCount")
         )
         likes = _safe_int(
             user_obj.likes
-            if user_obj.likes is not None
+            if getattr(user_obj, "likes", None) is not None
             else (raw_stats.get("heartCount") or raw_stats.get("heart"))
         )
         videos = _safe_int(
             user_obj.posts
-            if user_obj.posts is not None
+            if getattr(user_obj, "posts", None) is not None
             else raw_stats.get("videoCount")
         )
         is_private = (
             bool(user_obj.protected)
-            if user_obj.protected is not None
+            if getattr(user_obj, "protected", None) is not None
             else bool(raw_user.get("privateAccount", False))
-        )
-
-        return TikTokProfile(
-            tt_user_id=tt_user_id,
-            sec_uid=sec_uid,
-            username=username,
-            display_name=display_name,
-            bio=bio,
-            followers_count=followers,
-            following_count=following,
-            likes_count=likes,
-            video_count=videos,
-            is_private=is_private,
-        )
-
-    def _lookup_profile_private_api_sync(
-        self,
-        *,
-        username: str = "",
-        user_id: str = "",
-        sec_user_id: str = "",
-    ) -> TikTokProfile:
-        api = self._get_private_api()
-        try:
-            resp = api.user.info(
-                username=username,
-                user_id=user_id,
-                sec_user_id=sec_user_id,
-                web_fallback=True,
-            )
-        except Exception as exc:
-            raise self._map_tiktokflow_error(exc, "TikTok private API user.info") from exc
-
-        if not isinstance(resp, dict) or not resp:
-            raise TikTokAccountNotFoundError(
-                f"TikTok account @{username or user_id} was not found."
-            )
-
-        user_node = resp.get("user") if isinstance(resp.get("user"), dict) else resp
-        stats_node = resp.get("stats") if isinstance(resp.get("stats"), dict) else {}
-
-        tt_user_id = str(
-            user_node.get("uid") or user_node.get("id") or user_id or ""
-        ).strip()
-        sec_uid = str(
-            user_node.get("sec_uid")
-            or user_node.get("secUid")
-            or sec_user_id
-            or ""
-        ).strip()
-        resolved_username = _clean_handle(
-            user_node.get("unique_id")
-            or user_node.get("uniqueId")
-            or username
-            or ""
-        )
-        if not tt_user_id or not resolved_username:
-            raise TikTokAccountNotFoundError(
-                f"TikTok account @{username or user_id} could not be resolved."
-            )
-
-        display_name = str(
-            user_node.get("nickname") or resolved_username
-        )
-        bio = str(user_node.get("signature") or "")
-        followers = _safe_int(
-            user_node.get("follower_count")
-            if user_node.get("follower_count") is not None
-            else stats_node.get("followerCount")
-        )
-        following = _safe_int(
-            user_node.get("following_count")
-            if user_node.get("following_count") is not None
-            else stats_node.get("followingCount")
-        )
-        likes = _safe_int(
-            user_node.get("total_favorited")
-            if user_node.get("total_favorited") is not None
-            else (stats_node.get("heartCount") or stats_node.get("heart"))
-        )
-        videos = _safe_int(
-            user_node.get("aweme_count")
-            if user_node.get("aweme_count") is not None
-            else stats_node.get("videoCount")
-        )
-        is_private = bool(
-            user_node.get("secret")
-            or user_node.get("privateAccount")
-            or user_node.get("is_private")
-            or False
         )
 
         return TikTokProfile(
@@ -408,92 +421,465 @@ class HybridTikTokProvider:
         )
 
     # --------------------------------------------------------------
+    # Layer 2: Direct Web Rehydration Parser (async httpx)
+    # --------------------------------------------------------------
+    async def _lookup_profile_web_rehydration(self, handle: str) -> TikTokProfile:
+        url = f"https://www.tiktok.com/@{handle}"
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/134.0.0.0 Safari/537.36"
+            ),
+            "Accept": (
+                "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                "image/avif,image/webp,*/*;q=0.8"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+            "Upgrade-Insecure-Requests": "1",
+        }
+
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=12.0,
+                headers=headers,
+            ) as client:
+                resp = await client.get(url)
+        except httpx.HTTPError as exc:
+            raise TikTokProviderError(f"web rehydration HTTP error: {exc}") from exc
+
+        html = resp.text or ""
+        if "_wafchallengeid" in html.lower() or resp.status_code in (403, 429, 503):
+            raise TikTokProviderError(
+                f"web rehydration blocked/WAF (http={resp.status_code}, len={len(html)})"
+            )
+
+        match = _REHYDRATION_SCRIPT_RE.search(html)
+        if not match:
+            raise TikTokProviderError(
+                f"web rehydration missing __UNIVERSAL_DATA_FOR_REHYDRATION__ script (http={resp.status_code}, len={len(html)})"
+            )
+
+        try:
+            data = json.loads(match.group(1))
+        except json.JSONDecodeError as exc:
+            raise TikTokProviderError(
+                f"web rehydration JSON decode error: {exc}"
+            ) from exc
+
+        default_scope = data.get("__DEFAULT_SCOPE__")
+        if not isinstance(default_scope, dict):
+            raise TikTokProviderError("web rehydration missing __DEFAULT_SCOPE__")
+
+        user_detail = default_scope.get("webapp.user-detail")
+        if not isinstance(user_detail, dict):
+            raise TikTokProviderError("web rehydration missing webapp.user-detail")
+
+        status_code = _safe_int(user_detail.get("statusCode"), default=0)
+        if status_code in _WEB_NOT_FOUND_STATUS_CODES:
+            raise TikTokAccountNotFoundError(
+                f"TikTok account @{handle} was not found."
+            )
+
+        user_info = user_detail.get("userInfo")
+        if not isinstance(user_info, dict):
+            status_msg = user_detail.get("statusMsg") or ""
+            raise TikTokProviderError(
+                f"web rehydration missing userInfo (statusCode={status_code}, statusMsg={status_msg!r})"
+            )
+
+        user_node = user_info.get("user")
+        if not isinstance(user_node, dict):
+            raise TikTokProviderError(
+                f"web rehydration missing userInfo.user (statusCode={status_code})"
+            )
+
+        stats_node = user_info.get("stats") or user_info.get("statsV2") or {}
+        if not isinstance(stats_node, dict):
+            stats_node = {}
+
+        tt_user_id = str(
+            user_node.get("id") or user_node.get("uid") or ""
+        ).strip()
+        resolved_username = _clean_handle(
+            user_node.get("uniqueId") or user_node.get("unique_id") or ""
+        )
+        if not tt_user_id or not resolved_username:
+            raise TikTokProviderError(
+                f"web rehydration returned incomplete user (id={tt_user_id!r}, uniqueId={resolved_username!r}, statusCode={status_code})"
+            )
+
+        sec_uid = str(
+            user_node.get("secUid") or user_node.get("sec_uid") or ""
+        ).strip()
+        display_name = str(user_node.get("nickname") or resolved_username)
+        bio = str(user_node.get("signature") or "")
+        is_private = bool(user_node.get("privateAccount", False))
+        followers = _safe_int(stats_node.get("followerCount"))
+        following = _safe_int(stats_node.get("followingCount"))
+        likes = _safe_int(
+            stats_node.get("heartCount")
+            if stats_node.get("heartCount") is not None
+            else stats_node.get("heart")
+        )
+        videos = _safe_int(stats_node.get("videoCount"))
+
+        return TikTokProfile(
+            tt_user_id=tt_user_id,
+            sec_uid=sec_uid,
+            username=resolved_username,
+            display_name=display_name,
+            bio=bio,
+            followers_count=followers,
+            following_count=following,
+            likes_count=likes,
+            video_count=videos,
+            is_private=is_private,
+        )
+
+    # --------------------------------------------------------------
+    # Layer 3: tiktokflow Mobile Search + User Info (sync in thread)
+    # --------------------------------------------------------------
+    @staticmethod
+    def _extract_search_user_candidates(resp: dict[str, Any]) -> list[dict[str, Any]]:
+        """Collect all user-info dicts from tiktokflow search.users() / search.general() / user_suggestions()."""
+        candidates: list[dict[str, Any]] = []
+
+        def _append_node(node: Any) -> None:
+            if not isinstance(node, dict):
+                return
+            if isinstance(node.get("user_info"), dict):
+                candidates.append(node["user_info"])
+            elif isinstance(node.get("user"), dict):
+                candidates.append(node["user"])
+            elif node.get("unique_id") or node.get("uniqueId") or node.get("uid"):
+                candidates.append(node)
+
+        for item in resp.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            for entry in item.get("user_list") or []:
+                _append_node(entry)
+            aweme = item.get("aweme_info")
+            if isinstance(aweme, dict) and isinstance(aweme.get("author"), dict):
+                candidates.append(aweme["author"])
+
+        for entry in resp.get("user_list") or []:
+            _append_node(entry)
+
+        for entry in resp.get("sug_list") or []:
+            if not isinstance(entry, dict):
+                continue
+            _append_node(entry)
+            extra = entry.get("extra_info")
+            if isinstance(extra, dict):
+                _append_node(extra)
+
+        return candidates
+
+    @staticmethod
+    def _build_profile_from_mobile_nodes(
+        primary: dict[str, Any],
+        fallback: Optional[dict[str, Any]] = None,
+        stats_node: Optional[dict[str, Any]] = None,
+    ) -> TikTokProfile:
+        fb = fallback or {}
+        st = stats_node or {}
+
+        tt_user_id = str(
+            primary.get("uid")
+            or primary.get("id")
+            or fb.get("uid")
+            or fb.get("id")
+            or ""
+        ).strip()
+        sec_uid = str(
+            primary.get("sec_uid")
+            or primary.get("secUid")
+            or fb.get("sec_uid")
+            or fb.get("secUid")
+            or ""
+        ).strip()
+        resolved_username = _clean_handle(
+            primary.get("unique_id")
+            or primary.get("uniqueId")
+            or fb.get("unique_id")
+            or fb.get("uniqueId")
+            or ""
+        )
+        display_name = str(
+            primary.get("nickname")
+            or fb.get("nickname")
+            or resolved_username
+        )
+        bio = str(
+            primary.get("signature")
+            if primary.get("signature") is not None
+            else (fb.get("signature") or "")
+        )
+        followers = _safe_int(
+            primary.get("follower_count")
+            if primary.get("follower_count") is not None
+            else (
+                st.get("followerCount")
+                if st.get("followerCount") is not None
+                else fb.get("follower_count")
+            )
+        )
+        following = _safe_int(
+            primary.get("following_count")
+            if primary.get("following_count") is not None
+            else (
+                st.get("followingCount")
+                if st.get("followingCount") is not None
+                else fb.get("following_count")
+            )
+        )
+        likes = _safe_int(
+            primary.get("total_favorited")
+            if primary.get("total_favorited") is not None
+            else (
+                st.get("heartCount")
+                if st.get("heartCount") is not None
+                else (
+                    st.get("heart")
+                    if st.get("heart") is not None
+                    else fb.get("total_favorited")
+                )
+            )
+        )
+        videos = _safe_int(
+            primary.get("aweme_count")
+            if primary.get("aweme_count") is not None
+            else (
+                st.get("videoCount")
+                if st.get("videoCount") is not None
+                else fb.get("aweme_count")
+            )
+        )
+        is_private = bool(
+            primary.get("secret")
+            or primary.get("privateAccount")
+            or primary.get("is_private")
+            or fb.get("secret")
+            or fb.get("privateAccount")
+            or False
+        )
+        return TikTokProfile(
+            tt_user_id=tt_user_id,
+            sec_uid=sec_uid,
+            username=resolved_username,
+            display_name=display_name,
+            bio=bio,
+            followers_count=followers,
+            following_count=following,
+            likes_count=likes,
+            video_count=videos,
+            is_private=is_private,
+        )
+
+    def _lookup_profile_mobile_search_sync(self, api: Any, handle: str) -> TikTokProfile:
+        try:
+            search_resp = api.search.users(handle, count=10)
+        except Exception as exc:
+            raise self._map_tiktokflow_error(exc, "TikTok mobile search.users") from exc
+
+        if not isinstance(search_resp, dict) or not search_resp or search_resp.get("_empty"):
+            raise TikTokProviderError(
+                f"TikTok mobile search returned empty response for @{handle}: {search_resp!r}"
+            )
+
+        status_code = search_resp.get("status_code")
+        if status_code is not None and _safe_int(status_code, default=-1) != 0:
+            raise TikTokProviderError(
+                f"TikTok mobile search error (status_code={status_code}, "
+                f"status_msg={search_resp.get('status_msg')!r})"
+            )
+
+        has_valid_container = any(
+            k in search_resp for k in ("data", "user_list", "sug_list")
+        )
+        if not has_valid_container:
+            raise TikTokProviderError(
+                f"TikTok mobile search returned unexpected payload keys: {list(search_resp.keys())}"
+            )
+
+        candidates = self._extract_search_user_candidates(search_resp)
+        matched: Optional[dict[str, Any]] = None
+        for cand in candidates:
+            cand_uname = _clean_handle(
+                cand.get("unique_id") or cand.get("uniqueId") or ""
+            )
+            if cand_uname == handle:
+                matched = cand
+                break
+
+        if matched is None:
+            # Mobile search succeeded cleanly with status_code == 0 and no exact match
+            raise TikTokAccountNotFoundError(
+                f"TikTok account @{handle} was not found."
+            )
+
+        matched_uid = str(matched.get("uid") or matched.get("id") or "").strip()
+        matched_sec_uid = str(
+            matched.get("sec_uid") or matched.get("secUid") or ""
+        ).strip()
+
+        info_resp: dict[str, Any] = {}
+        if matched_uid or matched_sec_uid:
+            try:
+                raw_info = api.user.info(
+                    user_id=matched_uid,
+                    sec_user_id=matched_sec_uid,
+                    web_fallback=False,
+                )
+                if isinstance(raw_info, dict) and not raw_info.get("_empty"):
+                    info_resp = raw_info
+            except Exception as exc:
+                logger.warning(
+                    "Layer 3 user.info enrichment failed for @%s (uid=%s): %s",
+                    handle,
+                    matched_uid,
+                    exc,
+                )
+
+        user_node = (
+            info_resp.get("user")
+            if isinstance(info_resp.get("user"), dict)
+            else (info_resp if info_resp else matched)
+        )
+        stats_node = (
+            info_resp.get("stats") if isinstance(info_resp.get("stats"), dict) else {}
+        )
+
+        profile = self._build_profile_from_mobile_nodes(
+            primary=user_node,
+            fallback=matched,
+            stats_node=stats_node,
+        )
+        if not profile.tt_user_id or not profile.username:
+            raise TikTokProviderError(
+                f"TikTok mobile profile incomplete for @{handle} (uid={profile.tt_user_id!r})"
+            )
+        return profile
+
+    # --------------------------------------------------------------
     # Public Async API
     # --------------------------------------------------------------
     async def get_user_profile(self, username: str) -> TikTokProfile:
         """
-        Fetch a normalized TikTokProfile.
-        - When TIKTOK_PROFILE_SOURCE == "socially" (default): uses `socially`
-          first, with automatic fallback/enrichment from `tiktok-private-api`
-          if `socially` fails, rate-limits, or omits `tt_user_id`/`sec_uid`.
-        - When TIKTOK_PROFILE_SOURCE == "tiktok_private_api": uses
-          `tiktok-private-api` directly.
+        3-Layer TikTok profile lookup chain:
+          - Layer 1: `socially` (authless)
+          - Layer 2: Direct Web Rehydration HTML parser (`__UNIVERSAL_DATA_FOR_REHYDRATION__`)
+          - Layer 3: `tiktokflow` Mobile Search (`api.search.users`) + `api.user.info`
+
+        Raises `TikTokAccountNotFoundError` ONLY when TikTok explicitly confirms the
+        account does not exist (statusCode 10221/10202) OR Layer 3 mobile search
+        succeeds cleanly with zero exact `unique_id` match.
+        Otherwise raises `TikTokProviderError` with a user-friendly busy message.
         """
         handle = _clean_handle(username)
         if not handle:
             raise TikTokAccountNotFoundError("Empty TikTok username.")
 
-        if self.profile_source == "tiktok_private_api":
-            return await asyncio.to_thread(
-                self._lookup_profile_private_api_sync, username=handle
-            )
+        layer_errors: list[str] = []
 
-        socially_profile: Optional[TikTokProfile] = None
-        socially_err: Optional[Exception] = None
+        # Layer 1: socially (skipped only if profile_source == "tiktok_private_api")
+        if self.profile_source != "tiktok_private_api":
+            try:
+                profile = await asyncio.to_thread(
+                    self._lookup_profile_socially_sync, handle
+                )
+                if profile.tt_user_id and profile.username:
+                    return profile
+                msg = f"incomplete profile (id={profile.tt_user_id!r}, username={profile.username!r})"
+                layer_errors.append(f"L1(socially): {msg}")
+                logger.warning(
+                    "TikTok Layer 1 (socially) incomplete for @%s: %s; trying Layer 2.",
+                    handle,
+                    msg,
+                )
+            except Exception as exc:
+                layer_errors.append(f"L1(socially): {exc}")
+                logger.warning(
+                    "TikTok Layer 1 (socially) failed for @%s: %s; trying Layer 2.",
+                    handle,
+                    exc,
+                )
+
+            # Layer 2: Direct Web Rehydration Parser
+            try:
+                profile = await self._lookup_profile_web_rehydration(handle)
+                if profile.tt_user_id and profile.username:
+                    return profile
+                msg = f"incomplete profile (id={profile.tt_user_id!r}, username={profile.username!r})"
+                layer_errors.append(f"L2(web): {msg}")
+                logger.warning(
+                    "TikTok Layer 2 (web rehydration) incomplete for @%s: %s; trying Layer 3.",
+                    handle,
+                    msg,
+                )
+            except TikTokAccountNotFoundError:
+                logger.info(
+                    "TikTok Layer 2 (web rehydration) explicitly confirmed @%s does not exist.",
+                    handle,
+                )
+                raise
+            except Exception as exc:
+                layer_errors.append(f"L2(web): {exc}")
+                logger.warning(
+                    "TikTok Layer 2 (web rehydration) failed for @%s: %s; trying Layer 3.",
+                    handle,
+                    exc,
+                )
+
+        # Layer 3: tiktok-private-api / tiktokflow Mobile Search + Info
         try:
-            socially_profile = await asyncio.to_thread(
-                self._lookup_profile_socially_sync, handle
+            api = await self._ensure_private_api()
+            profile = await asyncio.to_thread(
+                self._lookup_profile_mobile_search_sync, api, handle
             )
-        except Exception as exc:
-            socially_err = exc
+            if profile.tt_user_id and profile.username:
+                return profile
+            layer_errors.append("L3(mobile): incomplete profile")
+            logger.warning(
+                "TikTok Layer 3 (mobile search+info) returned incomplete profile for @%s.",
+                handle,
+            )
+        except TikTokAccountNotFoundError:
             logger.info(
-                "socially lookup for @%s failed (%s); falling back to tiktok-private-api.",
+                "TikTok Layer 3 (mobile search) succeeded with no exact match for @%s.",
+                handle,
+            )
+            raise
+        except Exception as exc:
+            layer_errors.append(f"L3(mobile): {exc}")
+            logger.warning(
+                "TikTok Layer 3 (mobile search+info) failed for @%s: %s",
                 handle,
                 exc,
             )
 
-        if socially_profile and socially_profile.tt_user_id and socially_profile.sec_uid:
-            return socially_profile
-
-        # Fallback or enrichment via tiktok-private-api
-        try:
-            private_profile = await asyncio.to_thread(
-                self._lookup_profile_private_api_sync,
-                username=handle,
-                user_id=socially_profile.tt_user_id if socially_profile else "",
-                sec_user_id=socially_profile.sec_uid if socially_profile else "",
-            )
-            if socially_profile is None:
-                return private_profile
-
-            # Merge: fill missing tt_user_id / sec_uid / bio from private API while preserving fresh stats
-            return TikTokProfile(
-                tt_user_id=socially_profile.tt_user_id or private_profile.tt_user_id,
-                sec_uid=socially_profile.sec_uid or private_profile.sec_uid,
-                username=socially_profile.username or private_profile.username,
-                display_name=socially_profile.display_name or private_profile.display_name,
-                bio=socially_profile.bio if socially_profile.bio else private_profile.bio,
-                followers_count=socially_profile.followers_count or private_profile.followers_count,
-                following_count=socially_profile.following_count or private_profile.following_count,
-                likes_count=socially_profile.likes_count or private_profile.likes_count,
-                video_count=socially_profile.video_count or private_profile.video_count,
-                is_private=socially_profile.is_private or private_profile.is_private,
-            )
-        except Exception as private_err:
-            if socially_profile and socially_profile.tt_user_id:
-                logger.warning(
-                    "tiktok-private-api enrichment failed for @%s (%s); returning socially profile without sec_uid.",
-                    handle,
-                    private_err,
-                )
-                return socially_profile
-            if isinstance(private_err, TikTokProviderError):
-                raise private_err
-            if isinstance(socially_err, TikTokProviderError):
-                raise socially_err
-            raise TikTokProviderError(
-                f"Failed to fetch TikTok profile @{handle}: {private_err}"
-            ) from private_err
+        logger.error(
+            "All TikTok profile lookup layers failed for @%s | %s",
+            handle,
+            " | ".join(layer_errors),
+        )
+        raise TikTokProviderError(_BUSY_ERROR_MSG)
 
     def _scan_followers_sync(
         self,
+        api: Any,
         target_uid: str,
         target_sec_uid: str,
         user_uid: str,
         user_username: str,
         max_pages: int = 3,
     ) -> bool:
-        api = self._get_private_api()
         max_time = 0
         offset = 0
         count = 50
@@ -547,13 +933,13 @@ class HybridTikTokProvider:
 
     def _scan_following_sync(
         self,
+        api: Any,
         user_uid: str,
         user_sec_uid: str,
         target_uid: str,
         target_username: str,
         max_pages: int = 3,
     ) -> bool:
-        api = self._get_private_api()
         max_time = 0
         offset = 0
         count = 50
@@ -641,11 +1027,14 @@ class HybridTikTokProvider:
                     exc,
                 )
 
+        api = await self._ensure_private_api()
+
         # Strategy 1: Check target's latest followers (fastest for recent follows)
         if tgt_uid or tgt_sec:
             try:
                 found = await asyncio.to_thread(
                     self._scan_followers_sync,
+                    api,
                     tgt_uid,
                     tgt_sec,
                     user_uid,
@@ -667,6 +1056,7 @@ class HybridTikTokProvider:
         if user_uid or user_sec:
             return await asyncio.to_thread(
                 self._scan_following_sync,
+                api,
                 user_uid,
                 user_sec,
                 tgt_uid,
@@ -678,12 +1068,12 @@ class HybridTikTokProvider:
 
     def _scan_video_comments_sync(
         self,
+        api: Any,
         video_id: str,
         user_uid: str,
         user_username: str,
         max_pages: int = 3,
     ) -> bool:
-        api = self._get_private_api()
         cursor = 0
         count = 50
 
@@ -738,8 +1128,10 @@ class HybridTikTokProvider:
         if not vid or (not user_uid and not user_uname):
             return False
 
+        api = await self._ensure_private_api()
         return await asyncio.to_thread(
             self._scan_video_comments_sync,
+            api,
             vid,
             user_uid,
             user_uname,
@@ -748,13 +1140,13 @@ class HybridTikTokProvider:
 
     def _scan_video_likes_sync(
         self,
+        api: Any,
         user_uid: str,
         user_sec_uid: str,
         video_id: str,
         is_private_account: bool,
         max_pages: int = 3,
     ) -> bool:
-        api = self._get_private_api()
         cursor = 0
         count = 35
 
@@ -832,8 +1224,10 @@ class HybridTikTokProvider:
         if not vid or (not user_uid and not user_sec):
             return False
 
+        api = await self._ensure_private_api()
         return await asyncio.to_thread(
             self._scan_video_likes_sync,
+            api,
             user_uid,
             user_sec,
             vid,
