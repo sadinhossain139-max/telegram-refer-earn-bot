@@ -336,7 +336,7 @@ export function HomePage({
         >
           <div className="flex items-center gap-3 min-w-0">
             <Icon3D
-              name="telegram-3d"
+              name="tasks-clipboard"
               alt="Complete Social Tasks"
               className="w-11 h-11"
             />
@@ -368,7 +368,7 @@ export function HomePage({
         >
           <div className="flex items-center gap-3 min-w-0">
             <Icon3D
-              name="gift-box"
+              name={unclaimedCount > 0 ? "streak-bolt" : "refer-earn"}
               alt="Invite Friends & Earn"
               glow="gold"
               className="w-11 h-11"
@@ -432,9 +432,7 @@ export function HomePage({
             }}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
           >
-            <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center text-white shrink-0">
-              <XBrandIcon className="w-4 h-4" />
-            </div>
+            <Icon3D name="x-3d" alt="X" className="w-10 h-10" />
             <div className="min-w-0">
               <p className="text-xs font-bold text-white truncate">
                 Connect X to unlock extra USDT tasks &rarr;
@@ -470,9 +468,7 @@ export function HomePage({
             }}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
           >
-            <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
-              <TikTokLogo className="w-8 h-8" />
-            </div>
+            <Icon3D name="tiktok-3d" alt="TikTok" className="w-10 h-10" />
             <div className="min-w-0">
               <p className="text-xs font-bold text-white truncate">
                 Connect TikTok to unlock USDT tasks &rarr;
@@ -524,7 +520,11 @@ export function HomePage({
       <section className="tm-glass-card p-4">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-mint" />
+            <Icon3D
+              name="verified-shield"
+              alt="Protected"
+              className="w-7 h-7"
+            />
             <h2 className="text-sm font-bold text-white">Active Monitoring</h2>
           </div>
           {monitoringTasks.length > 0 && (
@@ -570,13 +570,11 @@ export function HomePage({
                   <div className="flex items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2 min-w-0">
                       {plat === "tiktok" ? (
-                        <TikTokLogo className="w-7 h-7 shrink-0" />
+                        <Icon3D name="tiktok-3d" alt="TikTok" className="w-7 h-7" />
                       ) : plat === "twitter" ? (
-                        <div className="w-7 h-7 rounded-full bg-[#111C21] border border-white/15 flex items-center justify-center text-white shrink-0">
-                          <XBrandIcon className="w-3.5 h-3.5" />
-                        </div>
+                        <Icon3D name="x-3d" alt="X" className="w-7 h-7" />
                       ) : (
-                        <TelegramLogo className="w-7 h-7 shrink-0" />
+                        <Icon3D name="telegram-3d" alt="Telegram" className="w-7 h-7" />
                       )}
                       <p className="text-xs font-bold text-slate-100 truncate">
                         {item.title}
@@ -604,9 +602,12 @@ export function HomePage({
         <div className="pointer-events-none absolute -top-8 -right-8 w-24 h-24 rounded-full bg-gold/12 blur-xl" />
         <div className="flex items-start justify-between gap-3 mb-2.5">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gold/15 border border-gold/30 flex items-center justify-center shrink-0">
-              <Gift className="w-4 h-4 text-gold" />
-            </div>
+            <Icon3D
+              name="refer-earn"
+              alt="Refer & Earn"
+              glow="gold"
+              className="w-11 h-11"
+            />
             <div>
               <h2 className="text-sm font-bold text-white">Refer &amp; Earn</h2>
               <p className="text-xs font-bold text-mint font-mono">

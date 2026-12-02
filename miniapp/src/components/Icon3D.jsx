@@ -1,6 +1,21 @@
 import { useState } from "react";
 import { Sparkles } from "lucide-react";
 
+const ICON_ALIASES = {
+  "watch-earn": "watch-ads",
+  "watch-ads-3d": "watch-ads",
+  "tasks": "tasks-clipboard",
+  "refer": "refer-earn",
+  "wallet": "crypto-wallet",
+  "shield": "verified-shield",
+  "bolt": "streak-bolt",
+  "streak": "streak-bolt",
+  "x": "x-3d",
+  "twitter": "x-3d",
+  "tiktok": "tiktok-3d",
+  "telegram": "telegram-3d",
+};
+
 export function Icon3D({
   name,
   alt = "",
@@ -10,6 +25,11 @@ export function Icon3D({
 }) {
   const [failed, setFailed] = useState(false);
 
+  const normalized = String(name || "")
+    .trim()
+    .replace(/\.png$/i, "");
+  const resolvedName = ICON_ALIASES[normalized] || normalized;
+
   const shadowClass =
     glow === "gold"
       ? "drop-shadow-[0_14px_24px_rgba(243,186,47,0.38)]"
@@ -17,7 +37,7 @@ export function Icon3D({
       ? ""
       : "drop-shadow-[0_14px_24px_rgba(38,161,123,0.38)]";
 
-  if (failed || !name) {
+  if (failed || !resolvedName) {
     return (
       <div
         aria-hidden={!alt}
@@ -32,7 +52,7 @@ export function Icon3D({
 
   return (
     <img
-      src={`/3d/${name}.png`}
+      src={`/3d/${resolvedName}.png`}
       alt={alt}
       loading="eager"
       decoding="async"

@@ -31,6 +31,7 @@ import {
 import { formatShortDate, formatUsdt } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
 import { TikTokLogo } from "../components/BrandIcons";
+import { Icon3D } from "../components/Icon3D";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const RULE_BADGES = {
@@ -347,16 +348,20 @@ export function ProfilePage({
         {/* Account Health / Warning Meter */}
         <div className="relative z-10 mt-4 p-3.5 rounded-2xl bg-[#0B1215]/75 backdrop-blur-md border border-white/10">
           <div className="flex items-center justify-between text-xs mb-2">
-            <span className="font-semibold text-slate-300 flex items-center gap-1.5">
-              <AlertTriangle
-                className={`w-3.5 h-3.5 ${
-                  warnings >= maxWarnings - 1
-                    ? "text-red-400"
-                    : warnings > 0
-                    ? "text-gold"
-                    : "text-mint"
-                }`}
-              />
+            <span className="font-semibold text-slate-300 flex items-center gap-2">
+              {warnings === 0 ? (
+                <Icon3D
+                  name="verified-shield"
+                  alt="Verified Account Health"
+                  className="w-6 h-6"
+                />
+              ) : (
+                <AlertTriangle
+                  className={`w-4 h-4 ${
+                    warnings >= maxWarnings - 1 ? "text-red-400" : "text-gold"
+                  }`}
+                />
+              )}
               <span>Account Health</span>
             </span>
             <span className="font-mono font-bold text-slate-200">
@@ -400,9 +405,7 @@ export function ProfilePage({
           {!xAccount ? (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center text-white shrink-0">
-                  <XBrandIcon className="w-4 h-4" />
-                </div>
+                <Icon3D name="x-3d" alt="X Account" className="w-11 h-11" />
                 <div className="min-w-0">
                   <h3 className="text-sm font-bold text-white">
                     X (Twitter) Account
@@ -429,9 +432,7 @@ export function ProfilePage({
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/35 flex items-center justify-center text-white shrink-0">
-                    <XBrandIcon className="w-4 h-4" />
-                  </div>
+                  <Icon3D name="x-3d" alt="Connected X" className="w-10 h-10" />
                   <div className="min-w-0">
                     <p className="text-sm font-extrabold text-white truncate">
                       @{xAccount.x_username}
@@ -507,9 +508,7 @@ export function ProfilePage({
           {!tiktokAccount ? (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
-                  <TikTokLogo className="w-9 h-9" />
-                </div>
+                <Icon3D name="tiktok-3d" alt="TikTok Account" className="w-11 h-11" />
                 <div className="min-w-0">
                   <h3 className="text-sm font-bold text-white">
                     TikTok Account
@@ -536,9 +535,7 @@ export function ProfilePage({
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/35 flex items-center justify-center overflow-hidden shrink-0">
-                    <TikTokLogo className="w-8 h-8" />
-                  </div>
+                  <Icon3D name="tiktok-3d" alt="Connected TikTok" className="w-10 h-10" />
                   <div className="min-w-0">
                     <p className="text-sm font-extrabold text-white truncate">
                       @{tiktokAccount.tt_username}
@@ -622,7 +619,12 @@ export function ProfilePage({
       <section className="tm-glass-card p-4 space-y-3.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-gold" />
+            <Icon3D
+              name="refer-earn"
+              alt="Referral Hub"
+              glow="gold"
+              className="w-8 h-8"
+            />
             <h3 className="text-sm font-bold text-white">Referral Hub</h3>
           </div>
           <span className="px-2.5 py-0.5 rounded-full bg-gold/15 border border-gold/30 text-[10px] font-bold text-gold">

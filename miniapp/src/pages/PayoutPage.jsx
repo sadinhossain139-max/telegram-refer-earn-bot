@@ -671,7 +671,12 @@ export function PayoutPage({
           <section className="tm-glass-card p-4 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Wallet className="w-4 h-4 text-mint" />
+                <Icon3D
+                  name="crypto-wallet"
+                  alt="Request Payout"
+                  glow="gold"
+                  className="w-8 h-8"
+                />
                 <h3 className="text-sm font-bold text-white">Request Payout</h3>
               </div>
               <span className="text-[11px] font-semibold text-slate-400">
@@ -920,12 +925,12 @@ export function PayoutPage({
               className="w-full max-w-md rounded-t-3xl bg-gradient-to-b from-[#16252C] to-[#0B1215] border-t border-emerald-400/30 p-5 pb-safe space-y-4 shadow-[0_-16px_48px_rgba(0,0,0,0.7)]"
             >
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  {isUid ? (
-                    <BinanceLogo className="w-5 h-5" />
-                  ) : (
-                    <Bep20Logo className="w-5 h-5" />
-                  )}
+                <div className="flex items-center gap-2.5">
+                  <Icon3D
+                    name="verified-shield"
+                    alt="Verified Payout"
+                    className="w-8 h-8"
+                  />
                   <h3 className="text-base font-extrabold text-white">
                     Confirm Withdrawal
                   </h3>

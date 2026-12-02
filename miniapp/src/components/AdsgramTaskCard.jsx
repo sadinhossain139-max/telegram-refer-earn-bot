@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Sparkles } from "lucide-react";
 import { haptic } from "../lib/tg";
+import { Icon3D } from "./Icon3D";
 
 export function AdsgramTaskCard({ adsStatus, onFallbackRefresh, onToast }) {
   const taskCfg = adsStatus?.task;
@@ -66,10 +66,15 @@ export function AdsgramTaskCard({ adsStatus, onFallbackRefresh, onToast }) {
     <div className="space-y-2">
       <div className="flex items-center justify-between px-1">
         <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-mint">
-          <Sparkles className="w-3.5 h-3.5 text-gold" />
+          <Icon3D
+            name="megaphone"
+            alt="Sponsored Tasks"
+            glow="gold"
+            className="w-6 h-6"
+          />
           <span>Sponsored Tasks</span>
         </span>
-        <span className="px-2 py-0.5 rounded-full bg-emeraldBrand/15 border border-mint/25 text-[10px] font-mono font-semibold text-emerald-200">
+        <span className="px-2.5 py-0.5 rounded-full bg-emeraldBrand/15 border border-mint/30 text-[10px] font-mono font-semibold text-emerald-200">
           Sponsored &bull; {usedToday}/{dailyLimit} Today
         </span>
       </div>

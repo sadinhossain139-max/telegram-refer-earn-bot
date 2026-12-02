@@ -396,7 +396,7 @@ export function RewardsPage({
               <div className="relative shrink-0 flex items-center justify-center">
                 <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/20 blur-lg scale-110" />
                 <Icon3D
-                  name="gift-box"
+                  name="streak-bolt"
                   alt="Bonus Quests"
                   float
                   glow="gold"
@@ -568,7 +568,7 @@ export function RewardsPage({
                   <div className="relative shrink-0 flex items-center justify-center">
                     <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/20 blur-lg scale-110" />
                     <Icon3D
-                      name="gift-box"
+                      name="refer-earn"
                       alt="Referral Rewards"
                       float
                       glow="gold"

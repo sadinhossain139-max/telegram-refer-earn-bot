@@ -127,9 +127,10 @@ export function WatchEarnCard({
           <div className="relative shrink-0 flex items-center justify-center">
             <div className="pointer-events-none absolute inset-1 rounded-full bg-mint/20 blur-md" />
             <Icon3D
-              name="watch-earn-3d"
+              name="watch-ads"
               alt="Watch & Earn"
               float
+              glow="gold"
               className="relative z-10 w-14 h-14"
             />
           </div>

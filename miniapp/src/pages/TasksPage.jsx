@@ -356,9 +356,10 @@ export function TasksPage({
             <div className="relative shrink-0">
               <div className="pointer-events-none absolute inset-1 rounded-full bg-mint/25 blur-md" />
               <Icon3D
-                name="telegram-3d"
+                name="tasks-clipboard"
                 alt="Available Tasks"
                 float
+                glow="gold"
                 className="relative z-10 w-14 h-14"
               />
             </div>
@@ -450,10 +451,10 @@ export function TasksPage({
                   : "text-slate-400 border-white/10 bg-[#111C21]/75 hover:text-slate-200"
               }`}
             >
-              {pill.id === "telegram" && <TelegramLogo className="w-4 h-4 shrink-0" />}
-              {pill.id === "twitter" && <XBrandIcon className="w-3 h-3" />}
-              {pill.id === "tiktok" && <TikTokLogo className="w-3.5 h-3.5" />}
-              {pill.id === "sponsored" && <Sparkles className="w-3 h-3 text-gold" />}
+              {pill.id === "telegram" && <Icon3D name="telegram-3d" glow="none" className="w-4 h-4" />}
+              {pill.id === "twitter" && <Icon3D name="x-3d" glow="none" className="w-4 h-4" />}
+              {pill.id === "tiktok" && <Icon3D name="tiktok-3d" glow="none" className="w-4 h-4" />}
+              {pill.id === "sponsored" && <Icon3D name="megaphone" glow="none" className="w-4 h-4" />}
               <span>{pill.label}</span>
             </button>
           );
@@ -603,17 +604,11 @@ export function TasksPage({
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-center gap-3 min-w-0">
                           {isTikTok ? (
-                            <div className="w-11 h-11 rounded-2xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
-                              <TikTokLogo className="w-9 h-9" />
-                            </div>
+                            <Icon3D name="tiktok-3d" alt="TikTok" className="w-11 h-11" />
                           ) : isX ? (
-                            <div className="w-11 h-11 rounded-2xl bg-[#0B1215] border border-white/15 flex items-center justify-center text-white shrink-0">
-                              <XBrandIcon className="w-5 h-5" />
-                            </div>
+                            <Icon3D name="x-3d" alt="X" className="w-11 h-11" />
                           ) : (
-                            <div className="w-11 h-11 rounded-2xl bg-[#0B1215]/70 border border-sky-400/25 flex items-center justify-center shrink-0">
-                              <TelegramLogo className="w-9 h-9" />
-                            </div>
+                            <Icon3D name="telegram-3d" alt="Telegram" className="w-11 h-11" />
                           )}
 
                           <div className="min-w-0">
