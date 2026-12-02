@@ -1,19 +1,53 @@
 import { useState } from "react";
 import { Sparkles } from "lucide-react";
 
+import crystalHero from "../assets/3d/crystal-hero.png";
+import usdtCoin from "../assets/3d/usdt-coin.png";
+import giftBox from "../assets/3d/gift-box.png";
+import telegram3d from "../assets/3d/telegram-3d.png";
+import trophy3d from "../assets/3d/trophy-3d.png";
+import streakBolt from "../assets/3d/streak-bolt.png";
+import megaphone from "../assets/3d/megaphone.png";
+import tasksClipboard from "../assets/3d/tasks-clipboard.png";
+import watchAds from "../assets/3d/watch-ads.png";
+import watchEarn3d from "../assets/3d/watch-earn-3d.png";
+import referEarn from "../assets/3d/refer-earn.png";
+import verifiedShield from "../assets/3d/verified-shield.png";
+import cryptoWallet from "../assets/3d/crypto-wallet.png";
+import tiktok3d from "../assets/3d/tiktok-3d.png";
+import x3d from "../assets/3d/x-3d.png";
+
+const ICON_MAP = {
+  "crystal-hero": crystalHero,
+  "usdt-coin": usdtCoin,
+  "gift-box": giftBox,
+  "telegram-3d": telegram3d,
+  "trophy-3d": trophy3d,
+  "streak-bolt": streakBolt,
+  "megaphone": megaphone,
+  "tasks-clipboard": tasksClipboard,
+  "watch-ads": watchAds,
+  "watch-earn-3d": watchEarn3d,
+  "refer-earn": referEarn,
+  "verified-shield": verifiedShield,
+  "crypto-wallet": cryptoWallet,
+  "tiktok-3d": tiktok3d,
+  "x-3d": x3d,
+};
+
 const ICON_ALIASES = {
   "watch-earn": "watch-ads",
   "watch-ads-3d": "watch-ads",
-  "tasks": "tasks-clipboard",
-  "refer": "refer-earn",
-  "wallet": "crypto-wallet",
-  "shield": "verified-shield",
-  "bolt": "streak-bolt",
-  "streak": "streak-bolt",
-  "x": "x-3d",
-  "twitter": "x-3d",
-  "tiktok": "tiktok-3d",
-  "telegram": "telegram-3d",
+  tasks: "tasks-clipboard",
+  refer: "refer-earn",
+  wallet: "crypto-wallet",
+  shield: "verified-shield",
+  bolt: "streak-bolt",
+  streak: "streak-bolt",
+  x: "x-3d",
+  twitter: "x-3d",
+  tiktok: "tiktok-3d",
+  telegram: "telegram-3d",
 };
 
 export function Icon3D({
@@ -29,6 +63,7 @@ export function Icon3D({
     .trim()
     .replace(/\.png$/i, "");
   const resolvedName = ICON_ALIASES[normalized] || normalized;
+  const src = ICON_MAP[resolvedName];
 
   const shadowClass =
     glow === "gold"
@@ -37,7 +72,7 @@ export function Icon3D({
       ? ""
       : "drop-shadow-[0_14px_24px_rgba(38,161,123,0.38)]";
 
-  if (failed || !resolvedName) {
+  if (failed || !src) {
     return (
       <div
         aria-hidden={!alt}
@@ -52,7 +87,7 @@ export function Icon3D({
 
   return (
     <img
-      src={`/3d/${resolvedName}.png`}
+      src={src}
       alt={alt}
       loading="eager"
       decoding="async"

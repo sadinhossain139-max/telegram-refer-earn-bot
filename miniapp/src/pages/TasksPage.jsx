@@ -363,14 +363,14 @@ export function TasksPage({
                 className="relative z-10 w-14 h-14"
               />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-200/80">
                 Earn Center
               </p>
-              <h2 className="text-base font-extrabold text-white truncate">
+              <h2 className="text-base font-extrabold text-white leading-tight">
                 {available.length} Live {available.length === 1 ? "Task" : "Tasks"}
               </h2>
-              <p className="text-[11px] text-emerald-100/75 truncate">
+              <p className="text-[11px] text-emerald-100/80 leading-snug mt-0.5">
                 Instant verification &amp; automatic USDT credit
               </p>
             </div>
@@ -451,10 +451,10 @@ export function TasksPage({
                   : "text-slate-400 border-white/10 bg-[#111C21]/75 hover:text-slate-200"
               }`}
             >
-              {pill.id === "telegram" && <Icon3D name="telegram-3d" glow="none" className="w-4 h-4" />}
-              {pill.id === "twitter" && <Icon3D name="x-3d" glow="none" className="w-4 h-4" />}
-              {pill.id === "tiktok" && <Icon3D name="tiktok-3d" glow="none" className="w-4 h-4" />}
-              {pill.id === "sponsored" && <Icon3D name="megaphone" glow="none" className="w-4 h-4" />}
+              {pill.id === "telegram" && <Icon3D name="telegram-3d" glow="none" className="w-5 h-5" />}
+              {pill.id === "twitter" && <Icon3D name="x-3d" glow="none" className="w-5 h-5" />}
+              {pill.id === "tiktok" && <Icon3D name="tiktok-3d" glow="none" className="w-5 h-5" />}
+              {pill.id === "sponsored" && <Icon3D name="megaphone" glow="none" className="w-5 h-5" />}
               <span>{pill.label}</span>
             </button>
           );

@@ -122,34 +122,33 @@ export function WatchEarnCard({
       <div className="pointer-events-none absolute -bottom-10 -left-10 w-28 h-28 rounded-full bg-gold/10 blur-2xl" />
 
       {/* Header */}
-      <div className="relative z-10 flex items-center justify-between gap-2.5">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="relative shrink-0 flex items-center justify-center">
-            <div className="pointer-events-none absolute inset-1 rounded-full bg-mint/20 blur-md" />
-            <Icon3D
-              name="watch-ads"
-              alt="Watch & Earn"
-              float
-              glow="gold"
-              className="relative z-10 w-14 h-14"
-            />
-          </div>
-          <div className="min-w-0">
-            <h3 className="text-sm font-extrabold text-white truncate">
+      <div className="relative z-10 flex items-start gap-3">
+        <div className="relative shrink-0 flex items-center justify-center">
+          <div className="pointer-events-none absolute inset-1 rounded-full bg-mint/20 blur-md" />
+          <Icon3D
+            name="watch-ads"
+            alt="Watch & Earn"
+            float
+            glow="gold"
+            className="relative z-10 w-12 h-12 shrink-0"
+          />
+        </div>
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[15px] leading-tight font-extrabold text-white">
               Watch &amp; Earn USDT
             </h3>
-            <p className="text-[11px] text-slate-300/80 truncate">
-              {isCoolingDown
-                ? `Next ad in ${formatMMSS(cooldownSec)}`
-                : "Watch a short video for instant S2S USDT"}
-            </p>
+            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gradient-to-r from-emeraldBrand/25 to-gold/15 border border-mint/40 text-[10px] font-mono font-bold text-mint whitespace-nowrap shadow-[0_0_16px_rgba(52,211,153,0.18)]">
+              <Sparkles className="w-2.5 h-2.5 text-gold shrink-0" />
+              <span>+${payout.toFixed(4)} / Ad</span>
+            </span>
           </div>
+          <p className="text-[11px] text-slate-300/85 leading-snug">
+            {isCoolingDown
+              ? `Next ad in ${formatMMSS(cooldownSec)}`
+              : "Watch a short video for instant S2S USDT"}
+          </p>
         </div>
-
-        <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gradient-to-r from-emeraldBrand/25 to-gold/15 border border-mint/40 text-[11px] font-mono font-bold text-mint shadow-[0_0_16px_rgba(52,211,153,0.18)]">
-          <Sparkles className="w-3 h-3 text-gold" />
-          <span>+${payout.toFixed(4)} / Ad</span>
-        </span>
       </div>
 
       {/* Daily Quota Bar */}

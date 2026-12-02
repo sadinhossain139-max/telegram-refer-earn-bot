@@ -23,6 +23,7 @@ import {
   copyToClipboard,
   haptic,
   openExternalLink,
+  openTelegramLink,
   setupBackButton,
 } from "../lib/tg";
 import { formatShortDate } from "../lib/time";
@@ -503,9 +504,12 @@ export function PayoutPage({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1.5 mb-2">
-                      <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-emeraldBrand/40 flex items-center justify-center shrink-0">
-                        <Bep20Logo className="w-5 h-5" />
-                      </div>
+                      <Icon3D
+                        name="usdt-coin"
+                        alt="USDT BEP-20"
+                        glow="none"
+                        className="w-7 h-7 shrink-0"
+                      />
                       <span
                         className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-wide ${
                           feeZero
@@ -670,16 +674,22 @@ export function PayoutPage({
           {/* 4. Withdraw Form with Live Fee Breakdown */}
           <section className="tm-glass-card p-4 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 <Icon3D
                   name="crypto-wallet"
                   alt="Request Payout"
+                  float
                   glow="gold"
-                  className="w-8 h-8"
+                  className="w-12 h-12 shrink-0"
                 />
-                <h3 className="text-sm font-bold text-white">Request Payout</h3>
+                <div>
+                  <h3 className="text-sm font-extrabold text-white">Request Payout</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Fast manual &amp; on-chain USDT settlement
+                  </p>
+                </div>
               </div>
-              <span className="text-[11px] font-semibold text-slate-400">
+              <span className="text-[11px] font-semibold text-slate-400 shrink-0">
                 Min: <span className="font-mono text-gold">${safeFixed(minWithdraw, 2)}</span>
               </span>
             </div>
@@ -774,22 +784,52 @@ export function PayoutPage({
         </>
       )}
 
-      {/* 5. Upgraded Withdrawal History List */}
-      <section className="space-y-2.5">
-        <div className="flex items-center justify-between px-0.5">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-            Withdrawal History
-          </h3>
-          <span className="text-[11px] font-semibold text-slate-500">
-            {withdrawals.length} Total
+      {/* 5. Verified On-Chain Payouts & Withdrawal History Showcase */}
+      <section className="tm-glass-card p-4 space-y-3.5 border-mint/25">
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Icon3D
+              name="verified-shield"
+              alt="Verified On-Chain Payouts"
+              className="w-9 h-9 shrink-0"
+            />
+            <div className="min-w-0">
+              <h3 className="text-sm font-extrabold text-white leading-tight">
+                Verified On-Chain Payouts
+              </h3>
+              <p className="text-[11px] text-slate-400 leading-snug">
+                {withdrawals.length} {withdrawals.length === 1 ? "receipt" : "receipts"} &bull; Public BSC proofs
+              </p>
+            </div>
+          </div>
+
+          <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/20 border border-mint/45 text-[10px] font-extrabold text-mint shadow-[0_0_14px_rgba(52,211,153,0.28)]">
+            <span className="w-1.5 h-1.5 rounded-full bg-mint animate-pulse" />
+            <span>Live Proofs</span>
           </span>
         </div>
 
+        {/* Official Payouts Channel CTA (reusing existing settings.payout_channel_url) */}
+        {settings?.payout_channel_url && (
+          <button
+            type="button"
+            onClick={() => {
+              haptic("light");
+              openTelegramLink(settings.payout_channel_url);
+            }}
+            className="w-full tm-btn-3d-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-1.5"
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+            <span>Open Official Payouts Channel</span>
+            <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+          </button>
+        )}
+
         {withdrawals.length === 0 ? (
-          <div className="tm-glass-card p-6 text-center space-y-1.5">
-            <Sparkles className="w-6 h-6 text-slate-500 mx-auto" />
-            <p className="text-xs font-bold text-slate-300">No Withdrawals Yet</p>
-            <p className="text-[11px] text-slate-500">
+          <div className="p-5 rounded-2xl bg-[#0B1215]/70 border border-white/5 text-center space-y-1.5">
+            <Sparkles className="w-5 h-5 text-mint/70 mx-auto" />
+            <p className="text-xs font-bold text-slate-200">No Withdrawals Yet</p>
+            <p className="text-[11px] text-slate-400">
               Complete tasks and request your first USDT payout above.
             </p>
           </div>
@@ -827,11 +867,14 @@ export function PayoutPage({
               const StatusIcon = statusMeta.Icon;
 
               return (
-                <div key={w.id} className="tm-glass-card p-3.5 space-y-2.5">
+                <div
+                  key={w.id}
+                  className="p-3.5 rounded-2xl bg-[#0B1215]/80 border border-emerald-400/15 space-y-2.5"
+                >
                   <div className="flex items-start justify-between gap-2">
                     <div className="space-y-1 min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0B1215] border border-white/10 text-[10px] font-bold text-slate-200">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#111C21] border border-white/10 text-[10px] font-bold text-slate-200">
                           {isRowUid ? (
                             <BinanceLogo className="w-3 h-3" />
                           ) : (
@@ -851,7 +894,7 @@ export function PayoutPage({
                         )}
                       </div>
 
-                      <p className="font-mono text-sm font-extrabold text-white">
+                      <p className="font-mono text-sm font-extrabold text-white tabular-nums">
                         ${safeFixed(net, 4)}{" "}
                         <span className="text-[11px] font-semibold text-emerald-300/80">
                           net
@@ -863,42 +906,45 @@ export function PayoutPage({
                       </p>
                     </div>
 
-                    <span
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-bold shrink-0 ${statusMeta.cls}`}
-                    >
-                      <StatusIcon className="w-3 h-3" />
-                      <span>{statusMeta.label}</span>
-                    </span>
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-bold ${statusMeta.cls}`}
+                      >
+                        <StatusIcon className="w-3 h-3" />
+                        <span>{statusMeta.label}</span>
+                      </span>
+
+                      {w.tx_hash && !isRowUid && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptic("light");
+                            openExternalLink(`https://bscscan.com/tx/${w.tx_hash}`);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/15 border border-mint/45 hover:bg-emeraldBrand/25 text-[10px] font-extrabold text-mint shadow-[0_0_12px_rgba(52,211,153,0.18)] active:scale-95 transition-all"
+                        >
+                          <span>Verify on BscScan</span>
+                          <ArrowUpRight className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
-                  {/* TxHash / Binance Order Ref */}
-                  {w.tx_hash &&
-                    (isRowUid ? (
-                      <button
-                        type="button"
-                        onClick={() => handleCopyRef(w.id, w.tx_hash)}
-                        className="w-full py-2 px-3 rounded-xl bg-[#0B1215]/80 border border-white/10 hover:border-mint/35 text-[11px] font-mono text-emerald-200 flex items-center justify-between gap-2 active:scale-[0.99] transition-all"
-                      >
-                        <span className="truncate">Ref: {w.tx_hash}</span>
-                        {copiedRefId === w.id ? (
-                          <Check className="w-3.5 h-3.5 text-mint shrink-0" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        )}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          haptic("light");
-                          openExternalLink(`https://bscscan.com/tx/${w.tx_hash}`);
-                        }}
-                        className="w-full py-2 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/30 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.99] transition-all"
-                      >
-                        <span>View on BscScan</span>
-                        <ArrowUpRight className="w-3.5 h-3.5" />
-                      </button>
-                    ))}
+                  {/* Binance Order Ref (copyable) */}
+                  {w.tx_hash && isRowUid && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyRef(w.id, w.tx_hash)}
+                      className="w-full py-2 px-3 rounded-xl bg-[#111C21]/90 border border-white/10 hover:border-mint/35 text-[11px] font-mono text-emerald-200 flex items-center justify-between gap-2 active:scale-[0.99] transition-all"
+                    >
+                      <span className="truncate">Ref: {w.tx_hash}</span>
+                      {copiedRefId === w.id ? (
+                        <Check className="w-3.5 h-3.5 text-mint shrink-0" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                    </button>
+                  )}
                 </div>
               );
             })}

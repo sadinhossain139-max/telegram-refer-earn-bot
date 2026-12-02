@@ -396,11 +396,11 @@ export function RewardsPage({
               <div className="relative shrink-0 flex items-center justify-center">
                 <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/20 blur-lg scale-110" />
                 <Icon3D
-                  name="streak-bolt"
+                  name="gift-box"
                   alt="Bonus Quests"
                   float
                   glow="gold"
-                  className="relative z-10 w-20 h-20"
+                  className="relative z-10 w-16 h-16 shrink-0"
                 />
               </div>
             </div>
@@ -572,7 +572,7 @@ export function RewardsPage({
                       alt="Referral Rewards"
                       float
                       glow="gold"
-                      className="relative z-10 w-20 h-20"
+                      className="relative z-10 w-16 h-16 shrink-0"
                     />
                   </div>
                 </div>
@@ -957,7 +957,7 @@ export function RewardsPage({
                   alt="Global Leaderboard"
                   float
                   glow="gold"
-                  className="relative z-10 w-20 h-20"
+                  className="relative z-10 w-16 h-16 shrink-0"
                 />
               </div>
             </div>

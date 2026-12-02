@@ -353,7 +353,7 @@ export function ProfilePage({
                 <Icon3D
                   name="verified-shield"
                   alt="Verified Account Health"
-                  className="w-6 h-6"
+                  className="w-7 h-7 shrink-0"
                 />
               ) : (
                 <AlertTriangle
