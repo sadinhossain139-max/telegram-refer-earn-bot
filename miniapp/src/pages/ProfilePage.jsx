@@ -290,16 +290,16 @@ export function ProfilePage({
       <motion.section
         initial={animationsEnabled ? { opacity: 0, y: 8 } : false}
         animate={{ opacity: 1, y: 0 }}
-        className="tm-card-glow p-5"
+        className="tm-hero-gradient p-5"
       >
-        <div className="flex items-start justify-between gap-3">
+        <div className="relative z-10 flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
             {photoUrl ? (
               <img
                 src={photoUrl}
                 alt={user?.full_name || "User"}
                 onError={() => setAvatarFailed(true)}
-                className="w-13 h-13 w-[52px] h-[52px] rounded-2xl object-cover border border-mint/40 shrink-0"
+                className="w-[52px] h-[52px] rounded-2xl object-cover border border-mint/45 shadow-[0_8px_20px_rgba(38,161,123,0.3)] shrink-0"
               />
             ) : (
               <div className="w-[52px] h-[52px] rounded-2xl bg-gradient-to-br from-emeraldBrand to-mint text-[#05110E] font-extrabold text-xl flex items-center justify-center shrink-0 shadow-emerald-glow">
@@ -312,14 +312,14 @@ export function ProfilePage({
                 {user?.full_name || "Miner"}
               </h2>
               {user?.username && (
-                <p className="text-xs text-emerald-300/85 truncate">
+                <p className="text-xs text-emerald-300/90 truncate">
                   @{user.username}
                 </p>
               )}
               <button
                 type="button"
                 onClick={handleCopyId}
-                className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 hover:text-slate-200"
+                className="mt-1 inline-flex items-center gap-1 text-[11px] font-mono text-slate-300/80 hover:text-white"
               >
                 <span>ID: {user?.user_id}</span>
                 {copiedId ? (
@@ -332,12 +332,12 @@ export function ProfilePage({
           </div>
 
           {user?.ip_is_duplicate ? (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gold/15 border border-gold/35 text-[10px] font-bold text-gold shrink-0">
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gold/15 border border-gold/40 text-[10px] font-bold text-gold shrink-0">
               <ShieldAlert className="w-3.5 h-3.5" />
               <span>Shared Network</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/20 border border-mint/40 text-[10px] font-bold text-mint shadow-[0_0_12px_rgba(52,211,153,0.22)] shrink-0">
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>IP Verified</span>
             </span>
@@ -345,7 +345,7 @@ export function ProfilePage({
         </div>
 
         {/* Account Health / Warning Meter */}
-        <div className="mt-4 p-3.5 rounded-2xl bg-[#0B1215]/80 border border-white/10">
+        <div className="relative z-10 mt-4 p-3.5 rounded-2xl bg-[#0B1215]/75 backdrop-blur-md border border-white/10">
           <div className="flex items-center justify-between text-xs mb-2">
             <span className="font-semibold text-slate-300 flex items-center gap-1.5">
               <AlertTriangle
@@ -396,7 +396,7 @@ export function ProfilePage({
 
       {/* 1.5 Connected X (Twitter) Account Card */}
       {xTasksEnabled && (
-        <section className="tm-card p-4">
+        <section className="tm-glass-card p-4">
           {!xAccount ? (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
@@ -419,7 +419,7 @@ export function ProfilePage({
                   haptic("medium");
                   onOpenXConnect?.();
                 }}
-                className="w-full tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
+                className="w-full tm-btn-3d-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
               >
                 <XBrandIcon className="w-3.5 h-3.5" />
                 <span>Connect X Account</span>
@@ -429,7 +429,7 @@ export function ProfilePage({
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center text-white shrink-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/35 flex items-center justify-center text-white shrink-0">
                     <XBrandIcon className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
@@ -441,7 +441,7 @@ export function ProfilePage({
                     </p>
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emeraldBrand/20 border border-mint/40 text-[10px] font-bold text-mint shadow-[0_0_12px_rgba(52,211,153,0.2)] shrink-0">
                   <ShieldCheck className="w-3 h-3" />
                   <span>Verified</span>
                 </span>
@@ -477,7 +477,7 @@ export function ProfilePage({
                   type="button"
                   disabled={syncingX}
                   onClick={handleSyncXStats}
-                  className="w-full py-2.5 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/45 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all disabled:opacity-60"
+                  className="w-full tm-btn-3d-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
                   {syncingX ? (
                     <>
@@ -492,7 +492,7 @@ export function ProfilePage({
                   )}
                 </button>
               ) : (
-                <div className="w-full py-2 px-3 rounded-xl bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
+                <div className="w-full py-2 px-3 rounded-full bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
                   {formatNextSyncRemaining(xAccount.next_sync_at)}
                 </div>
               )}
@@ -503,7 +503,7 @@ export function ProfilePage({
 
       {/* 1.6 Connected TikTok Account Card */}
       {ttTasksEnabled && (
-        <section className="tm-card p-4">
+        <section className="tm-glass-card p-4">
           {!tiktokAccount ? (
             <div className="space-y-3">
               <div className="flex items-center gap-3">
@@ -526,7 +526,7 @@ export function ProfilePage({
                   haptic("medium");
                   onOpenTikTokConnect?.();
                 }}
-                className="w-full tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
+                className="w-full tm-btn-3d-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
               >
                 <TikTokLogo className="w-4 h-4" />
                 <span>Connect TikTok</span>
@@ -536,7 +536,7 @@ export function ProfilePage({
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center overflow-hidden shrink-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/35 flex items-center justify-center overflow-hidden shrink-0">
                     <TikTokLogo className="w-8 h-8" />
                   </div>
                   <div className="min-w-0">
@@ -548,7 +548,7 @@ export function ProfilePage({
                     </p>
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emeraldBrand/20 border border-mint/35 text-[10px] font-bold text-mint shrink-0">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emeraldBrand/20 border border-mint/40 text-[10px] font-bold text-mint shadow-[0_0_12px_rgba(52,211,153,0.2)] shrink-0">
                   <ShieldCheck className="w-3 h-3" />
                   <span>Verified</span>
                 </span>
@@ -594,7 +594,7 @@ export function ProfilePage({
                   type="button"
                   disabled={syncingTikTok}
                   onClick={handleSyncTikTokStats}
-                  className="w-full py-2.5 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/45 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all disabled:opacity-60"
+                  className="w-full tm-btn-3d-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
                   {syncingTikTok ? (
                     <>
@@ -609,7 +609,7 @@ export function ProfilePage({
                   )}
                 </button>
               ) : (
-                <div className="w-full py-2 px-3 rounded-xl bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
+                <div className="w-full py-2 px-3 rounded-full bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-400 text-center">
                   {formatNextSyncRemaining(tiktokAccount.next_sync_at)}
                 </div>
               )}
@@ -619,7 +619,7 @@ export function ProfilePage({
       )}
 
       {/* 2. Referral Hub */}
-      <section className="tm-card p-4 space-y-3.5">
+      <section className="tm-glass-card p-4 space-y-3.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Users className="w-4 h-4 text-gold" />
@@ -664,7 +664,7 @@ export function ProfilePage({
             haptic("light");
             onNavigateRewardsTiers?.();
           }}
-          className="w-full py-2.5 px-3 rounded-xl bg-emeraldBrand/15 border border-mint/35 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
+          className="w-full py-2.5 px-3 rounded-full bg-emeraldBrand/15 border border-mint/35 hover:bg-emeraldBrand/25 text-xs font-bold text-mint flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
         >
           <Trophy className="w-3.5 h-3.5 text-gold" />
           <span>View Tiers &amp; Rank &rarr;</span>
@@ -679,7 +679,7 @@ export function ProfilePage({
             <button
               type="button"
               onClick={handleCopyRef}
-              className="py-2 px-3 rounded-xl bg-[#111C21] border border-emerald-400/25 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+              className="py-2 px-3 rounded-full bg-[#111C21] border border-emerald-400/25 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
             >
               {copiedRef ? (
                 <>
@@ -696,7 +696,7 @@ export function ProfilePage({
             <button
               type="button"
               onClick={handleShareTelegram}
-              className="tm-btn-emerald py-2 px-3 text-xs flex items-center justify-center gap-1.5"
+              className="tm-btn-3d-emerald py-2 px-3 text-xs flex items-center justify-center gap-1.5"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Share to Telegram</span>
@@ -759,7 +759,7 @@ export function ProfilePage({
       </section>
 
       {/* 3. Settings Panel */}
-      <section className="tm-card p-4 space-y-3">
+      <section className="tm-glass-card p-4 space-y-3">
         <div className="flex items-center gap-2">
           <Sliders className="w-4 h-4 text-mint" />
           <h3 className="text-sm font-bold text-white">Settings &amp; Utilities</h3>

@@ -23,6 +23,7 @@ import { haptic, openExternalLink, openTelegramLink } from "../lib/tg";
 import { formatShortDate, formatUsdt, getCountdownState } from "../lib/time";
 import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
 import { AdsgramTaskCard } from "../components/AdsgramTaskCard";
+import { Icon3D } from "../components/Icon3D";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const X_ACTION_TAGS = {
@@ -42,7 +43,7 @@ function TasksSkeleton() {
   return (
     <div className="space-y-3">
       {[1, 2, 3].map((n) => (
-        <div key={n} className="tm-card p-4 space-y-3">
+        <div key={n} className="tm-glass-card p-4 space-y-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl tm-skeleton" />
             <div className="flex-1 space-y-2">
@@ -51,8 +52,8 @@ function TasksSkeleton() {
             </div>
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <div className="h-10 rounded-xl tm-skeleton" />
-            <div className="h-10 rounded-xl tm-skeleton" />
+            <div className="h-10 rounded-full tm-skeleton" />
+            <div className="h-10 rounded-full tm-skeleton" />
           </div>
         </div>
       ))}
@@ -340,10 +341,53 @@ export function TasksPage({
           Date.parse(tiktokAccount.next_sync_at) <= Date.now()))
   );
 
+  const totalAvailableUsdt = useMemo(
+    () => available.reduce((sum, t) => sum + Number(t.reward || 0), 0),
+    [available]
+  );
+
   return (
     <div className="space-y-3.5" data-tick={nowTick}>
+      {/* Compact 3D Tasks Hero Header Strip */}
+      <section className="tm-hero-gradient px-4 py-3.5">
+        <div className="pointer-events-none absolute -top-10 -right-8 w-28 h-28 rounded-full bg-mint/20 blur-2xl" />
+        <div className="relative z-10 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="relative shrink-0">
+              <div className="pointer-events-none absolute inset-1 rounded-full bg-mint/25 blur-md" />
+              <Icon3D
+                name="telegram-3d"
+                alt="Available Tasks"
+                float
+                className="relative z-10 w-14 h-14"
+              />
+            </div>
+            <div className="min-w-0">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-200/80">
+                Earn Center
+              </p>
+              <h2 className="text-base font-extrabold text-white truncate">
+                {available.length} Live {available.length === 1 ? "Task" : "Tasks"}
+              </h2>
+              <p className="text-[11px] text-emerald-100/75 truncate">
+                Instant verification &amp; automatic USDT credit
+              </p>
+            </div>
+          </div>
+
+          <div className="shrink-0 px-3 py-1.5 rounded-2xl bg-[#0B1215]/75 border border-mint/35 text-right shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]">
+            <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
+              Pool
+            </p>
+            <p className="font-mono text-xs font-extrabold text-mint tabular-nums">
+              +${formatUsdt(totalAvailableUsdt, 4)}
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Primary Segmented Control */}
-      <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#111C21]/90 border border-emerald-400/15">
+      <div className="tm-segmented-bar grid grid-cols-3 gap-1 p-1">
         {segments.map((seg) => {
           const active = subTab === seg.id;
           return (
@@ -364,7 +408,7 @@ export function TasksPage({
                 <motion.div
                   layoutId="tasksSegmentPill"
                   transition={{ type: "spring", stiffness: 430, damping: 32 }}
-                  className="absolute inset-0 rounded-xl bg-gradient-to-r from-[#26A17B] to-[#34D399]"
+                  className="absolute inset-0 rounded-xl tm-segmented-active"
                 />
               )}
               <span className="relative z-10 inline-flex items-center gap-1">
@@ -400,10 +444,10 @@ export function TasksPage({
                   setPlatformFilter(pill.id);
                 }
               }}
-              className={`relative shrink-0 px-3 py-1.5 rounded-full text-[11px] font-bold border transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+              className={`relative shrink-0 px-3 py-1.5 rounded-full text-[11px] font-bold border transition-all flex items-center gap-1.5 whitespace-nowrap ${
                 active
-                  ? "text-mint border-mint/45 bg-emeraldBrand/15"
-                  : "text-slate-400 border-white/10 bg-[#111C21]/70 hover:text-slate-200"
+                  ? "text-mint border-mint/50 bg-emeraldBrand/20 shadow-[0_0_14px_rgba(52,211,153,0.2)]"
+                  : "text-slate-400 border-white/10 bg-[#111C21]/75 hover:text-slate-200"
               }`}
             >
               {pill.id === "telegram" && <TelegramLogo className="w-4 h-4 shrink-0" />}
@@ -439,8 +483,8 @@ export function TasksPage({
               )}
 
               {platformFilter === "sponsored" ? null : filteredAvailable.length === 0 ? (
-                <div className="tm-card p-7 text-center">
-                  <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-emeraldBrand/15 border border-emerald-400/20 flex items-center justify-center">
+                <div className="tm-glass-card p-7 text-center">
+                  <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-emeraldBrand/15 border border-emerald-400/25 flex items-center justify-center">
                     <Sparkles className="w-6 h-6 text-mint" />
                   </div>
                   <h3 className="text-sm font-bold text-white">
@@ -541,11 +585,11 @@ export function TasksPage({
                           : { x: 0 }
                       }
                       transition={{ duration: 0.42 }}
-                      className={`tm-card p-4 transition-all ${
+                      className={`tm-glass-card p-4 transition-all ${
                         isDeepLinked
                           ? "border-gold/60 ring-2 ring-gold/30 shadow-gold-glow"
                           : isReady
-                          ? "border-mint/40"
+                          ? "border-mint/45 shadow-[0_0_22px_rgba(52,211,153,0.16)]"
                           : ""
                       }`}
                     >
@@ -605,11 +649,11 @@ export function TasksPage({
                           </div>
                         </div>
 
-                        <div className="shrink-0 px-2.5 py-1.5 rounded-xl bg-emeraldBrand/20 border border-mint/35 text-right">
+                        <div className="shrink-0 px-2.5 py-1.5 rounded-xl bg-emeraldBrand/20 border border-mint/45 shadow-[0_0_16px_rgba(52,211,153,0.22)] text-right">
                           <p className="font-mono text-xs font-extrabold text-mint leading-none">
                             +${formatUsdt(task.reward, 4)}
                           </p>
-                          <p className="text-[9px] font-bold text-emerald-200/75 uppercase mt-0.5">
+                          <p className="text-[9px] font-bold text-emerald-200/80 uppercase mt-0.5">
                             USDT
                           </p>
                         </div>
@@ -720,7 +764,7 @@ export function TasksPage({
                             haptic("medium");
                             onOpenXConnect?.();
                           }}
-                          className="mt-4 w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#F3BA2F]/25 to-[#F3BA2F]/15 border border-[#F3BA2F]/45 text-xs font-extrabold text-gold shadow-gold-glow flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
+                          className="mt-4 w-full tm-btn-3d-gold py-3 px-4 text-xs flex items-center justify-center gap-2"
                         >
                           <XBrandIcon className="w-3.5 h-3.5" />
                           <span>Connect X Account to Unlock</span>
@@ -732,7 +776,7 @@ export function TasksPage({
                             haptic("medium");
                             onOpenTikTokConnect?.();
                           }}
-                          className="mt-4 w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#26A17B]/30 via-[#34D399]/20 to-[#F3BA2F]/20 border border-mint/45 text-xs font-extrabold text-mint shadow-mint-glow flex items-center justify-center gap-2 active:scale-[0.98] transition-all"
+                          className="mt-4 w-full tm-btn-3d-emerald py-3 px-4 text-xs flex items-center justify-center gap-2"
                         >
                           <TikTokLogo className="w-4 h-4" />
                           <span>Connect TikTok to Unlock</span>
@@ -752,7 +796,7 @@ export function TasksPage({
                             <button
                               type="button"
                               disabled
-                              className="flex-1 py-2.5 px-3 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-500 flex items-center justify-center gap-1.5 cursor-not-allowed"
+                              className="flex-1 py-2.5 px-3 rounded-full bg-white/5 border border-white/10 text-xs font-bold text-slate-500 flex items-center justify-center gap-1.5 cursor-not-allowed"
                             >
                               <Lock className="w-3.5 h-3.5" />
                               <span>Locked</span>
@@ -762,7 +806,7 @@ export function TasksPage({
                                 type="button"
                                 disabled={syncingX}
                                 onClick={handleQuickSyncX}
-                                className="px-3 py-2.5 rounded-xl bg-emeraldBrand/15 border border-mint/35 text-xs font-bold text-mint flex items-center gap-1.5"
+                                className="px-3.5 py-2.5 rounded-full bg-emeraldBrand/15 border border-mint/35 text-xs font-bold text-mint flex items-center gap-1.5"
                               >
                                 {syncingX ? (
                                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -791,7 +835,7 @@ export function TasksPage({
                             <button
                               type="button"
                               disabled
-                              className="flex-1 py-2.5 px-3 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-500 flex items-center justify-center gap-1.5 cursor-not-allowed"
+                              className="flex-1 py-2.5 px-3 rounded-full bg-white/5 border border-white/10 text-xs font-bold text-slate-500 flex items-center justify-center gap-1.5 cursor-not-allowed"
                             >
                               <Lock className="w-3.5 h-3.5" />
                               <span>Locked</span>
@@ -801,7 +845,7 @@ export function TasksPage({
                                 type="button"
                                 disabled={syncingTikTok}
                                 onClick={handleQuickSyncTikTok}
-                                className="px-3 py-2.5 rounded-xl bg-emeraldBrand/15 border border-mint/35 text-xs font-bold text-mint flex items-center gap-1.5"
+                                className="px-3.5 py-2.5 rounded-full bg-emeraldBrand/15 border border-mint/35 text-xs font-bold text-mint flex items-center gap-1.5"
                               >
                                 {syncingTikTok ? (
                                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -818,7 +862,7 @@ export function TasksPage({
                           <button
                             type="button"
                             onClick={() => handleOpenTaskLink(task)}
-                            className="py-2.5 px-3 rounded-xl bg-[#0B1215]/90 border border-emerald-400/25 hover:border-emerald-400/45 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+                            className="py-2.5 px-3 rounded-full bg-[#0B1215]/90 border border-emerald-400/25 hover:border-emerald-400/50 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
                           >
                             <span>
                               {isTikTok
@@ -834,7 +878,7 @@ export function TasksPage({
                             type="button"
                             disabled={isVerifying || cdSec > 0}
                             onClick={() => handleVerifyClaim(task)}
-                            className="tm-btn-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
+                            className="tm-btn-3d-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
                           >
                             {isVerifying ? (
                               <>
@@ -872,8 +916,8 @@ export function TasksPage({
               className="space-y-3"
             >
               {filteredMonitoring.length === 0 ? (
-                <div className="tm-card p-7 text-center">
-                  <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-emeraldBrand/15 border border-emerald-400/20 flex items-center justify-center">
+                <div className="tm-glass-card p-7 text-center">
+                  <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-emeraldBrand/15 border border-emerald-400/25 flex items-center justify-center">
                     <ShieldCheck className="w-6 h-6 text-mint" />
                   </div>
                   <h3 className="text-sm font-bold text-white">
@@ -894,7 +938,7 @@ export function TasksPage({
                     serverOffsetMs
                   );
                   return (
-                    <div key={item.user_task_id} className="tm-card p-4 space-y-3">
+                    <div key={item.user_task_id} className="tm-glass-card p-4 space-y-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-3 min-w-0">
                           {isTikTok ? (
@@ -941,9 +985,9 @@ export function TasksPage({
                       </div>
 
                       <div>
-                        <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                        <div className="w-full h-2 rounded-full bg-[#0B1215]/90 border border-white/10 overflow-hidden p-[1px]">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-emeraldBrand to-mint transition-all duration-500"
+                            className="h-full rounded-full bg-gradient-to-r from-emeraldBrand to-mint shadow-[0_0_10px_rgba(52,211,153,0.5)] transition-all duration-500"
                             style={{ width: `${cd.progressPct}%` }}
                           />
                         </div>
@@ -982,7 +1026,7 @@ export function TasksPage({
               className="space-y-2.5"
             >
               {filteredHistory.length === 0 ? (
-                <div className="tm-card p-7 text-center">
+                <div className="tm-glass-card p-7 text-center">
                   <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center">
                     <History className="w-6 h-6 text-slate-400" />
                   </div>
@@ -998,8 +1042,8 @@ export function TasksPage({
                   return (
                     <div
                       key={item.user_task_id}
-                      className={`tm-card p-3.5 flex items-center justify-between gap-3 ${
-                        isPenalized ? "border-red-500/30" : "border-emerald-400/20"
+                      className={`tm-glass-card p-3.5 flex items-center justify-between gap-3 ${
+                        isPenalized ? "border-red-500/35" : "border-emerald-400/25"
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">

@@ -27,6 +27,7 @@ import {
 } from "../lib/tg";
 import { formatShortDate } from "../lib/time";
 import { BinanceLogo, Bep20Logo } from "../components/BrandIcons";
+import { Icon3D } from "../components/Icon3D";
 import { RollingNumber } from "../components/RollingNumber";
 
 const BEP20_RE = /^0x[a-fA-F0-9]{40}$/;
@@ -357,31 +358,58 @@ export function PayoutPage({
 
   return (
     <div className="space-y-4">
-      {/* 1. Balance Overview Card */}
-      <section className="tm-card-glow p-5 relative overflow-hidden">
-        <div className="pointer-events-none absolute -top-10 -right-10 w-32 h-32 rounded-full bg-mint/15 blur-2xl" />
-        <div className="relative z-10 flex items-center justify-between gap-2">
-          <div>
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-200/75">
-              Withdrawable Balance
-            </p>
-            <div className="mt-1 flex items-baseline gap-2">
-              <RollingNumber
-                value={balance}
-                decimals={4}
-                prefix="$"
-                animate={animationsEnabled}
-                className="text-3xl font-extrabold text-white"
+      {/* 1. 3D Wallet Activity Hero Header */}
+      <section className="tm-hero-gradient p-5">
+        <div className="pointer-events-none absolute -top-12 -right-10 w-36 h-36 rounded-full bg-gold/18 blur-3xl" />
+        <div className="pointer-events-none absolute -bottom-10 -left-10 w-32 h-32 rounded-full bg-mint/15 blur-2xl" />
+
+        <div className="relative z-10 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="relative shrink-0 flex items-center justify-center">
+              <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/25 blur-lg scale-110" />
+              <Icon3D
+                name="usdt-coin"
+                alt="USDT Balance"
+                float
+                glow="gold"
+                className="relative z-10 w-16 h-16"
               />
-              <span className="text-xs font-bold text-mint">USDT</span>
+            </div>
+
+            <div className="min-w-0">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-200/80">
+                Withdrawable Balance
+              </p>
+              <div className="mt-0.5 flex items-baseline gap-1.5 flex-wrap">
+                <RollingNumber
+                  value={balance}
+                  decimals={4}
+                  prefix="$"
+                  animate={animationsEnabled}
+                  className="text-3xl font-extrabold text-white tabular-nums"
+                />
+                <span className="text-xs font-extrabold text-mint">USDT</span>
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                {pmConfig.binance_uid.enabled && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#0B1215]/70 border border-gold/30 text-[9px] font-bold text-gold">
+                    Binance UID
+                  </span>
+                )}
+                {pmConfig.bep20.enabled && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#0B1215]/70 border border-mint/30 text-[9px] font-bold text-mint">
+                    BEP-20
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="text-right">
-            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          <div className="text-right shrink-0 px-2.5 py-1.5 rounded-2xl bg-[#0B1215]/70 border border-white/10">
+            <p className="text-[9px] font-bold uppercase tracking-wider text-slate-400">
               In Pending
             </p>
-            <p className="font-mono text-sm font-extrabold text-gold mt-0.5">
+            <p className="font-mono text-xs font-extrabold text-gold mt-0.5 tabular-nums">
               ${safeFixed(pendingTotal, 4)}
             </p>
           </div>
@@ -390,7 +418,7 @@ export function PayoutPage({
 
       {/* 2. Multi-Payment Method Selector */}
       {enabledMethods.length === 0 ? (
-        <section className="tm-card p-5 text-center space-y-2 border-gold/30">
+        <section className="tm-glass-card p-5 text-center space-y-2 border-gold/30">
           <Lock className="w-7 h-7 text-gold mx-auto" />
           <h3 className="text-sm font-bold text-white">Withdrawals Temporarily Paused</h3>
           <p className="text-xs text-slate-400">
@@ -426,10 +454,10 @@ export function PayoutPage({
                         setSelectedMethod("binance_uid");
                       }
                     }}
-                    className={`p-3.5 rounded-2xl text-left transition-all active:scale-[0.98] relative overflow-hidden border ${
+                    className={`tm-glass-card p-3.5 text-left transition-all active:scale-[0.98] relative overflow-hidden ${
                       active
-                        ? "bg-gradient-to-br from-[#162825] to-[#111C21] border-mint/70 shadow-[0_0_22px_rgba(52,211,153,0.18)]"
-                        : "bg-[#111C21]/90 border-white/10 hover:border-white/20"
+                        ? "border-mint/70 ring-1 ring-mint/35 shadow-[0_0_24px_rgba(52,211,153,0.22)]"
+                        : "hover:border-white/25"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1.5 mb-2">
@@ -468,10 +496,10 @@ export function PayoutPage({
                         setSelectedMethod("bep20");
                       }
                     }}
-                    className={`p-3.5 rounded-2xl text-left transition-all active:scale-[0.98] relative overflow-hidden border ${
+                    className={`tm-glass-card p-3.5 text-left transition-all active:scale-[0.98] relative overflow-hidden ${
                       active
-                        ? "bg-gradient-to-br from-[#1B251F] to-[#111C21] border-gold/70 shadow-[0_0_22px_rgba(243,186,47,0.18)]"
-                        : "bg-[#111C21]/90 border-white/10 hover:border-white/20"
+                        ? "border-gold/70 ring-1 ring-gold/35 shadow-[0_0_24px_rgba(243,186,47,0.22)]"
+                        : "hover:border-white/25"
                     }`}
                   >
                     <div className="flex items-center justify-between gap-1.5 mb-2">
@@ -501,7 +529,7 @@ export function PayoutPage({
           </section>
 
           {/* 3. Dynamic Destination Account Card */}
-          <section className="tm-card p-4 space-y-3">
+          <section className="tm-glass-card p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 {isUid ? (
@@ -522,7 +550,7 @@ export function PayoutPage({
                     setDestInput(savedDestination);
                     setEditingDest(true);
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-300 hover:text-white"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-300 hover:text-white"
                 >
                   <Edit3 className="w-3 h-3" />
                   <span>Edit</span>
@@ -543,7 +571,7 @@ export function PayoutPage({
                 <button
                   type="button"
                   onClick={handleCopyDestination}
-                  className="px-2.5 py-1.5 rounded-xl bg-[#111C21] border border-emerald-400/25 text-xs font-bold text-slate-200 flex items-center gap-1 shrink-0 active:scale-95 transition-transform"
+                  className="px-3 py-1.5 rounded-full bg-[#111C21] border border-emerald-400/25 text-xs font-bold text-slate-200 flex items-center gap-1 shrink-0 active:scale-95 transition-transform"
                 >
                   {copiedDest ? (
                     <>
@@ -607,7 +635,7 @@ export function PayoutPage({
                   <button
                     type="submit"
                     disabled={savingDest || !isDestValid}
-                    className="flex-1 tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    className="flex-1 tm-btn-3d-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
                   >
                     {savingDest ? (
                       <>
@@ -629,7 +657,7 @@ export function PayoutPage({
                         setDestInput(savedDestination);
                         setEditingDest(false);
                       }}
-                      className="px-3.5 py-2.5 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-300"
+                      className="px-3.5 py-2.5 rounded-full bg-white/5 border border-white/10 text-xs font-bold text-slate-300"
                     >
                       Cancel
                     </button>
@@ -640,7 +668,7 @@ export function PayoutPage({
           </section>
 
           {/* 4. Withdraw Form with Live Fee Breakdown */}
-          <section className="tm-card p-4 space-y-3.5">
+          <section className="tm-glass-card p-4 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Wallet className="w-4 h-4 text-mint" />
@@ -684,7 +712,7 @@ export function PayoutPage({
                     key={chip.label}
                     type="button"
                     onClick={() => handleQuickFill(chip.ratio)}
-                    className="py-1.5 rounded-xl bg-[#0B1215]/80 border border-emerald-400/15 hover:border-mint/45 text-[11px] font-extrabold text-emerald-200 active:scale-95 transition-all"
+                    className="py-1.5 rounded-full bg-[#0B1215]/85 border border-emerald-400/20 hover:border-mint/50 text-[11px] font-extrabold text-emerald-200 active:scale-95 transition-all"
                   >
                     {chip.label}
                   </button>
@@ -729,7 +757,7 @@ export function PayoutPage({
               <button
                 type="submit"
                 disabled={!isAmountValid || !savedDestination}
-                className="w-full tm-btn-emerald py-3.5 px-4 text-sm font-extrabold flex items-center justify-center gap-2 disabled:opacity-45"
+                className="w-full tm-btn-3d-emerald py-3.5 px-4 text-sm font-extrabold flex items-center justify-center gap-2 disabled:opacity-45"
               >
                 <ShieldCheck className="w-4 h-4" />
                 <span>
@@ -753,7 +781,7 @@ export function PayoutPage({
         </div>
 
         {withdrawals.length === 0 ? (
-          <div className="tm-card p-6 text-center space-y-1.5">
+          <div className="tm-glass-card p-6 text-center space-y-1.5">
             <Sparkles className="w-6 h-6 text-slate-500 mx-auto" />
             <p className="text-xs font-bold text-slate-300">No Withdrawals Yet</p>
             <p className="text-[11px] text-slate-500">
@@ -777,24 +805,24 @@ export function PayoutPage({
                 w.status === "approved"
                   ? {
                       label: "Paid",
-                      cls: "bg-emeraldBrand/20 text-mint border-mint/35",
+                      cls: "bg-emeraldBrand/20 text-mint border-mint/45 shadow-[0_0_12px_rgba(52,211,153,0.28)]",
                       Icon: CheckCircle2,
                     }
                   : w.status === "rejected"
                   ? {
                       label: "Refunded",
-                      cls: "bg-red-500/15 text-red-300 border-red-500/30",
+                      cls: "bg-red-500/15 text-red-300 border-red-500/35",
                       Icon: XCircle,
                     }
                   : {
                       label: "Pending",
-                      cls: "bg-gold/15 text-gold border-gold/35",
+                      cls: "bg-gold/15 text-gold border-gold/45 shadow-[0_0_12px_rgba(243,186,47,0.25)]",
                       Icon: Clock,
                     };
               const StatusIcon = statusMeta.Icon;
 
               return (
-                <div key={w.id} className="tm-card p-3.5 space-y-2.5">
+                <div key={w.id} className="tm-glass-card p-3.5 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="space-y-1 min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
@@ -889,7 +917,7 @@ export function PayoutPage({
               exit={{ y: "100%" }}
               transition={{ type: "spring", stiffness: 360, damping: 32 }}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-t-3xl bg-[#111C21] border-t border-emerald-400/25 p-5 pb-safe space-y-4 shadow-2xl"
+              className="w-full max-w-md rounded-t-3xl bg-gradient-to-b from-[#16252C] to-[#0B1215] border-t border-emerald-400/30 p-5 pb-safe space-y-4 shadow-[0_-16px_48px_rgba(0,0,0,0.7)]"
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -956,7 +984,7 @@ export function PayoutPage({
                   type="button"
                   disabled={submittingWd}
                   onClick={() => setConfirmOpen(false)}
-                  className="py-3 px-4 rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-slate-300"
+                  className="py-3 px-4 rounded-full bg-white/5 border border-white/10 text-xs font-bold text-slate-300"
                 >
                   Cancel
                 </button>
@@ -964,7 +992,7 @@ export function PayoutPage({
                   type="button"
                   disabled={submittingWd}
                   onClick={handleConfirmWithdrawal}
-                  className="tm-btn-emerald py-3 px-4 text-xs font-extrabold flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  className="tm-btn-3d-emerald py-3 px-4 text-xs font-extrabold flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
                   {submittingWd ? (
                     <>

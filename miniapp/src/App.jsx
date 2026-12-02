@@ -752,8 +752,8 @@ function TaskMineApp({ preferences, setPreferences }) {
 
   if (phase === "error") {
     return (
-      <div className="min-h-screen flex items-center justify-center px-5">
-        <div className="tm-card p-6 max-w-sm w-full text-center">
+      <div className="tm-ambient-bg min-h-screen flex items-center justify-center px-5">
+        <div className="tm-glass-card p-6 max-w-sm w-full text-center">
           <div className="mx-auto mb-4 w-14 h-14 rounded-2xl bg-red-500/15 border border-red-500/30 flex items-center justify-center">
             <ShieldAlert className="w-7 h-7 text-red-400" />
           </div>
@@ -766,7 +766,7 @@ function TaskMineApp({ preferences, setPreferences }) {
           <button
             type="button"
             onClick={bootApp}
-            className="mt-5 w-full tm-btn-emerald py-3 px-4 text-sm flex items-center justify-center gap-2"
+            className="mt-5 w-full tm-btn-3d-emerald py-3 px-4 text-sm flex items-center justify-center gap-2"
           >
             <RefreshCw className="w-4 h-4" />
             <span>Retry</span>

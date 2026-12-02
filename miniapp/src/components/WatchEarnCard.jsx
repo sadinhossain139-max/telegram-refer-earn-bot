@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Clock, Loader2, Play, Sparkles } from "lucide-react";
 import { useAdsgramController } from "../hooks/useAdsgram";
 import { haptic } from "../lib/tg";
+import { Icon3D } from "./Icon3D";
 
 function formatMMSS(totalSeconds) {
   const s = Math.max(0, Math.floor(Number(totalSeconds || 0)));
@@ -113,27 +114,30 @@ export function WatchEarnCard({
 
   return (
     <section
-      className={`tm-card relative overflow-hidden border-emerald-400/25 bg-gradient-to-br from-[#13262B]/90 via-[#111C21]/95 to-[#0D171B]/95 ${
-        compact ? "p-3.5 space-y-2.5" : "p-4 space-y-3"
+      className={`tm-glass-card relative overflow-hidden border-gold/25 ring-1 ring-inset ring-emerald-400/15 ${
+        compact ? "p-3.5 space-y-3" : "p-4 space-y-3.5"
       }`}
     >
-      <div className="pointer-events-none absolute -top-10 -right-10 w-28 h-28 rounded-full bg-mint/12 blur-2xl" />
+      <div className="pointer-events-none absolute -top-12 -right-12 w-32 h-32 rounded-full bg-mint/15 blur-2xl" />
+      <div className="pointer-events-none absolute -bottom-10 -left-10 w-28 h-28 rounded-full bg-gold/10 blur-2xl" />
 
       {/* Header */}
       <div className="relative z-10 flex items-center justify-between gap-2.5">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div
-            className={`${
-              compact ? "w-9 h-9" : "w-10 h-10"
-            } rounded-xl bg-emeraldBrand/18 border border-mint/35 flex items-center justify-center text-mint shrink-0`}
-          >
-            <Play className="w-4 h-4 fill-current" />
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="relative shrink-0 flex items-center justify-center">
+            <div className="pointer-events-none absolute inset-1 rounded-full bg-mint/20 blur-md" />
+            <Icon3D
+              name="watch-earn-3d"
+              alt="Watch & Earn"
+              float
+              className="relative z-10 w-14 h-14"
+            />
           </div>
           <div className="min-w-0">
             <h3 className="text-sm font-extrabold text-white truncate">
               Watch &amp; Earn USDT
             </h3>
-            <p className="text-[11px] text-slate-400 truncate">
+            <p className="text-[11px] text-slate-300/80 truncate">
               {isCoolingDown
                 ? `Next ad in ${formatMMSS(cooldownSec)}`
                 : "Watch a short video for instant S2S USDT"}
@@ -141,7 +145,7 @@ export function WatchEarnCard({
           </div>
         </div>
 
-        <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/18 border border-mint/35 text-[11px] font-mono font-bold text-mint">
+        <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gradient-to-r from-emeraldBrand/25 to-gold/15 border border-mint/40 text-[11px] font-mono font-bold text-mint shadow-[0_0_16px_rgba(52,211,153,0.18)]">
           <Sparkles className="w-3 h-3 text-gold" />
           <span>+${payout.toFixed(4)} / Ad</span>
         </span>
@@ -153,13 +157,13 @@ export function WatchEarnCard({
           <span className="font-semibold text-slate-300">
             {usedToday} / {dailyLimit} Watched Today
           </span>
-          <span className="font-mono font-bold text-emerald-200/85">
+          <span className="font-mono font-bold text-emerald-200/90">
             {remainingToday} left
           </span>
         </div>
-        <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+        <div className="w-full h-2 rounded-full bg-[#0B1215]/90 border border-white/10 overflow-hidden p-[1px]">
           <div
-            className="h-full rounded-full bg-gradient-to-r from-[#26A17B] to-[#34D399] transition-all duration-500"
+            className="h-full rounded-full bg-gradient-to-r from-[#26A17B] via-[#34D399] to-[#6EE7B7] shadow-[0_0_12px_rgba(52,211,153,0.65)] transition-all duration-500"
             style={{ width: `${progressPct}%` }}
           />
         </div>
@@ -168,11 +172,11 @@ export function WatchEarnCard({
       {/* Action Button */}
       <div className="relative z-10">
         {isLimitReached ? (
-          <div className="w-full py-2.5 px-3 rounded-xl bg-[#0B1215]/80 border border-white/10 text-center text-xs font-semibold text-slate-400">
+          <div className="w-full py-2.5 px-3 rounded-full bg-[#0B1215]/80 border border-white/10 text-center text-xs font-semibold text-slate-400">
             Daily Limit Reached &bull; Resets 00:00 UTC
           </div>
         ) : isCoolingDown ? (
-          <div className="w-full py-2.5 px-3 rounded-xl bg-[#0B1215]/80 border border-emerald-400/15 text-center text-xs font-mono font-bold text-slate-300 flex items-center justify-center gap-1.5">
+          <div className="w-full py-2.5 px-3 rounded-full bg-[#0B1215]/80 border border-emerald-400/20 text-center text-xs font-mono font-bold text-slate-200 flex items-center justify-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-mint" />
             <span>Cooldown: {formatMMSS(cooldownSec)}</span>
           </div>
@@ -180,7 +184,7 @@ export function WatchEarnCard({
           <button
             type="button"
             disabled
-            className="w-full py-2.5 px-4 rounded-xl bg-emeraldBrand/25 border border-mint/30 text-mint text-xs font-bold flex items-center justify-center gap-2 cursor-wait"
+            className="w-full py-2.5 px-4 rounded-full bg-emeraldBrand/25 border border-mint/35 text-mint text-xs font-bold flex items-center justify-center gap-2 cursor-wait"
           >
             <Loader2 className="w-4 h-4 animate-spin" />
             <span>Loading Ad...</span>
@@ -189,7 +193,7 @@ export function WatchEarnCard({
           <button
             type="button"
             disabled
-            className="w-full py-2.5 px-4 rounded-xl bg-emeraldBrand/20 border border-mint/35 text-mint text-xs font-bold flex items-center justify-center gap-2 cursor-wait"
+            className="w-full py-2.5 px-4 rounded-full bg-emeraldBrand/20 border border-mint/40 text-mint text-xs font-bold flex items-center justify-center gap-2 cursor-wait"
           >
             <Loader2 className="w-4 h-4 animate-spin" />
             <span>Confirming Reward...</span>
@@ -198,7 +202,7 @@ export function WatchEarnCard({
           <button
             type="button"
             onClick={handleWatch}
-            className="w-full tm-btn-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
+            className="w-full tm-btn-3d-emerald py-2.5 px-4 text-xs flex items-center justify-center gap-2"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             <span>Watch Ad &amp; Earn</span>

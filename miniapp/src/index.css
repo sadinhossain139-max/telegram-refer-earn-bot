@@ -37,6 +37,129 @@ body {
 }
 
 @layer components {
+  .tm-ambient-bg {
+    background-color: #0b1215;
+    background-image:
+      radial-gradient(
+        circle at 88% 8%,
+        rgba(38, 161, 123, 0.18) 0%,
+        rgba(38, 161, 123, 0.04) 36%,
+        transparent 62%
+      ),
+      radial-gradient(
+        circle at 8% 46%,
+        rgba(16, 185, 129, 0.1) 0%,
+        transparent 48%
+      ),
+      radial-gradient(
+        circle at 86% 88%,
+        rgba(243, 186, 47, 0.08) 0%,
+        transparent 46%
+      );
+    background-attachment: fixed;
+  }
+
+  .tm-glass-card {
+    background: linear-gradient(
+      145deg,
+      rgba(22, 36, 43, 0.82),
+      rgba(11, 18, 21, 0.92)
+    );
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(52, 211, 153, 0.18);
+    border-radius: 1rem;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+
+  .tm-hero-gradient {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(
+      135deg,
+      rgba(38, 161, 123, 0.38) 0%,
+      rgba(15, 41, 42, 0.88) 55%,
+      rgba(11, 18, 21, 0.96) 100%
+    );
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(52, 211, 153, 0.34);
+    border-radius: 1.5rem;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.2),
+      0 18px 42px -14px rgba(38, 161, 123, 0.42),
+      0 12px 30px rgba(0, 0, 0, 0.52);
+  }
+
+  .tm-hero-gradient::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      115deg,
+      transparent 20%,
+      rgba(255, 255, 255, 0.08) 46%,
+      rgba(52, 211, 153, 0.1) 52%,
+      transparent 74%
+    );
+    transform: translateX(-120%);
+    animation: tm-sheen 7.5s ease-in-out infinite;
+  }
+
+  .tm-btn-3d-emerald {
+    @apply rounded-full font-extrabold text-[#05110E] transition-all duration-150 active:translate-y-[1px] active:scale-[0.98];
+    background: linear-gradient(180deg, #3ee0a6 0%, #26a17b 62%, #1d8665 100%);
+    border: 1px solid rgba(110, 231, 183, 0.45);
+    box-shadow:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.38),
+      inset 0 -3px 0 rgba(0, 0, 0, 0.28),
+      0 8px 20px rgba(38, 161, 123, 0.35);
+  }
+
+  .tm-btn-3d-emerald:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .tm-btn-3d-gold {
+    @apply rounded-full font-extrabold text-[#161004] transition-all duration-150 active:translate-y-[1px] active:scale-[0.98];
+    background: linear-gradient(180deg, #ffd464 0%, #f3ba2f 60%, #d99b16 100%);
+    border: 1px solid rgba(253, 224, 71, 0.55);
+    box-shadow:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.45),
+      inset 0 -3px 0 rgba(0, 0, 0, 0.28),
+      0 8px 20px rgba(243, 186, 47, 0.32);
+  }
+
+  .tm-btn-3d-gold:hover:not(:disabled) {
+    filter: brightness(1.05);
+  }
+
+  .tm-segmented-bar {
+    background: linear-gradient(
+      180deg,
+      rgba(17, 28, 33, 0.92),
+      rgba(11, 18, 21, 0.96)
+    );
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(52, 211, 153, 0.2);
+    border-radius: 1rem;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 10px 26px rgba(0, 0, 0, 0.42);
+  }
+
+  .tm-segmented-active {
+    background: linear-gradient(180deg, #3ee0a6 0%, #26a17b 75%, #1d8665 100%);
+    box-shadow:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.4),
+      inset 0 -2px 0 rgba(0, 0, 0, 0.24),
+      0 6px 18px rgba(38, 161, 123, 0.42);
+  }
+
   .tm-card {
     @apply bg-[#111C21]/90 backdrop-blur-md border border-emerald-400/15 rounded-2xl;
   }
@@ -73,6 +196,31 @@ body {
       transparent
     );
     animation: tm-shimmer 1.5s infinite;
+  }
+}
+
+@keyframes tm-float {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+.tm-float {
+  animation: tm-float 4.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+@keyframes tm-sheen {
+  0%,
+  55% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(130%);
   }
 }
 
@@ -119,7 +267,7 @@ body {
   scrollbar-width: none;
 }
 
-/* Native AdsGram Task Web Component Theme (Obsidian / Emerald) */
+/* Native AdsGram Task Web Component Theme (Obsidian / Emerald 3D Glass) */
 .tm-adsgram-task {
   display: block;
   width: 100%;
@@ -128,12 +276,21 @@ body {
   --adsgram-task-icon-title-gap: 12px;
   --adsgram-task-icon-border-radius: 12px;
   --adsgram-task-button-width: 78px;
-  background: rgba(17, 28, 33, 0.92);
-  border: 1px solid rgba(38, 161, 123, 0.28);
+  background: linear-gradient(
+    145deg,
+    rgba(22, 36, 43, 0.84),
+    rgba(11, 18, 21, 0.94)
+  );
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(52, 211, 153, 0.24);
   border-radius: 16px;
   padding: 12px;
   color: #ffffff;
   font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
 .tm-adsgram-task [slot="reward"] {
@@ -142,8 +299,8 @@ body {
   margin: 4px 0 0 0;
   padding: 2px 8px;
   border-radius: 9999px;
-  background: rgba(38, 161, 123, 0.16);
-  border: 1px solid rgba(52, 211, 153, 0.32);
+  background: rgba(38, 161, 123, 0.2);
+  border: 1px solid rgba(52, 211, 153, 0.36);
   color: #34d399;
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 11px;
@@ -158,13 +315,17 @@ body {
   justify-content: center;
   width: 100%;
   padding: 8px 12px;
-  border-radius: 12px;
-  background: linear-gradient(90deg, #26a17b 0%, #34d399 100%);
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #3ee0a6 0%, #26a17b 65%, #1d8665 100%);
   color: #05110e;
   font-size: 12px;
   font-weight: 800;
   text-align: center;
   cursor: pointer;
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.38),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.24),
+    0 6px 16px rgba(38, 161, 123, 0.35);
 }
 
 .tm-adsgram-task [slot="done"] {
@@ -173,12 +334,13 @@ body {
   justify-content: center;
   width: 100%;
   padding: 8px 10px;
-  border-radius: 12px;
-  background: rgba(52, 211, 153, 0.12);
-  border: 1px solid rgba(52, 211, 153, 0.3);
+  border-radius: 9999px;
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.32);
   color: #34d399;
   font-size: 11px;
   font-weight: 700;
   text-align: center;
 }
+
 

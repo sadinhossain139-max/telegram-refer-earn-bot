@@ -25,6 +25,7 @@ import { api } from "../lib/api";
 import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatShortDate } from "../lib/time";
 import { TikTokLogo } from "../components/BrandIcons";
+import { Icon3D } from "../components/Icon3D";
 import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -87,16 +88,16 @@ function fireCelebrationConfetti() {
 function RewardsSkeleton() {
   return (
     <div className="space-y-3">
-      <div className="tm-card p-4 space-y-3">
+      <div className="tm-glass-card p-4 space-y-3">
         <div className="h-4 w-36 rounded tm-skeleton" />
         <div className="h-3 w-52 rounded tm-skeleton" />
         <div className="h-2.5 w-full rounded-full tm-skeleton" />
-        <div className="h-10 w-full rounded-xl tm-skeleton" />
+        <div className="h-10 w-full rounded-full tm-skeleton" />
       </div>
-      <div className="tm-card p-4 space-y-3">
+      <div className="tm-glass-card p-4 space-y-3">
         <div className="h-4 w-40 rounded tm-skeleton" />
         <div className="h-2.5 w-full rounded-full tm-skeleton" />
-        <div className="h-10 w-full rounded-xl tm-skeleton" />
+        <div className="h-10 w-full rounded-full tm-skeleton" />
       </div>
     </div>
   );
@@ -324,7 +325,7 @@ export function RewardsPage({
   return (
     <div className="space-y-4">
       {/* 3-Way Animated Segmented Control */}
-      <div className="p-1 rounded-2xl bg-[#111C21]/90 border border-emerald-400/15 grid grid-cols-3 gap-1">
+      <div className="tm-segmented-bar p-1 grid grid-cols-3 gap-1">
         {SUB_TABS.map((tab) => {
           const Icon = tab.icon;
           const isActive = subTab === tab.id;
@@ -352,7 +353,7 @@ export function RewardsPage({
                 <motion.div
                   layoutId="rewardsSubTabPill"
                   transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                  className="absolute inset-0 rounded-xl bg-gradient-to-r from-[#26A17B] to-[#34D399] shadow-mint-glow"
+                  className="absolute inset-0 rounded-xl tm-segmented-active"
                 />
               )}
               <Icon className="relative z-10 w-3.5 h-3.5 shrink-0" />
@@ -376,6 +377,35 @@ export function RewardsPage({
       {/* ================= SUB-TAB A: QUESTS ================= */}
       {subTab === "quests" && (
         <div className="space-y-3">
+          {/* Quests 3D Hero Header Card */}
+          <section className="tm-hero-gradient p-4">
+            <div className="pointer-events-none absolute -top-10 -right-8 w-32 h-32 rounded-full bg-gold/18 blur-2xl" />
+            <div className="relative z-10 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0B1215]/70 border border-gold/35 text-[10px] font-bold text-gold">
+                  <Sparkles className="w-3 h-3" />
+                  <span>Milestone Rewards</span>
+                </span>
+                <h2 className="text-base font-extrabold text-white leading-tight">
+                  Daily &amp; Bonus Quests
+                </h2>
+                <p className="text-[11px] text-emerald-100/75 leading-snug">
+                  Complete tasks to unlock instant bonus USDT drops!
+                </p>
+              </div>
+              <div className="relative shrink-0 flex items-center justify-center">
+                <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/20 blur-lg scale-110" />
+                <Icon3D
+                  name="gift-box"
+                  alt="Bonus Quests"
+                  float
+                  glow="gold"
+                  className="relative z-10 w-20 h-20"
+                />
+              </div>
+            </div>
+          </section>
+
           <WatchEarnCard
             adsStatus={adsStatus}
             onFallbackRefresh={onAdsFallbackRefresh}
@@ -384,7 +414,7 @@ export function RewardsPage({
           {rewardsLoading && !rewardsData ? (
             <RewardsSkeleton />
           ) : quests.length === 0 ? (
-            <div className="tm-card p-6 text-center space-y-2">
+            <div className="tm-glass-card p-6 text-center space-y-2">
               <Target className="w-8 h-8 text-slate-500 mx-auto" />
               <p className="text-sm font-bold text-white">No Active Quests Yet</p>
               <p className="text-xs text-slate-400">
@@ -403,8 +433,10 @@ export function RewardsPage({
                   key={quest.id}
                   initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
                   animate={{ opacity: 1, y: 0 }}
-                  className={`tm-card p-4 space-y-3 ${
-                    quest.can_claim ? "border-gold/40 shadow-[0_0_24px_rgba(243,186,47,0.12)]" : ""
+                  className={`tm-glass-card p-4 space-y-3 ${
+                    quest.can_claim
+                      ? "border-gold/50 shadow-[0_0_26px_rgba(243,186,47,0.18)]"
+                      : ""
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2.5">
@@ -422,7 +454,7 @@ export function RewardsPage({
                       )}
                     </div>
 
-                    <div className="px-2.5 py-1.5 rounded-xl bg-gradient-to-br from-gold/20 to-emeraldBrand/20 border border-gold/35 shrink-0 text-right">
+                    <div className="px-2.5 py-1.5 rounded-xl bg-gradient-to-br from-gold/20 to-emeraldBrand/20 border border-gold/40 shadow-[0_0_14px_rgba(243,186,47,0.16)] shrink-0 text-right">
                       <p className="font-mono text-xs font-extrabold text-gold">
                         +${safeFixed(quest.reward_usdt, 4)}
                       </p>
@@ -440,7 +472,7 @@ export function RewardsPage({
                       </span>
                       <span className="font-mono font-bold text-mint">{pct}%</span>
                     </div>
-                    <div className="h-2 rounded-full bg-[#0B1215] border border-white/10 overflow-hidden">
+                    <div className="h-2 rounded-full bg-[#0B1215] border border-white/10 overflow-hidden p-[1px]">
                       <motion.div
                         initial={animationsEnabled ? { width: 0 } : false}
                         animate={{ width: `${pct}%` }}
@@ -461,7 +493,7 @@ export function RewardsPage({
                     <button
                       type="button"
                       disabled
-                      className="w-full py-2.5 px-4 rounded-xl bg-emeraldBrand/10 border border-mint/20 text-xs font-bold text-mint/80 flex items-center justify-center gap-1.5 cursor-default"
+                      className="w-full py-2.5 px-4 rounded-full bg-emeraldBrand/10 border border-mint/20 text-xs font-bold text-mint/80 flex items-center justify-center gap-1.5 cursor-default"
                     >
                       <CheckCircle2 className="w-4 h-4" />
                       <span>Claimed ✓</span>
@@ -471,7 +503,7 @@ export function RewardsPage({
                       type="button"
                       disabled={isClaiming}
                       onClick={() => handleClaimQuest(quest)}
-                      className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#F3BA2F] via-[#34D399] to-[#26A17B] text-[#05110E] text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-gold-glow active:scale-[0.98] transition-transform disabled:opacity-60"
+                      className="w-full tm-btn-3d-gold py-2.5 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
                     >
                       {isClaiming ? (
                         <>
@@ -497,7 +529,7 @@ export function RewardsPage({
                             : "all"
                         );
                       }}
-                      className="w-full py-2.5 px-4 rounded-xl bg-[#0B1215]/80 border border-emerald-400/20 hover:border-mint/45 text-xs font-bold text-emerald-100 flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
+                      className="w-full py-2.5 px-4 rounded-full bg-[#0B1215]/85 border border-emerald-400/25 hover:border-mint/50 text-xs font-bold text-emerald-100 flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
                     >
                       <span>Go to Tasks</span>
                       <ArrowRight className="w-3.5 h-3.5 text-mint" />
@@ -517,9 +549,38 @@ export function RewardsPage({
             <RewardsSkeleton />
           ) : (
             <>
+              {/* Referral Tiers 3D Hero Header Card */}
+              <section className="tm-hero-gradient p-4">
+                <div className="pointer-events-none absolute -top-10 -right-8 w-32 h-32 rounded-full bg-gold/18 blur-2xl" />
+                <div className="relative z-10 flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0B1215]/70 border border-mint/35 text-[10px] font-bold text-mint">
+                      <Users className="w-3 h-3" />
+                      <span>Partner Program</span>
+                    </span>
+                    <h2 className="text-base font-extrabold text-white leading-tight">
+                      Invite Friends &amp; Unlock Tiers
+                    </h2>
+                    <p className="text-[11px] text-emerald-100/75 leading-snug">
+                      Earn bonus USDT milestones + lifetime commission on referrals.
+                    </p>
+                  </div>
+                  <div className="relative shrink-0 flex items-center justify-center">
+                    <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/20 blur-lg scale-110" />
+                    <Icon3D
+                      name="gift-box"
+                      alt="Referral Rewards"
+                      float
+                      glow="gold"
+                      className="relative z-10 w-20 h-20"
+                    />
+                  </div>
+                </div>
+              </section>
+
               {/* 1. Live Lifetime Commission Banner Card */}
               {String(commission.mode || "OFF").toUpperCase() !== "OFF" && (
-                <section className="tm-card-glow p-4 space-y-3 relative overflow-hidden">
+                <section className="tm-glass-card p-4 space-y-3 relative overflow-hidden border-gold/30">
                   <div className="pointer-events-none absolute -top-10 -right-10 w-28 h-28 rounded-full bg-gold/15 blur-2xl" />
 
                   <div className="relative z-10 flex items-start justify-between gap-2">
@@ -605,7 +666,7 @@ export function RewardsPage({
               )}
 
               {/* 2. Active Referral Rules Card */}
-              <section className="tm-card p-4 space-y-3">
+              <section className="tm-glass-card p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Users className="w-4 h-4 text-mint" />
@@ -701,11 +762,11 @@ export function RewardsPage({
 
                 {/* Quick 1-Tap Copy / Share */}
                 {refLink && (
-                  <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="grid grid-cols-2 gap-2.5 pt-1">
                     <button
                       type="button"
                       onClick={handleCopyRef}
-                      className="py-2.5 px-3 rounded-xl bg-[#0B1215]/85 border border-emerald-400/25 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+                      className="py-2.5 px-3 rounded-full bg-[#0B1215]/85 border border-emerald-400/25 hover:border-mint/45 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
                     >
                       {copiedRef ? (
                         <>
@@ -722,7 +783,7 @@ export function RewardsPage({
                     <button
                       type="button"
                       onClick={handleShareRef}
-                      className="tm-btn-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5"
+                      className="tm-btn-3d-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>Share</span>
@@ -743,7 +804,7 @@ export function RewardsPage({
                 </div>
 
                 {tiers.length === 0 ? (
-                  <div className="tm-card p-6 text-center text-xs text-slate-400">
+                  <div className="tm-glass-card p-6 text-center text-xs text-slate-400">
                     No active referral tiers right now.
                   </div>
                 ) : (
@@ -763,9 +824,9 @@ export function RewardsPage({
                         key={tier.id}
                         initial={animationsEnabled ? { opacity: 0, y: 6 } : false}
                         animate={{ opacity: 1, y: 0 }}
-                        className={`tm-card p-4 space-y-3 ${
+                        className={`tm-glass-card p-4 space-y-3 ${
                           tier.can_claim
-                            ? "border-gold/45 shadow-[0_0_24px_rgba(243,186,47,0.14)]"
+                            ? "border-gold/50 shadow-[0_0_26px_rgba(243,186,47,0.18)]"
                             : ""
                         }`}
                       >
@@ -788,7 +849,7 @@ export function RewardsPage({
                             </h4>
                           </div>
 
-                          <div className="px-2.5 py-1.5 rounded-xl bg-emeraldBrand/15 border border-mint/30 shrink-0 text-right">
+                          <div className="px-2.5 py-1.5 rounded-xl bg-emeraldBrand/20 border border-mint/40 shadow-[0_0_14px_rgba(52,211,153,0.18)] shrink-0 text-right">
                             <p className="font-mono text-xs font-extrabold text-mint">
                               +${safeFixed(tier.reward_usdt, 2)}
                             </p>
@@ -806,7 +867,7 @@ export function RewardsPage({
                             </span>
                             <span className="font-mono font-bold text-mint">{pct}%</span>
                           </div>
-                          <div className="h-2 rounded-full bg-[#0B1215] border border-white/10 overflow-hidden">
+                          <div className="h-2 rounded-full bg-[#0B1215] border border-white/10 overflow-hidden p-[1px]">
                             <motion.div
                               initial={animationsEnabled ? { width: 0 } : false}
                               animate={{ width: `${pct}%` }}
@@ -827,7 +888,7 @@ export function RewardsPage({
                           <button
                             type="button"
                             disabled
-                            className="w-full py-2.5 px-4 rounded-xl bg-emeraldBrand/10 border border-mint/20 text-xs font-bold text-mint/80 flex items-center justify-center gap-1.5 cursor-default"
+                            className="w-full py-2.5 px-4 rounded-full bg-emeraldBrand/10 border border-mint/20 text-xs font-bold text-mint/80 flex items-center justify-center gap-1.5 cursor-default"
                           >
                             <CheckCircle2 className="w-4 h-4" />
                             <span>Claimed ✓</span>
@@ -837,7 +898,7 @@ export function RewardsPage({
                             type="button"
                             disabled={isClaiming}
                             onClick={() => handleClaimTier(tier)}
-                            className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#F3BA2F] via-[#34D399] to-[#26A17B] text-[#05110E] text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-gold-glow active:scale-[0.98] transition-transform disabled:opacity-60"
+                            className="w-full tm-btn-3d-gold py-2.5 px-4 text-xs flex items-center justify-center gap-1.5 disabled:opacity-60"
                           >
                             {isClaiming ? (
                               <>
@@ -852,7 +913,7 @@ export function RewardsPage({
                             )}
                           </button>
                         ) : (
-                          <div className="w-full py-2.5 px-4 rounded-xl bg-[#0B1215]/70 border border-white/10 text-xs font-semibold text-slate-400 flex items-center justify-center gap-1.5">
+                          <div className="w-full py-2.5 px-4 rounded-full bg-[#0B1215]/70 border border-white/10 text-xs font-semibold text-slate-400 flex items-center justify-center gap-1.5">
                             <Lock className="w-3.5 h-3.5 text-slate-500" />
                             <span>
                               Need {remaining} More Qualified{" "}
@@ -873,9 +934,38 @@ export function RewardsPage({
       {/* ================= SUB-TAB C: RANK (LEADERBOARD) ================= */}
       {subTab === "rank" && (
         <div className="space-y-4 pb-20">
+          {/* Leaderboard 3D Hero Banner */}
+          <section className="tm-hero-gradient p-4">
+            <div className="pointer-events-none absolute -top-10 -right-8 w-36 h-36 rounded-full bg-gold/20 blur-2xl" />
+            <div className="relative z-10 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0B1215]/70 border border-gold/40 text-[10px] font-bold text-gold">
+                  <Crown className="w-3 h-3" />
+                  <span>Global Hall of Fame</span>
+                </span>
+                <h2 className="text-base font-extrabold text-white leading-tight">
+                  Task Mine Leaderboard
+                </h2>
+                <p className="text-[11px] text-emerald-100/75 leading-snug">
+                  Compete with top miners across earnings, tasks &amp; referrals.
+                </p>
+              </div>
+              <div className="relative shrink-0 flex items-center justify-center">
+                <div className="pointer-events-none absolute inset-0 rounded-full bg-gold/25 blur-lg scale-110" />
+                <Icon3D
+                  name="trophy-3d"
+                  alt="Global Leaderboard"
+                  float
+                  glow="gold"
+                  className="relative z-10 w-20 h-20"
+                />
+              </div>
+            </div>
+          </section>
+
           {/* Category Switcher + Manual Refresh */}
           <div className="flex items-center gap-1.5">
-            <div className="flex-1 grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111C21]/90 border border-white/10">
+            <div className="flex-1 tm-segmented-bar grid grid-cols-3 gap-1 p-1">
               {LB_CATEGORIES.map((cat) => {
                 const active = lbCategory === cat.id;
                 return (
@@ -888,10 +978,10 @@ export function RewardsPage({
                         setLbCategory(cat.id);
                       }
                     }}
-                    className={`py-2 px-1.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition-all ${
+                    className={`py-2 px-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap transition-all ${
                       active
-                        ? "bg-emeraldBrand/25 border border-mint/40 text-mint"
-                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                        ? "tm-segmented-active text-[#05110E]"
+                        : "text-slate-400 hover:text-slate-200"
                     }`}
                   >
                     {cat.label}
@@ -904,7 +994,7 @@ export function RewardsPage({
               onClick={handleManualRefreshLb}
               disabled={lbRefreshing}
               aria-label="Refresh leaderboard"
-              className="p-2.5 rounded-xl bg-[#111C21] border border-emerald-400/20 text-slate-300 hover:text-mint active:scale-95 transition-all disabled:opacity-50"
+              className="tm-glass-card p-2.5 text-slate-300 hover:text-mint active:scale-95 transition-all disabled:opacity-50"
             >
               <RefreshCw className={`w-4 h-4 ${lbRefreshing ? "animate-spin text-mint" : ""}`} />
             </button>
@@ -913,7 +1003,7 @@ export function RewardsPage({
           {!lbData ? (
             <RewardsSkeleton />
           ) : lbEntries.length === 0 ? (
-            <div className="tm-card p-6 text-center space-y-2">
+            <div className="tm-glass-card p-6 text-center space-y-2">
               <Trophy className="w-8 h-8 text-slate-500 mx-auto" />
               <p className="text-sm font-bold text-white">Leaderboard Warming Up</p>
               <p className="text-xs text-slate-400">
@@ -923,20 +1013,20 @@ export function RewardsPage({
           ) : (
             <>
               {/* Top 3 Animated Podium (#2 Silver | #1 Gold | #3 Bronze) */}
-              <div className="grid grid-cols-3 gap-2 items-end pt-2">
+              <div className="grid grid-cols-3 gap-2 items-end pt-3">
                 {/* #2 Silver */}
                 <motion.div
                   initial={animationsEnabled ? { opacity: 0, y: 12 } : false}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: 0.05 }}
-                  className={`tm-card p-2.5 text-center space-y-1.5 border-slate-300/25 ${
+                  className={`tm-glass-card p-2.5 text-center space-y-1.5 border-slate-300/35 shadow-[0_0_22px_rgba(203,213,225,0.14)] ${
                     podium2?.is_me ? "ring-1 ring-mint" : ""
                   }`}
                 >
-                  <span className="inline-block px-2 py-0.5 rounded-full bg-slate-300/15 text-[10px] font-extrabold text-slate-200">
+                  <span className="inline-block px-2 py-0.5 rounded-full bg-slate-200/15 border border-slate-300/30 text-[10px] font-extrabold text-slate-200">
                     #2
                   </span>
-                  <div className="mx-auto w-10 h-10 rounded-xl bg-gradient-to-br from-slate-200 to-slate-400 text-[#0B1215] font-extrabold text-xs flex items-center justify-center">
+                  <div className="mx-auto w-10 h-10 rounded-xl bg-gradient-to-br from-slate-100 via-slate-300 to-slate-400 text-[#0B1215] font-extrabold text-xs flex items-center justify-center shadow-[0_4px_14px_rgba(226,232,240,0.3)]">
                     {podium2 ? getInitials(podium2.display_name) : "—"}
                   </div>
                   <p className="text-[11px] font-bold text-white truncate">
@@ -951,7 +1041,7 @@ export function RewardsPage({
                 <motion.div
                   initial={animationsEnabled ? { opacity: 0, y: 12 } : false}
                   animate={{ opacity: 1, y: 0 }}
-                  className={`tm-card-glow p-3 text-center space-y-1.5 border-gold/45 bg-gradient-to-b from-[#1A2624] to-[#111C21] -mt-3 shadow-[0_0_28px_rgba(243,186,47,0.18)] ${
+                  className={`tm-glass-card p-3 text-center space-y-1.5 border-gold/55 -mt-3 shadow-[0_0_32px_rgba(243,186,47,0.24)] ${
                     podium1?.is_me ? "ring-1 ring-mint" : ""
                   }`}
                 >
@@ -959,7 +1049,7 @@ export function RewardsPage({
                     <Crown className="w-3.5 h-3.5" />
                     <span className="text-[10px] font-extrabold">#1</span>
                   </div>
-                  <div className="mx-auto w-12 h-12 rounded-2xl bg-gradient-to-br from-[#F3BA2F] to-[#F59E0B] text-[#0B1215] font-extrabold text-sm flex items-center justify-center shadow-gold-glow">
+                  <div className="mx-auto w-12 h-12 rounded-2xl bg-gradient-to-br from-[#FFD464] via-[#F3BA2F] to-[#D97706] text-[#0B1215] font-extrabold text-sm flex items-center justify-center shadow-gold-glow">
                     {podium1 ? getInitials(podium1.display_name) : "—"}
                   </div>
                   <p className="text-xs font-extrabold text-white truncate">
@@ -975,14 +1065,14 @@ export function RewardsPage({
                   initial={animationsEnabled ? { opacity: 0, y: 12 } : false}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ delay: 0.1 }}
-                  className={`tm-card p-2.5 text-center space-y-1.5 border-amber-600/35 ${
+                  className={`tm-glass-card p-2.5 text-center space-y-1.5 border-amber-500/40 shadow-[0_0_22px_rgba(217,119,6,0.16)] ${
                     podium3?.is_me ? "ring-1 ring-mint" : ""
                   }`}
                 >
-                  <span className="inline-block px-2 py-0.5 rounded-full bg-amber-600/20 text-[10px] font-extrabold text-amber-300">
+                  <span className="inline-block px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/35 text-[10px] font-extrabold text-amber-300">
                     #3
                   </span>
-                  <div className="mx-auto w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-amber-700 text-[#0B1215] font-extrabold text-xs flex items-center justify-center">
+                  <div className="mx-auto w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 via-amber-600 to-amber-800 text-[#0B1215] font-extrabold text-xs flex items-center justify-center shadow-[0_4px_14px_rgba(217,119,6,0.3)]">
                     {podium3 ? getInitials(podium3.display_name) : "—"}
                   </div>
                   <p className="text-[11px] font-bold text-white truncate">
@@ -1000,10 +1090,10 @@ export function RewardsPage({
                   {restEntries.map((row) => (
                     <div
                       key={row.rank}
-                      className={`flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl bg-[#111C21]/90 border ${
+                      className={`tm-glass-card flex items-center justify-between gap-2.5 px-3.5 py-2.5 ${
                         row.is_me
-                          ? "border-mint/60 bg-emeraldBrand/15 shadow-mint-glow"
-                          : "border-white/5"
+                          ? "border-mint/60 ring-1 ring-mint/30 shadow-mint-glow"
+                          : ""
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
@@ -1036,7 +1126,7 @@ export function RewardsPage({
           {lbMe && (
             <div className="fixed bottom-[82px] left-0 right-0 z-30 px-4 pointer-events-none">
               <div className="max-w-md mx-auto pointer-events-auto">
-                <div className="p-3 rounded-2xl bg-[#111C21]/95 backdrop-blur-xl border border-mint/40 shadow-[0_8px_28px_rgba(0,0,0,0.65)] flex items-center justify-between gap-2.5">
+                <div className="tm-glass-card p-3 border-mint/45 shadow-[0_10px_32px_rgba(0,0,0,0.7)] flex items-center justify-between gap-2.5">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span className="px-2 py-1 rounded-lg bg-emeraldBrand/20 border border-mint/35 font-mono text-xs font-extrabold text-mint shrink-0">
                       #{lbMe.rank}
@@ -1064,7 +1154,7 @@ export function RewardsPage({
                         onGoToTasks?.("all");
                       }
                     }}
-                    className="px-3 py-1.5 rounded-xl bg-emeraldBrand/20 border border-mint/40 text-[11px] font-extrabold text-mint shrink-0 active:scale-95 transition-transform"
+                    className="tm-btn-3d-emerald px-3.5 py-1.5 text-[11px] shrink-0"
                   >
                     {lbCategory === "referrers" ? "Invite Friends" : "Earn More"}
                   </button>

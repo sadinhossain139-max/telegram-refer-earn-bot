@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   Bell,
   Check,
+  CheckCircle2,
   Clock,
   Copy,
   Gift,
@@ -13,6 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trophy,
+  Users,
   Wallet,
   X,
 } from "lucide-react";
@@ -20,6 +22,7 @@ import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatUsdt, getCountdownState } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
 import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
+import { Icon3D } from "../components/Icon3D";
 import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -32,20 +35,20 @@ const CONDITION_LABELS = {
 function HomeSkeleton() {
   return (
     <div className="space-y-4">
-      <div className="tm-card p-5 space-y-4">
+      <div className="tm-glass-card p-5 space-y-4">
         <div className="h-4 w-28 rounded-lg tm-skeleton" />
         <div className="h-10 w-48 rounded-xl tm-skeleton" />
         <div className="grid grid-cols-2 gap-2.5 pt-2">
-          <div className="h-11 rounded-xl tm-skeleton" />
-          <div className="h-11 rounded-xl tm-skeleton" />
+          <div className="h-11 rounded-full tm-skeleton" />
+          <div className="h-11 rounded-full tm-skeleton" />
         </div>
       </div>
-      <div className="h-10 rounded-2xl tm-skeleton" />
-      <div className="tm-card p-4 space-y-3">
+      <div className="h-16 rounded-2xl tm-skeleton" />
+      <div className="tm-glass-card p-4 space-y-3">
         <div className="h-4 w-36 rounded-lg tm-skeleton" />
         <div className="h-16 rounded-xl tm-skeleton" />
       </div>
-      <div className="tm-card p-4 space-y-3">
+      <div className="tm-glass-card p-4 space-y-3">
         <div className="h-4 w-40 rounded-lg tm-skeleton" />
         <div className="h-12 rounded-xl tm-skeleton" />
       </div>
@@ -102,6 +105,8 @@ export function HomePage({
 
   const balance = Number(user?.balance || 0);
   const totalEarned = Number(user?.total_earned || 0);
+  const tasksDoneCount = Number(user?.tasks_completed_count || 0);
+  const creditedRefsCount = Number(referrals?.credited_referrals ?? 0);
   const refReward = Number(settings?.ref_reward || 0.05);
   const refCondition = (settings?.ref_condition || "BOTH").toUpperCase();
   const refConditionText =
@@ -110,6 +115,11 @@ export function HomePage({
 
   const unclaimedCount = Number(rewardsSummary?.unclaimed_count || 0);
   const activeCommPct = Number(rewardsSummary?.active_commission_percent || 0);
+  const rankDisplay = rewardsSummary?.rank
+    ? `#${rewardsSummary.rank}`
+    : activeCommPct > 0
+    ? `${activeCommPct.toFixed(0)}%`
+    : "Live";
 
   const handleCopyRef = async () => {
     if (!refLink) return;
@@ -172,53 +182,70 @@ export function HomePage({
 
   return (
     <div className="space-y-4">
-      {/* 1. Hero Balance Card */}
+      {/* 1. 3D Hero Balance & Vault Card */}
       <motion.section
         initial={animationsEnabled ? { opacity: 0, y: 10 } : false}
         animate={{ opacity: 1, y: 0 }}
-        className="tm-card-glow p-5 relative overflow-hidden"
+        className="tm-hero-gradient p-5"
       >
-        <div className="pointer-events-none absolute -top-12 -right-12 w-36 h-36 rounded-full bg-mint/15 blur-2xl" />
-        <div className="pointer-events-none absolute -bottom-10 -left-10 w-32 h-32 rounded-full bg-gold/10 blur-2xl" />
+        <div className="pointer-events-none absolute -top-14 -right-10 w-44 h-44 rounded-full bg-mint/20 blur-3xl" />
+        <div className="pointer-events-none absolute -bottom-12 -left-10 w-36 h-36 rounded-full bg-gold/12 blur-2xl" />
 
         <div className="relative z-10">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-emerald-200/75 uppercase tracking-wider">
-              Available Balance
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-200/85 uppercase tracking-wider">
+              <span className="w-1.5 h-1.5 rounded-full bg-mint shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+              <span>Available Vault Balance</span>
             </span>
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#0B1215]/70 border border-emerald-400/20 text-[11px] font-semibold text-slate-300">
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#0B1215]/75 border border-emerald-400/25 text-[11px] font-semibold text-emerald-100 shadow-inner">
               <Clock className="w-3 h-3 text-mint" />
               <span>{monitoringTasks.length} Active</span>
             </span>
           </div>
 
-          <div className="mt-2 flex items-baseline gap-2">
-            <RollingNumber
-              value={balance}
-              decimals={4}
-              prefix="$"
-              animate={animationsEnabled}
-              className="text-4xl font-extrabold tracking-tight text-white"
-            />
-            <span className="text-sm font-bold text-mint">USDT</span>
+          <div className="mt-3 flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-baseline gap-1.5 flex-wrap">
+                <RollingNumber
+                  value={balance}
+                  decimals={4}
+                  prefix="$"
+                  animate={animationsEnabled}
+                  className="text-[36px] leading-none font-extrabold tracking-tight text-white tabular-nums drop-shadow-[0_4px_16px_rgba(52,211,153,0.28)]"
+                />
+                <span className="text-sm font-extrabold text-mint tracking-wide">
+                  USDT
+                </span>
+              </div>
+
+              <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0B1215]/60 border border-emerald-400/25 text-xs backdrop-blur-md">
+                <Sparkles className="w-3.5 h-3.5 text-gold shrink-0" />
+                <span className="text-slate-300">Earned:</span>
+                <span className="font-mono font-bold text-emerald-200 tabular-nums">
+                  ${formatUsdt(totalEarned, 4)}
+                </span>
+              </div>
+            </div>
+
+            <div className="relative shrink-0 flex items-center justify-center">
+              <div className="pointer-events-none absolute inset-0 rounded-full bg-radial bg-mint/25 blur-xl scale-110" />
+              <Icon3D
+                name="crystal-hero"
+                alt="Task Mine Vault"
+                float
+                className="relative z-10 w-24 h-24"
+              />
+            </div>
           </div>
 
-          <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emeraldBrand/15 border border-emerald-400/20 text-xs">
-            <Sparkles className="w-3.5 h-3.5 text-gold" />
-            <span className="text-slate-300">Total Earned:</span>
-            <span className="font-mono font-bold text-emerald-200">
-              ${formatUsdt(totalEarned, 4)}
-            </span>
-          </div>
-
-          <div className="mt-5 grid grid-cols-2 gap-2.5">
+          <div className="mt-5 grid grid-cols-2 gap-3">
             <button
               type="button"
               onClick={() => {
                 haptic("medium");
                 onNavigateTasks?.();
               }}
-              className="tm-btn-emerald py-3 px-4 text-sm flex items-center justify-center gap-2"
+              className="tm-btn-3d-emerald py-3 px-4 text-sm flex items-center justify-center gap-2"
             >
               <Rocket className="w-4 h-4" />
               <span>Earn Tasks</span>
@@ -229,7 +256,7 @@ export function HomePage({
                 haptic("light");
                 onNavigatePayout?.();
               }}
-              className="tm-btn-gold py-3 px-4 text-sm flex items-center justify-center gap-2"
+              className="tm-btn-3d-gold py-3 px-4 text-sm flex items-center justify-center gap-2"
             >
               <Wallet className="w-4 h-4" />
               <span>Withdraw</span>
@@ -237,6 +264,57 @@ export function HomePage({
           </div>
         </div>
       </motion.section>
+
+      {/* 1.5 4-Column Frosted Glass Stats Capsule */}
+      <section className="tm-glass-card p-2.5 grid grid-cols-4 divide-x divide-white/10">
+        <div className="px-1.5 text-center space-y-0.5">
+          <div className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-emeraldBrand/20 border border-mint/30 text-mint mx-auto">
+            <CheckCircle2 className="w-3.5 h-3.5" />
+          </div>
+          <p className="font-mono text-xs font-extrabold text-white tabular-nums">
+            {tasksDoneCount}
+          </p>
+          <p className="text-[9px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+            Tasks Done
+          </p>
+        </div>
+
+        <div className="px-1.5 text-center space-y-0.5">
+          <div className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-gold/15 border border-gold/30 text-gold mx-auto">
+            <Users className="w-3.5 h-3.5" />
+          </div>
+          <p className="font-mono text-xs font-extrabold text-white tabular-nums">
+            {creditedRefsCount}
+          </p>
+          <p className="text-[9px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+            Referrals
+          </p>
+        </div>
+
+        <div className="px-1.5 text-center space-y-0.5">
+          <div className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-emeraldBrand/20 border border-emerald-400/30 text-emerald-300 mx-auto">
+            <Sparkles className="w-3.5 h-3.5" />
+          </div>
+          <p className="font-mono text-xs font-extrabold text-mint tabular-nums truncate">
+            ${formatUsdt(totalEarned, 2)}
+          </p>
+          <p className="text-[9px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+            Earned
+          </p>
+        </div>
+
+        <div className="px-1.5 text-center space-y-0.5">
+          <div className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-gold/15 border border-gold/35 text-gold mx-auto">
+            <Trophy className="w-3.5 h-3.5" />
+          </div>
+          <p className="font-mono text-xs font-extrabold text-gold tabular-nums truncate">
+            {rankDisplay}
+          </p>
+          <p className="text-[9px] font-semibold uppercase tracking-wide text-slate-400 truncate">
+            Rank
+          </p>
+        </div>
+      </section>
 
       {/* Watch & Earn Rewarded Video Card (compact) */}
       <WatchEarnCard
@@ -246,52 +324,106 @@ export function HomePage({
         onToast={onToast}
       />
 
-      {/* Rewards & Rank Quick Card */}
-      <button
-        type="button"
-        onClick={() => {
-          haptic("light");
-          onNavigateRewards?.();
-        }}
-        className={`w-full tm-card p-3.5 flex items-center justify-between gap-3 text-left active:scale-[0.99] transition-all ${
-          unclaimedCount > 0
-            ? "border-gold/45 bg-gradient-to-r from-[#111C21] via-[#1C231D] to-[#111C21]"
-            : "border-emerald-400/20 hover:border-mint/40"
-        }`}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <div
-            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-              unclaimedCount > 0
-                ? "bg-gold/15 border border-gold/40 text-gold"
-                : "bg-emeraldBrand/15 border border-mint/30 text-mint"
-            }`}
-          >
-            {unclaimedCount > 0 ? (
-              <Gift className="w-5 h-5" />
-            ) : (
-              <Trophy className="w-5 h-5" />
-            )}
+      {/* Visual 3D Quick-Start Action Cards */}
+      <section className="space-y-2.5">
+        <button
+          type="button"
+          onClick={() => {
+            haptic("light");
+            onNavigateTasks?.();
+          }}
+          className="w-full tm-glass-card p-3 flex items-center justify-between gap-3 text-left hover:border-mint/40 active:scale-[0.99] transition-all"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Icon3D
+              name="telegram-3d"
+              alt="Complete Social Tasks"
+              className="w-11 h-11"
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold text-white truncate">
+                Complete Social Tasks
+              </p>
+              <p className="text-[11px] text-emerald-200/75 truncate">
+                Join Telegram, X &amp; TikTok campaigns for instant USDT
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <p className="text-xs font-extrabold text-white truncate">
-              {unclaimedCount > 0
-                ? `${unclaimedCount} Reward${unclaimedCount > 1 ? "s" : ""} Ready to Claim!`
-                : "Rewards, Tiers & Live Rank"}
-            </p>
-            <p className="text-[11px] text-emerald-200/75 truncate">
-              {activeCommPct > 0
-                ? `${activeCommPct.toFixed(0)}% Lifetime Commission Active • View Quests & Rank`
-                : "Complete Quests, unlock Ref Tiers & climb the Leaderboard"}
-            </p>
+          <span className="w-8 h-8 rounded-full bg-gradient-to-b from-emeraldBrand/35 to-[#0B1215]/90 border border-mint/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] flex items-center justify-center text-mint shrink-0">
+            <ArrowRight className="w-4 h-4" />
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            haptic("light");
+            onNavigateRewards?.();
+          }}
+          className={`w-full tm-glass-card p-3 flex items-center justify-between gap-3 text-left active:scale-[0.99] transition-all ${
+            unclaimedCount > 0
+              ? "border-gold/45 shadow-[0_0_24px_rgba(243,186,47,0.14)]"
+              : "hover:border-mint/40"
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Icon3D
+              name="gift-box"
+              alt="Invite Friends & Earn"
+              glow="gold"
+              className="w-11 h-11"
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold text-white truncate">
+                {unclaimedCount > 0
+                  ? `${unclaimedCount} Reward${unclaimedCount > 1 ? "s" : ""} Ready to Claim!`
+                  : "Invite Friends & Earn"}
+              </p>
+              <p className="text-[11px] text-emerald-200/75 truncate">
+                {activeCommPct > 0
+                  ? `${activeCommPct.toFixed(0)}% Lifetime Commission Active • Quests & Tiers`
+                  : `+$${formatUsdt(refReward, 2)} USDT per friend + Quest milestones`}
+              </p>
+            </div>
           </div>
-        </div>
-        <ArrowRight className="w-4 h-4 text-mint shrink-0" />
-      </button>
+          <span className="w-8 h-8 rounded-full bg-gradient-to-b from-gold/30 to-[#0B1215]/90 border border-gold/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] flex items-center justify-center text-gold shrink-0">
+            <ArrowRight className="w-4 h-4" />
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            haptic("light");
+            onNavigateRewards?.();
+          }}
+          className="w-full tm-glass-card p-3 flex items-center justify-between gap-3 text-left hover:border-gold/40 active:scale-[0.99] transition-all"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <Icon3D
+              name="trophy-3d"
+              alt="Global Leaderboard"
+              glow="gold"
+              className="w-11 h-11"
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold text-white truncate">
+                Global Leaderboard
+              </p>
+              <p className="text-[11px] text-emerald-200/75 truncate">
+                Climb Top Earners, Top Taskers &amp; Top Referrers ranks
+              </p>
+            </div>
+          </div>
+          <span className="w-8 h-8 rounded-full bg-gradient-to-b from-emeraldBrand/35 to-[#0B1215]/90 border border-mint/40 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] flex items-center justify-center text-mint shrink-0">
+            <ArrowRight className="w-4 h-4" />
+          </span>
+        </button>
+      </section>
 
       {/* Dismissible Connect X Prompt */}
       {showXPrompt && (
-        <div className="tm-card p-3.5 border-emerald-400/25 bg-gradient-to-r from-[#111C21] via-[#122629] to-[#111C21] flex items-center justify-between gap-2.5">
+        <div className="tm-glass-card p-3.5 border-emerald-400/25 flex items-center justify-between gap-2.5">
           <button
             type="button"
             onClick={() => {
@@ -300,8 +432,8 @@ export function HomePage({
             }}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
           >
-            <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center text-white shrink-0">
-              <XBrandIcon className="w-3.5 h-3.5" />
+            <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-mint/30 flex items-center justify-center text-white shrink-0">
+              <XBrandIcon className="w-4 h-4" />
             </div>
             <div className="min-w-0">
               <p className="text-xs font-bold text-white truncate">
@@ -329,7 +461,7 @@ export function HomePage({
 
       {/* Dismissible Connect TikTok Prompt */}
       {showTikTokPrompt && (
-        <div className="tm-card p-3.5 border-emerald-400/25 bg-gradient-to-r from-[#111C21] via-[#161B26] to-[#111C21] flex items-center justify-between gap-2.5">
+        <div className="tm-glass-card p-3.5 border-emerald-400/25 flex items-center justify-between gap-2.5">
           <button
             type="button"
             onClick={() => {
@@ -338,8 +470,8 @@ export function HomePage({
             }}
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
           >
-            <div className="w-8 h-8 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
-              <TikTokLogo className="w-7 h-7" />
+            <div className="w-9 h-9 rounded-xl bg-[#0B1215] border border-white/15 flex items-center justify-center overflow-hidden shrink-0">
+              <TikTokLogo className="w-8 h-8" />
             </div>
             <div className="min-w-0">
               <p className="text-xs font-bold text-white truncate">
@@ -367,14 +499,14 @@ export function HomePage({
 
       {/* 2. Live Payouts Ticker */}
       {tickerItems.length > 0 && (
-        <section className="overflow-hidden rounded-2xl bg-[#111C21]/75 border border-emerald-400/15 py-2.5">
+        <section className="tm-glass-card overflow-hidden py-2.5">
           <div className="tm-marquee-track gap-2.5 px-2.5">
             {tickerItems.map((p, idx) => (
               <div
                 key={`${p.id || idx}-${idx}`}
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#0B1215]/85 border border-emerald-400/15 text-xs shrink-0"
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#0B1215]/85 border border-emerald-400/20 text-xs shrink-0"
               >
-                <span className="w-2 h-2 rounded-full bg-mint shrink-0" />
+                <span className="w-2 h-2 rounded-full bg-mint shadow-[0_0_8px_rgba(52,211,153,0.9)] shrink-0" />
                 <span className="font-semibold text-slate-200">
                   {p.masked_user}
                 </span>
@@ -389,7 +521,7 @@ export function HomePage({
       )}
 
       {/* 3. Active Monitoring Strip */}
-      <section className="tm-card p-4">
+      <section className="tm-glass-card p-4">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-mint" />
@@ -433,7 +565,7 @@ export function HomePage({
                     haptic("light");
                     onNavigateMonitoring?.();
                   }}
-                  className="p-3 rounded-xl bg-[#0B1215]/75 border border-emerald-400/15 cursor-pointer hover:border-emerald-400/30 transition-colors"
+                  className="p-3 rounded-xl bg-[#0B1215]/75 border border-emerald-400/15 cursor-pointer hover:border-emerald-400/35 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2 min-w-0">
@@ -468,8 +600,8 @@ export function HomePage({
       </section>
 
       {/* 4. Quick Referral Promo Card */}
-      <section className="tm-card p-4 relative overflow-hidden">
-        <div className="pointer-events-none absolute -top-8 -right-8 w-24 h-24 rounded-full bg-gold/10 blur-xl" />
+      <section className="tm-glass-card p-4 relative overflow-hidden">
+        <div className="pointer-events-none absolute -top-8 -right-8 w-24 h-24 rounded-full bg-gold/12 blur-xl" />
         <div className="flex items-start justify-between gap-3 mb-2.5">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-gold/15 border border-gold/30 flex items-center justify-center shrink-0">
@@ -482,7 +614,7 @@ export function HomePage({
               </p>
             </div>
           </div>
-          <span className="px-2 py-0.5 rounded-lg bg-emeraldBrand/15 border border-emerald-400/20 text-[11px] font-mono font-semibold text-emerald-200">
+          <span className="px-2.5 py-0.5 rounded-full bg-emeraldBrand/15 border border-emerald-400/25 text-[11px] font-mono font-semibold text-emerald-200">
             {referrals?.credited_referrals ?? 0} Credited
           </span>
         </div>
@@ -491,11 +623,11 @@ export function HomePage({
           {refConditionText}
         </p>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={handleCopyRef}
-            className="py-2.5 px-3 rounded-xl bg-[#0B1215]/85 border border-emerald-400/25 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+            className="py-2.5 px-3 rounded-full bg-[#0B1215]/85 border border-emerald-400/25 hover:border-mint/45 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
           >
             {copied ? (
               <>
@@ -512,7 +644,7 @@ export function HomePage({
           <button
             type="button"
             onClick={handleInviteShare}
-            className="tm-btn-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5"
+            className="tm-btn-3d-emerald py-2.5 px-3 text-xs flex items-center justify-center gap-1.5"
           >
             <Send className="w-3.5 h-3.5" />
             <span>Invite</span>
@@ -537,7 +669,7 @@ export function HomePage({
                     haptic("light");
                     openTelegramLink(item.url);
                   }}
-                  className="tm-card p-3 flex flex-col items-start gap-2 hover:border-emerald-400/35 active:scale-95 transition-all text-left"
+                  className="tm-glass-card p-3 flex flex-col items-start gap-2 hover:border-emerald-400/35 active:scale-95 transition-all text-left"
                 >
                   <div className="w-full flex items-center justify-between">
                     <Icon className={`w-4 h-4 ${item.accent}`} />
