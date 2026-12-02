@@ -49,6 +49,11 @@ class Config:
         default_factory=lambda: os.getenv("TIKTOK_PROFILE_SOURCE", "socially").strip().lower() or "socially"
     )
 
+    # AdsGram Monetization System (Phase A-1)
+    adsgram_webhook_secret: str = field(
+        default_factory=lambda: os.getenv("ADSGRAM_WEBHOOK_SECRET", "").strip()
+    )
+
     @property
     def use_webhook(self) -> bool:
         return bool(self.webhook_url)

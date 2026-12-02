@@ -22,6 +22,7 @@ import { api } from "../lib/api";
 import { haptic, openExternalLink, openTelegramLink } from "../lib/tg";
 import { formatShortDate, formatUsdt, getCountdownState } from "../lib/time";
 import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
+import { AdsgramTaskCard } from "../components/AdsgramTaskCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const X_ACTION_TAGS = {
@@ -69,6 +70,7 @@ export function TasksPage({
   history = [],
   xAccount = null,
   tiktokAccount = null,
+  adsStatus = null,
   serverOffsetMs = 0,
   deepLinkTaskId = null,
   onClearDeepLink,
@@ -78,15 +80,17 @@ export function TasksPage({
   onXAccountUpdated,
   onOpenTikTokConnect,
   onTikTokAccountUpdated,
+  onAdsFallbackRefresh,
+  maybeShowInterstitialAfterTask,
   onToast,
   animationsEnabled = true,
 }) {
-  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter | tiktok
+  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter | tiktok | sponsored
 
   useEffect(() => {
     if (
       initialPlatformFilter &&
-      ["all", "telegram", "twitter", "tiktok"].includes(initialPlatformFilter)
+      ["all", "telegram", "twitter", "tiktok", "sponsored"].includes(initialPlatformFilter)
     ) {
       setPlatformFilter(initialPlatformFilter);
     }
@@ -265,6 +269,9 @@ export function TasksPage({
               ? `Instant Safe! Your reward for ${task.title} is locked.`
               : `Hold ${task.title} for ${stayHours}h to keep your reward safe.`,
         });
+        setTimeout(() => {
+          maybeShowInterstitialAfterTask?.();
+        }, 1200);
       }
     } catch (err) {
       haptic("error");
@@ -305,11 +312,19 @@ export function TasksPage({
     { id: "history", label: "History", count: history.length },
   ];
 
+  const hasSponsoredTasks = Boolean(
+    adsStatus?.enabled &&
+      adsStatus?.task?.enabled &&
+      String(adsStatus?.task?.block_id || "").trim() &&
+      Number(adsStatus?.task?.remaining_today || 0) > 0
+  );
+
   const platformPills = [
     { id: "all", label: "All" },
     { id: "telegram", label: "Telegram" },
     { id: "twitter", label: "X" },
     { id: "tiktok", label: "TikTok" },
+    ...(hasSponsoredTasks ? [{ id: "sponsored", label: "Sponsored" }] : []),
   ];
 
   const canSyncXNow = Boolean(
@@ -394,6 +409,7 @@ export function TasksPage({
               {pill.id === "telegram" && <TelegramLogo className="w-4 h-4 shrink-0" />}
               {pill.id === "twitter" && <XBrandIcon className="w-3 h-3" />}
               {pill.id === "tiktok" && <TikTokLogo className="w-3.5 h-3.5" />}
+              {pill.id === "sponsored" && <Sparkles className="w-3 h-3 text-gold" />}
               <span>{pill.label}</span>
             </button>
           );
@@ -414,7 +430,15 @@ export function TasksPage({
               transition={{ duration: 0.18 }}
               className="space-y-3"
             >
-              {filteredAvailable.length === 0 ? (
+              {(platformFilter === "all" || platformFilter === "sponsored") && (
+                <AdsgramTaskCard
+                  adsStatus={adsStatus}
+                  onFallbackRefresh={onAdsFallbackRefresh}
+                  onToast={onToast}
+                />
+              )}
+
+              {platformFilter === "sponsored" ? null : filteredAvailable.length === 0 ? (
                 <div className="tm-card p-7 text-center">
                   <div className="mx-auto mb-3 w-12 h-12 rounded-2xl bg-emeraldBrand/15 border border-emerald-400/20 flex items-center justify-center">
                     <Sparkles className="w-6 h-6 text-mint" />

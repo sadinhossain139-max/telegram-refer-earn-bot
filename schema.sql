@@ -278,3 +278,37 @@ INSERT INTO settings (key, value) VALUES
     ('binance_uid_fee_value', '0')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase A-1 Migration: AdsGram Monetization System (Rewarded, Tasks, Interstitial)
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ad_events (
+    id           BIGSERIAL PRIMARY KEY,
+    user_id      BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    ad_type      TEXT NOT NULL,
+    block_id     TEXT,
+    reward_usdt  NUMERIC(12, 4) DEFAULT 0,
+    status       TEXT DEFAULT 'credited',
+    external_ref TEXT,
+    created_at   TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ad_events_user_type_date ON ad_events (user_id, ad_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ad_events_created_at ON ad_events (created_at DESC);
+
+INSERT INTO settings (key, value) VALUES
+    ('ads_enabled', 'true'),
+    ('ads_rewarded_enabled', 'true'),
+    ('ads_rewarded_block_id', ''),
+    ('ads_rewarded_payout', '0.0005'),
+    ('ads_rewarded_daily_limit', '15'),
+    ('ads_rewarded_cooldown_sec', '60'),
+    ('ads_task_enabled', 'true'),
+    ('ads_task_block_id', ''),
+    ('ads_task_payout', '0.0010'),
+    ('ads_task_daily_limit', '20'),
+    ('ads_interstitial_enabled', 'true'),
+    ('ads_interstitial_block_id', ''),
+    ('ads_interstitial_cooldown_sec', '600'),
+    ('ads_interstitial_every_n_tasks', '3'),
+    ('ads_commission_enabled', 'false')
+ON CONFLICT (key) DO NOTHING;

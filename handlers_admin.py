@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape
@@ -13,6 +14,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
+from ads_service import get_ads_config
 from channels import (
     close_task_channel_post,
     mask_display_name,
@@ -130,6 +132,8 @@ class AdminStates(StatesGroup):
     quest_edit_value = State()
     # Phase P-1: Payment Methods FSM state
     pm_edit_value = State()
+    # Phase A-2: AdsGram Monetization FSM state
+    ads_edit_value = State()
 
 
 # ------------------------------------------------------------------
@@ -237,6 +241,7 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             ],
             [
                 btn("Referral & Rewards", callback_data="admin:rr", style="success", emoji_key="gift"),
+                btn("AdsGram Ads", callback_data="admin:ads", style="primary", emoji_key="fire"),
             ],
             [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
@@ -4276,3 +4281,780 @@ async def msg_admin_pm_edit_value(
     await _broadcast_payments_updated(db)
     await state.clear()
     await _render_payment_methods_menu(message, db, edit=False)
+
+
+# ==================================================================
+# Phase A-2: Admin AdsGram Monetization Hub
+# ==================================================================
+async def _broadcast_ads_updated(db: Database) -> None:
+    await db.invalidate_settings_cache()
+    try:
+        await publish_global_event("settings_updated", {"section": "ads"})
+    except Exception as exc:
+        logger.debug("Could not publish settings_updated(ads): %s", exc)
+
+
+async def _render_ads_hub(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    settings = await db.get_all_settings()
+    cfg = get_ads_config(settings)
+    try:
+        stats = await db.get_ads_stats_summary()
+    except Exception as exc:
+        logger.warning("Could not fetch get_ads_stats_summary: %s", exc)
+        stats = {
+            "today": {
+                "total_views": 0,
+                "total_payout_usdt": 0.0,
+                "by_type": {
+                    "rewarded": {"views": 0, "payout_usdt": 0.0},
+                    "task": {"views": 0, "payout_usdt": 0.0},
+                    "interstitial": {"views": 0, "payout_usdt": 0.0},
+                },
+            },
+            "all_time": {
+                "total_views": 0,
+                "total_payout_usdt": 0.0,
+                "by_type": {
+                    "rewarded": {"views": 0, "payout_usdt": 0.0},
+                    "task": {"views": 0, "payout_usdt": 0.0},
+                    "interstitial": {"views": 0, "payout_usdt": 0.0},
+                },
+            },
+        }
+
+    master_on = cfg["enabled"]
+    comm_on = cfg["commission_enabled"]
+    r_cfg = cfg["rewarded"]
+    t_cfg = cfg["task"]
+    i_cfg = cfg["interstitial"]
+
+    secret_status = (
+        f"{e('verified')} <b>Configured ✓</b>"
+        if config.adsgram_webhook_secret
+        else f"{e('warning')} <b>⚠️ Missing ADSGRAM_WEBHOOK_SECRET</b>"
+    )
+
+    today_by = stats.get("today", {}).get("by_type", {})
+    r_today = today_by.get("rewarded", {"views": 0, "payout_usdt": 0.0})
+    t_today = today_by.get("task", {"views": 0, "payout_usdt": 0.0})
+    i_today = today_by.get("interstitial", {"views": 0, "payout_usdt": 0.0})
+    today_total = Decimal(str(stats.get("today", {}).get("total_payout_usdt", 0)))
+    all_time_total = Decimal(str(stats.get("all_time", {}).get("total_payout_usdt", 0)))
+
+    r_block = escape(r_cfg["block_id"]) if r_cfg["block_id"] else "Not Set"
+    t_block = escape(t_cfg["block_id"]) if t_cfg["block_id"] else "Not Set"
+    i_block = escape(i_cfg["block_id"]) if i_cfg["block_id"] else "Not Set"
+
+    text = (
+        f"{e('fire')} <b>AdsGram Monetization Hub</b>\n\n"
+        f"<blockquote>"
+        f"{e('shield')} <b>Master Status:</b> <b>{'ON' if master_on else 'OFF'}</b>\n"
+        f"{e('lock')} <b>S2S Secret Status:</b> {secret_status}\n"
+        f"{e('gift')} <b>Ad Referral Commission:</b> <b>{'ON' if comm_on else 'OFF'}</b>"
+        f"</blockquote>\n\n"
+        f"<b>Format Summary:</b>\n"
+        f"<blockquote>"
+        f"• <b>Rewarded Video:</b> <b>{'ON' if r_cfg['enabled'] else 'OFF'}</b> | "
+        f"Block: <code>{r_block}</code> | <code>${r_cfg['payout']:.4f}</code> | "
+        f"<code>{r_cfg['daily_limit']}/day</code> | <code>{r_cfg['cooldown_sec']}s CD</code>\n"
+        f"• <b>AdsGram Tasks:</b> <b>{'ON' if t_cfg['enabled'] else 'OFF'}</b> | "
+        f"Block: <code>{t_block}</code> | <code>${t_cfg['payout']:.4f}</code> | "
+        f"<code>{t_cfg['daily_limit']}/day</code>\n"
+        f"• <b>Interstitial Ads:</b> <b>{'ON' if i_cfg['enabled'] else 'OFF'}</b> | "
+        f"Block: <code>{i_block}</code> | Every <code>{i_cfg['every_n_tasks']}</code> tasks | "
+        f"<code>{i_cfg['cooldown_sec']}s CD</code>"
+        f"</blockquote>\n\n"
+        f"{e('chart')} <b>Today's Live Stats (UTC):</b>\n"
+        f"<blockquote>"
+        f"• <b>Rewarded Views:</b> <b>{int(r_today.get('views', 0))}</b> "
+        f"(<code>${Decimal(str(r_today.get('payout_usdt', 0))):.4f}</code> paid)\n"
+        f"• <b>Sponsored Tasks:</b> <b>{int(t_today.get('views', 0))}</b> "
+        f"(<code>${Decimal(str(t_today.get('payout_usdt', 0))):.4f}</code> paid)\n"
+        f"• <b>Interstitial Views:</b> <b>{int(i_today.get('views', 0))}</b> "
+        f"(<code>$0.0000</code> cost)\n"
+        f"• <b>Total Ad Payout Today:</b> <code>${today_total:.4f}</code> | "
+        f"<b>All-Time:</b> <code>${all_time_total:.4f}</code>"
+        f"</blockquote>"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Master Ads: {'ON' if master_on else 'OFF'}",
+                    callback_data="admin:ads:toggle:master",
+                    style="success" if master_on else "danger",
+                    emoji_key="shield",
+                ),
+                btn(
+                    f"Ad Commission: {'ON' if comm_on else 'OFF'}",
+                    callback_data="admin:ads:toggle:commission",
+                    style="success" if comm_on else "danger",
+                    emoji_key="gift",
+                ),
+            ],
+            [
+                btn(
+                    "Rewarded Video Settings",
+                    callback_data="admin:ads:rewarded",
+                    style="primary",
+                    emoji_key="fire",
+                ),
+                btn(
+                    "AdsGram Task Settings",
+                    callback_data="admin:ads:task",
+                    style="primary",
+                    emoji_key="tasks",
+                ),
+            ],
+            [
+                btn(
+                    "Interstitial Settings",
+                    callback_data="admin:ads:interstitial",
+                    style="primary",
+                    emoji_key="clock",
+                ),
+                btn(
+                    "S2S Callback URLs",
+                    callback_data="admin:ads:s2s",
+                    style="primary",
+                    emoji_key="link",
+                ),
+            ],
+            [
+                btn(
+                    "Refresh Stats",
+                    callback_data="admin:ads:refresh",
+                    style="success",
+                    emoji_key="refresh",
+                ),
+                btn(
+                    "Back to Admin",
+                    callback_data="menu:admin",
+                    style="danger",
+                    emoji_key="back",
+                ),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _render_ads_rewarded_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    cfg = get_ads_config(await db.get_all_settings())["rewarded"]
+    block_display = escape(cfg["block_id"]) if cfg["block_id"] else "Not Set"
+    text = (
+        f"{e('fire')} <b>Rewarded Video Settings</b>\n\n"
+        f"<blockquote>"
+        f"• <b>Status:</b> <b>{'ON' if cfg['enabled'] else 'OFF'}</b>\n"
+        f"• <b>Block ID:</b> <code>{block_display}</code>\n"
+        f"• <b>Payout per View:</b> <code>${cfg['payout']:.4f} USDT</code>\n"
+        f"• <b>Daily Limit:</b> <code>{cfg['daily_limit']}</code> views / UTC day\n"
+        f"• <b>Cooldown:</b> <code>{cfg['cooldown_sec']}s</code> between views"
+        f"</blockquote>\n\n"
+        f"Choose a setting to update:"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Status: {'ON' if cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:ads:toggle:rewarded",
+                    style="success" if cfg["enabled"] else "danger",
+                    emoji_key="verified" if cfg["enabled"] else "banned",
+                ),
+                btn(
+                    "Edit Block ID",
+                    callback_data="admin:ads:fsm:rewarded:block_id",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    f"Edit Payout (${cfg['payout']:.4f})",
+                    callback_data="admin:ads:pick:rewarded:payout",
+                    style="primary",
+                    emoji_key="usdt",
+                ),
+                btn(
+                    f"Edit Daily Limit ({cfg['daily_limit']})",
+                    callback_data="admin:ads:pick:rewarded:limit",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+            ],
+            [
+                btn(
+                    f"Edit Cooldown ({cfg['cooldown_sec']}s)",
+                    callback_data="admin:ads:pick:rewarded:cooldown",
+                    style="primary",
+                    emoji_key="clock",
+                ),
+            ],
+            [
+                btn(
+                    "Back to AdsGram Hub",
+                    callback_data="admin:ads",
+                    style="danger",
+                    emoji_key="back",
+                ),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _render_ads_task_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    cfg = get_ads_config(await db.get_all_settings())["task"]
+    block_display = escape(cfg["block_id"]) if cfg["block_id"] else "Not Set"
+    text = (
+        f"{e('tasks')} <b>AdsGram Task Settings</b>\n\n"
+        f"<blockquote>"
+        f"• <b>Status:</b> <b>{'ON' if cfg['enabled'] else 'OFF'}</b>\n"
+        f"• <b>Block ID:</b> <code>{block_display}</code>\n"
+        f"• <b>Payout per Task:</b> <code>${cfg['payout']:.4f} USDT</code>\n"
+        f"• <b>Daily Limit:</b> <code>{cfg['daily_limit']}</code> tasks / UTC day"
+        f"</blockquote>\n\n"
+        f"Choose a setting to update:"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Status: {'ON' if cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:ads:toggle:task",
+                    style="success" if cfg["enabled"] else "danger",
+                    emoji_key="verified" if cfg["enabled"] else "banned",
+                ),
+                btn(
+                    "Edit Block ID",
+                    callback_data="admin:ads:fsm:task:block_id",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    f"Edit Payout (${cfg['payout']:.4f})",
+                    callback_data="admin:ads:pick:task:payout",
+                    style="primary",
+                    emoji_key="usdt",
+                ),
+                btn(
+                    f"Edit Daily Limit ({cfg['daily_limit']})",
+                    callback_data="admin:ads:pick:task:limit",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+            ],
+            [
+                btn(
+                    "Back to AdsGram Hub",
+                    callback_data="admin:ads",
+                    style="danger",
+                    emoji_key="back",
+                ),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _render_ads_interstitial_menu(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    cfg = get_ads_config(await db.get_all_settings())["interstitial"]
+    block_display = escape(cfg["block_id"]) if cfg["block_id"] else "Not Set"
+    text = (
+        f"{e('clock')} <b>Interstitial Ad Settings</b>\n\n"
+        f"<blockquote>"
+        f"• <b>Status:</b> <b>{'ON' if cfg['enabled'] else 'OFF'}</b>\n"
+        f"• <b>Block ID:</b> <code>{block_display}</code>\n"
+        f"• <b>Show Every N Tasks:</b> Every <code>{cfg['every_n_tasks']}</code> completed tasks\n"
+        f"• <b>Cooldown:</b> <code>{cfg['cooldown_sec']}s</code> between interstitials"
+        f"</blockquote>\n\n"
+        f"Choose a setting to update:"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Status: {'ON' if cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:ads:toggle:interstitial",
+                    style="success" if cfg["enabled"] else "danger",
+                    emoji_key="verified" if cfg["enabled"] else "banned",
+                ),
+                btn(
+                    "Edit Block ID",
+                    callback_data="admin:ads:fsm:interstitial:block_id",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    f"Show Every N Tasks ({cfg['every_n_tasks']})",
+                    callback_data="admin:ads:pick:interstitial:every",
+                    style="primary",
+                    emoji_key="tasks",
+                ),
+                btn(
+                    f"Edit Cooldown ({cfg['cooldown_sec']}s)",
+                    callback_data="admin:ads:pick:interstitial:cooldown",
+                    style="primary",
+                    emoji_key="clock",
+                ),
+            ],
+            [
+                btn(
+                    "Back to AdsGram Hub",
+                    callback_data="admin:ads",
+                    style="danger",
+                    emoji_key="back",
+                ),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def _render_ads_section(
+    target_msg: Message, db: Database, section: str, edit: bool = True
+) -> None:
+    if section == "rewarded":
+        await _render_ads_rewarded_menu(target_msg, db, edit=edit)
+    elif section == "task":
+        await _render_ads_task_menu(target_msg, db, edit=edit)
+    elif section == "interstitial":
+        await _render_ads_interstitial_menu(target_msg, db, edit=edit)
+    else:
+        await _render_ads_hub(target_msg, db, edit=edit)
+
+
+async def _render_ads_s2s_menu(target_msg: Message, edit: bool = True) -> None:
+    base_url = (
+        config.webhook_url
+        or os.getenv("MINIAPP_URL", "").strip().rstrip("/")
+        or "https://YOUR-BACKEND-DOMAIN"
+    ).rstrip("/")
+    secret = config.adsgram_webhook_secret
+    has_secret = bool(secret)
+    secret_display = secret if has_secret else "<SET_ADSGRAM_WEBHOOK_SECRET>"
+
+    reward_url = f"{base_url}/api/webhooks/adsgram/reward?userid=[userId]&secret={secret_display}"
+    task_url = f"{base_url}/api/webhooks/adsgram/task?userid=[userId]&secret={secret_display}"
+
+    warning_block = (
+        f"\n\n{e('warning')} <b>Warning:</b> <code>ADSGRAM_WEBHOOK_SECRET</code> is not set in your "
+        f"environment yet. S2S callbacks will return HTTP 503 until configured."
+        if not has_secret
+        else ""
+    )
+
+    text = (
+        f"{e('link')} <b>AdsGram S2S Callback URLs</b>\n\n"
+        f"<b>Rewarded Video S2S URL:</b>\n"
+        f"<blockquote><code>{escape(reward_url)}</code></blockquote>\n\n"
+        f"<b>AdsGram Task S2S URL:</b>\n"
+        f"<blockquote><code>{escape(task_url)}</code></blockquote>\n\n"
+        f"{e('shield')} <b>Important:</b> Keep <code>[userId]</code> literal when pasting into the "
+        f"AdsGram Publisher Dashboard — AdsGram automatically replaces it with each user's Telegram ID."
+        f"{warning_block}"
+    )
+
+    rows: list[list[Any]] = []
+    if has_secret:
+        rows.append(
+            [
+                btn(
+                    "Copy Rewarded S2S URL",
+                    copy_text=reward_url,
+                    style="success",
+                    emoji_key="copy",
+                )
+            ]
+        )
+        rows.append(
+            [
+                btn(
+                    "Copy Task S2S URL",
+                    copy_text=task_url,
+                    style="success",
+                    emoji_key="copy",
+                )
+            ]
+        )
+    rows.append(
+        [
+            btn(
+                "Back to AdsGram Hub",
+                callback_data="admin:ads",
+                style="danger",
+                emoji_key="back",
+            )
+        ]
+    )
+
+    markup = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.in_({"admin:ads", "admin:ads:refresh"}))
+async def cb_admin_ads_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_ads_hub(callback.message, db, edit=True)
+    await callback.answer("Stats refreshed." if callback.data == "admin:ads:refresh" else None)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ads:rewarded")
+async def cb_admin_ads_rewarded(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_ads_rewarded_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ads:task")
+async def cb_admin_ads_task(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_ads_task_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ads:interstitial")
+async def cb_admin_ads_interstitial(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_ads_interstitial_menu(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ads:s2s")
+async def cb_admin_ads_s2s(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_ads_s2s_menu(callback.message, edit=True)
+    await callback.answer()
+
+
+_ADS_TOGGLE_MAP: dict[str, tuple[str, str, str, str]] = {
+    # target -> (setting_key, default, label, return_section)
+    "master": ("ads_enabled", "true", "Master Ads", "hub"),
+    "commission": ("ads_commission_enabled", "false", "Ad Commission", "hub"),
+    "rewarded": ("ads_rewarded_enabled", "true", "Rewarded Video", "rewarded"),
+    "task": ("ads_task_enabled", "true", "AdsGram Tasks", "task"),
+    "interstitial": ("ads_interstitial_enabled", "true", "Interstitial Ads", "interstitial"),
+}
+
+
+@admin_router.callback_query(F.data.startswith("admin:ads:toggle:"))
+async def cb_admin_ads_toggle(callback: CallbackQuery, db: Database) -> None:
+    target = callback.data.split(":")[-1]
+    meta = _ADS_TOGGLE_MAP.get(target)
+    if not meta:
+        await callback.answer("Invalid toggle.", show_alert=True)
+        return
+    key, default_val, label, section = meta
+    cur = (await db.get_setting(key, default_val)).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting(key, new_val)
+    await _broadcast_ads_updated(db)
+    if callback.message:
+        await _render_ads_section(callback.message, db, section, edit=True)
+    await callback.answer(f"{label} turned {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+_ADS_PRESETS: dict[tuple[str, str], dict[str, Any]] = {
+    ("rewarded", "payout"): {
+        "title": "Rewarded Video Payout (USDT)",
+        "key": "ads_rewarded_payout",
+        "presets": [("0.0003", "$0.0003"), ("0.0005", "$0.0005"), ("0.0010", "$0.0010"), ("0.0020", "$0.0020")],
+        "custom_label": "Custom $",
+    },
+    ("rewarded", "limit"): {
+        "title": "Rewarded Video Daily Limit",
+        "key": "ads_rewarded_daily_limit",
+        "presets": [("5", "5"), ("10", "10"), ("15", "15"), ("25", "25"), ("50", "50")],
+        "custom_label": "Custom",
+    },
+    ("rewarded", "cooldown"): {
+        "title": "Rewarded Video Cooldown (seconds)",
+        "key": "ads_rewarded_cooldown_sec",
+        "presets": [("30", "30s"), ("60", "60s"), ("120", "120s"), ("300", "300s")],
+        "custom_label": "Custom",
+    },
+    ("task", "payout"): {
+        "title": "AdsGram Task Payout (USDT)",
+        "key": "ads_task_payout",
+        "presets": [("0.0005", "$0.0005"), ("0.0010", "$0.0010"), ("0.0020", "$0.0020"), ("0.0050", "$0.0050")],
+        "custom_label": "Custom $",
+    },
+    ("task", "limit"): {
+        "title": "AdsGram Task Daily Limit",
+        "key": "ads_task_daily_limit",
+        "presets": [("10", "10"), ("20", "20"), ("30", "30"), ("50", "50")],
+        "custom_label": "Custom",
+    },
+    ("interstitial", "every"): {
+        "title": "Interstitial Frequency (Every N Tasks)",
+        "key": "ads_interstitial_every_n_tasks",
+        "presets": [("1", "1"), ("2", "2"), ("3", "3"), ("5", "5"), ("10", "10")],
+        "custom_label": "Custom",
+    },
+    ("interstitial", "cooldown"): {
+        "title": "Interstitial Cooldown (seconds)",
+        "key": "ads_interstitial_cooldown_sec",
+        "presets": [("180", "180s"), ("300", "300s"), ("600", "600s"), ("900", "900s")],
+        "custom_label": "Custom",
+    },
+}
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:ads:pick:"))
+async def cb_admin_ads_pick(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    parts = callback.data.split(":")
+    if len(parts) < 5:
+        await callback.answer("Invalid option.", show_alert=True)
+        return
+    section, field = parts[3], parts[4]
+    meta = _ADS_PRESETS.get((section, field))
+    if not meta:
+        await callback.answer("Invalid setting.", show_alert=True)
+        return
+
+    cur_val = await db.get_setting(meta["key"], "")
+    text = (
+        f"{e('settings')} <b>{meta['title']}</b>\n\n"
+        f"<blockquote>Current value: <code>{escape(str(cur_val))}</code></blockquote>\n\n"
+        f"Select a quick preset or tap <b>{meta['custom_label']}</b> to enter a custom value:"
+    )
+
+    preset_buttons = [
+        btn(
+            label,
+            callback_data=f"admin:ads:set:{section}:{field}:{val}",
+            style="primary",
+        )
+        for val, label in meta["presets"]
+    ]
+    rows: list[list[Any]] = []
+    # Arrange presets cleanly in rows of 2 or 3
+    per_row = 3 if len(preset_buttons) >= 5 else 2
+    for idx in range(0, len(preset_buttons), per_row):
+        rows.append(preset_buttons[idx : idx + per_row])
+    rows.append(
+        [
+            btn(
+                meta["custom_label"],
+                callback_data=f"admin:ads:fsm:{section}:{field}",
+                style="success",
+                emoji_key="edit",
+            )
+        ]
+    )
+    rows.append(
+        [
+            btn(
+                "Back",
+                callback_data=f"admin:ads:{section}",
+                style="danger",
+                emoji_key="back",
+            )
+        ]
+    )
+
+    if callback.message:
+        await _safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:ads:set:"))
+async def cb_admin_ads_set_preset(callback: CallbackQuery, db: Database) -> None:
+    parts = callback.data.split(":")
+    if len(parts) < 6:
+        await callback.answer("Invalid preset.", show_alert=True)
+        return
+    section, field, val = parts[3], parts[4], parts[5]
+    meta = _ADS_PRESETS.get((section, field))
+    if not meta:
+        await callback.answer("Invalid setting.", show_alert=True)
+        return
+
+    await db.set_setting(meta["key"], val)
+    await _broadcast_ads_updated(db)
+    if callback.message:
+        await _render_ads_section(callback.message, db, section, edit=True)
+    await callback.answer(f"Updated to {val}.")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:ads:fsm:"))
+async def cb_admin_ads_fsm_start(callback: CallbackQuery, state: FSMContext) -> None:
+    parts = callback.data.split(":")
+    if len(parts) < 5:
+        await callback.answer("Invalid option.", show_alert=True)
+        return
+    section, field = parts[3], parts[4]
+    if section not in ("rewarded", "task", "interstitial") or field not in (
+        "block_id",
+        "payout",
+        "limit",
+        "cooldown",
+        "every",
+    ):
+        await callback.answer("Invalid setting.", show_alert=True)
+        return
+
+    await state.set_state(AdminStates.ads_edit_value)
+    await state.update_data(ads_section=section, ads_field=field)
+
+    if field == "block_id":
+        example = (
+            "<code>12345</code>"
+            if section == "rewarded"
+            else ("<code>task-12345</code>" if section == "task" else "<code>int-12345</code>")
+        )
+        prompt = (
+            f"{e('edit')} <b>Edit {section.title()} Block ID</b>\n\n"
+            f"<blockquote>Send the AdsGram Block ID (e.g. {example}), "
+            f"or send <code>clear</code> to reset it to empty:</blockquote>"
+        )
+    elif field == "payout":
+        prompt = (
+            f"{e('usdt')} <b>Edit {section.title()} Payout (USDT)</b>\n\n"
+            f"<blockquote>Send a decimal value between <code>0</code> and <code>1.0</code> "
+            f"(e.g. <code>0.0005</code> or <code>0.0010</code>):</blockquote>"
+        )
+    elif field == "limit":
+        prompt = (
+            f"{e('chart')} <b>Edit {section.title()} Daily Limit</b>\n\n"
+            f"<blockquote>Send a positive integer (e.g. <code>15</code> or <code>20</code>):</blockquote>"
+        )
+    elif field == "every":
+        prompt = (
+            f"{e('tasks')} <b>Edit Interstitial Frequency (Every N Tasks)</b>\n\n"
+            f"<blockquote>Send a positive integer (e.g. <code>3</code>):</blockquote>"
+        )
+    else:
+        min_cd = 60 if section == "interstitial" else 0
+        prompt = (
+            f"{e('clock')} <b>Edit {section.title()} Cooldown (seconds)</b>\n\n"
+            f"<blockquote>Send an integer <code>&gt;= {min_cd}</code> "
+            f"(e.g. <code>{'600' if section == 'interstitial' else '60'}</code>):</blockquote>"
+        )
+
+    if callback.message:
+        await _safe_edit(callback.message, prompt, _cancel_kb())
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.ads_edit_value)
+async def msg_admin_ads_edit_value(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    section = str(data.get("ads_section") or "hub")
+    field = str(data.get("ads_field") or "")
+    raw = (message.text or "").strip()
+
+    if field == "block_id":
+        setting_key = f"ads_{section}_block_id"
+        new_val = "" if raw.lower() == "clear" else raw
+        await db.set_setting(setting_key, new_val)
+        await _broadcast_ads_updated(db)
+        await state.clear()
+        await _render_ads_section(message, db, section, edit=False)
+        return
+
+    if field == "payout":
+        cleaned = raw.replace("$", "").strip()
+        try:
+            val = Decimal(cleaned)
+            if not val.is_finite() or val < Decimal("0") or val > Decimal("1.0"):
+                raise InvalidOperation()
+        except InvalidOperation:
+            await message.answer(
+                f"{e('error')} Invalid payout. Send a decimal between <code>0</code> and <code>1.0</code>:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        setting_key = f"ads_{section}_payout"
+        await db.set_setting(setting_key, f"{val:.4f}")
+        await _broadcast_ads_updated(db)
+        await state.clear()
+        await _render_ads_section(message, db, section, edit=False)
+        return
+
+    if field in ("limit", "every"):
+        if not raw.isdigit() or int(raw) <= 0:
+            await message.answer(
+                f"{e('error')} Please enter a positive whole number (e.g. <code>10</code>):",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        setting_key = (
+            "ads_interstitial_every_n_tasks"
+            if field == "every"
+            else f"ads_{section}_daily_limit"
+        )
+        await db.set_setting(setting_key, str(int(raw)))
+        await _broadcast_ads_updated(db)
+        await state.clear()
+        await _render_ads_section(message, db, section, edit=False)
+        return
+
+    if field == "cooldown":
+        cleaned = raw.lower().rstrip("s").strip()
+        min_cd = 60 if section == "interstitial" else 0
+        if not cleaned.isdigit() or int(cleaned) < min_cd:
+            await message.answer(
+                f"{e('error')} Invalid cooldown. Send a whole number <code>&gt;= {min_cd}</code>:",
+                reply_markup=_cancel_kb(),
+            )
+            return
+        setting_key = f"ads_{section}_cooldown_sec"
+        await db.set_setting(setting_key, str(int(cleaned)))
+        await _broadcast_ads_updated(db)
+        await state.clear()
+        await _render_ads_section(message, db, section, edit=False)
+        return
+
+    await state.clear()
+    await _render_ads_hub(message, db, edit=False)
+

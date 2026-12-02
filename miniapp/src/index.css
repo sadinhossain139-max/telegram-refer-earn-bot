@@ -118,3 +118,67 @@ body {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* Native AdsGram Task Web Component Theme (Obsidian / Emerald) */
+.tm-adsgram-task {
+  display: block;
+  width: 100%;
+  --adsgram-task-font-size: 13px;
+  --adsgram-task-icon-size: 42px;
+  --adsgram-task-icon-title-gap: 12px;
+  --adsgram-task-icon-border-radius: 12px;
+  --adsgram-task-button-width: 78px;
+  background: rgba(17, 28, 33, 0.92);
+  border: 1px solid rgba(38, 161, 123, 0.28);
+  border-radius: 16px;
+  padding: 12px;
+  color: #ffffff;
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+}
+
+.tm-adsgram-task [slot="reward"] {
+  display: inline-flex;
+  align-items: center;
+  margin: 4px 0 0 0;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: rgba(38, 161, 123, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.32);
+  color: #34d399;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.tm-adsgram-task [slot="button"],
+.tm-adsgram-task [slot="claim"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, #26a17b 0%, #34d399 100%);
+  color: #05110e;
+  font-size: 12px;
+  font-weight: 800;
+  text-align: center;
+  cursor: pointer;
+}
+
+.tm-adsgram-task [slot="done"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: #34d399;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+}
+

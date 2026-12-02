@@ -64,6 +64,21 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "binance_uid_min_withdraw": "0.50",
     "binance_uid_fee_type": "fixed",
     "binance_uid_fee_value": "0",
+    "ads_enabled": "true",
+    "ads_rewarded_enabled": "true",
+    "ads_rewarded_block_id": "",
+    "ads_rewarded_payout": "0.0005",
+    "ads_rewarded_daily_limit": "15",
+    "ads_rewarded_cooldown_sec": "60",
+    "ads_task_enabled": "true",
+    "ads_task_block_id": "",
+    "ads_task_payout": "0.0010",
+    "ads_task_daily_limit": "20",
+    "ads_interstitial_enabled": "true",
+    "ads_interstitial_block_id": "",
+    "ads_interstitial_cooldown_sec": "600",
+    "ads_interstitial_every_n_tasks": "3",
+    "ads_commission_enabled": "false",
 }
 
 
@@ -107,6 +122,7 @@ class Database:
         await self.run_phase_r1_migration()
         await self.run_phase_tt1_migration()
         await self.run_phase_p1_migration()
+        await self.run_phase_a1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -282,6 +298,53 @@ class Database:
             logger.info("Phase P-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase P-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_a1_migration(self) -> None:
+        """Safely apply Phase A-1 AdsGram ad_events table, indexes, and default settings."""
+        assert self.pool is not None
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS ad_events (
+                id           BIGSERIAL PRIMARY KEY,
+                user_id      BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                ad_type      TEXT NOT NULL,
+                block_id     TEXT,
+                reward_usdt  NUMERIC(12, 4) DEFAULT 0,
+                status       TEXT DEFAULT 'credited',
+                external_ref TEXT,
+                created_at   TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_ad_events_user_type_date ON ad_events (user_id, ad_type, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_ad_events_created_at ON ad_events (created_at DESC)",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('ads_enabled', 'true'),
+                ('ads_rewarded_enabled', 'true'),
+                ('ads_rewarded_block_id', ''),
+                ('ads_rewarded_payout', '0.0005'),
+                ('ads_rewarded_daily_limit', '15'),
+                ('ads_rewarded_cooldown_sec', '60'),
+                ('ads_task_enabled', 'true'),
+                ('ads_task_block_id', ''),
+                ('ads_task_payout', '0.0010'),
+                ('ads_task_daily_limit', '20'),
+                ('ads_interstitial_enabled', 'true'),
+                ('ads_interstitial_block_id', ''),
+                ('ads_interstitial_cooldown_sec', '600'),
+                ('ads_interstitial_every_n_tasks', '3'),
+                ('ads_commission_enabled', 'false')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase A-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase A-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -1928,6 +1991,122 @@ class Database:
             return max(1, int(exp - now))
         self._cooldowns_fallback[key] = now + ttl
         return 0
+
+    # ------------------------------------------------------------------
+    # AdsGram Monetization Helpers (Phase A-1)
+    # ------------------------------------------------------------------
+    async def log_ad_event(
+        self,
+        user_id: int,
+        ad_type: str,
+        block_id: Optional[str] = None,
+        reward_usdt: Decimal | float | str = Decimal("0"),
+        status: str = "credited",
+        external_ref: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Insert a single ad_events audit/payout row and return it as a dict."""
+        assert self.pool is not None
+        reward_dec = Decimal(str(reward_usdt))
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO ad_events (
+                user_id, ad_type, block_id, reward_usdt, status, external_ref
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING *
+            """,
+            int(user_id),
+            str(ad_type).strip().lower(),
+            (block_id or "").strip() or None,
+            reward_dec,
+            str(status).strip().lower(),
+            external_ref,
+        )
+        return dict(row)
+
+    async def get_user_daily_ad_count(self, user_id: int, ad_type: str) -> int:
+        """Count 'credited' ad_events for a user and ad_type since UTC midnight."""
+        assert self.pool is not None
+        count = await self.pool.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM ad_events
+            WHERE user_id = $1
+              AND ad_type = $2
+              AND status = 'credited'
+              AND created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+            """,
+            int(user_id),
+            str(ad_type).strip().lower(),
+        )
+        return int(count or 0)
+
+    async def get_ads_stats_summary(self) -> dict[str, Any]:
+        """
+        Return today's (UTC) and all-time ad views + USDT paid out broken down by ad_type
+        for the Admin Dashboard.
+        """
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT
+                ad_type,
+                COUNT(*) FILTER (
+                    WHERE status IN ('credited', 'logged')
+                      AND created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                ) AS today_views,
+                COALESCE(SUM(reward_usdt) FILTER (
+                    WHERE status = 'credited'
+                      AND created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                ), 0) AS today_payout,
+                COUNT(*) FILTER (
+                    WHERE status IN ('credited', 'logged')
+                ) AS all_time_views,
+                COALESCE(SUM(reward_usdt) FILTER (
+                    WHERE status = 'credited'
+                ), 0) AS all_time_payout
+            FROM ad_events
+            GROUP BY ad_type
+            """
+        )
+
+        def _empty_bucket() -> dict[str, Any]:
+            return {
+                "total_views": 0,
+                "total_payout_usdt": 0.0,
+                "by_type": {
+                    "rewarded": {"views": 0, "payout_usdt": 0.0},
+                    "task": {"views": 0, "payout_usdt": 0.0},
+                    "interstitial": {"views": 0, "payout_usdt": 0.0},
+                },
+            }
+
+        today = _empty_bucket()
+        all_time = _empty_bucket()
+
+        for r in rows:
+            t = str(r["ad_type"] or "").strip().lower()
+            t_views = int(r["today_views"] or 0)
+            t_payout = float(Decimal(r["today_payout"] or 0))
+            a_views = int(r["all_time_views"] or 0)
+            a_payout = float(Decimal(r["all_time_payout"] or 0))
+
+            if t not in today["by_type"]:
+                today["by_type"][t] = {"views": 0, "payout_usdt": 0.0}
+                all_time["by_type"][t] = {"views": 0, "payout_usdt": 0.0}
+
+            today["by_type"][t]["views"] = t_views
+            today["by_type"][t]["payout_usdt"] = t_payout
+            today["total_views"] += t_views
+            today["total_payout_usdt"] = round(today["total_payout_usdt"] + t_payout, 4)
+
+            all_time["by_type"][t]["views"] = a_views
+            all_time["by_type"][t]["payout_usdt"] = a_payout
+            all_time["total_views"] += a_views
+            all_time["total_payout_usdt"] = round(all_time["total_payout_usdt"] + a_payout, 4)
+
+        return {"today": today, "all_time": all_time}
+
 
 
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import confetti from "canvas-confetti";
 import { motion } from "framer-motion";
 import { RefreshCw, ShieldAlert } from "lucide-react";
 
@@ -12,6 +13,7 @@ import {
   setHapticsEnabled,
 } from "./lib/tg";
 import { computeServerOffset, formatUsdt } from "./lib/time";
+import { useInterstitialAd } from "./hooks/useAdsgram";
 import { useRealtime } from "./hooks/useRealtime";
 
 import { AppShell } from "./components/AppShell";
@@ -31,6 +33,20 @@ import { TasksPage } from "./pages/TasksPage";
 const DEFAULT_PREFS = { haptics: true, animations: true, toasts: true };
 const LB_CACHE_TTL_MS = 45000;
 
+function fireAdsRewardConfetti() {
+  try {
+    confetti({
+      particleCount: 55,
+      spread: 68,
+      origin: { y: 0.68 },
+      colors: ["#26A17B", "#34D399", "#F3BA2F", "#FFFFFF"],
+      disableForReducedMotion: true,
+    });
+  } catch (_) {
+    // Ignore canvas errors in restricted webviews
+  }
+}
+
 function TaskMineApp({ preferences, setPreferences }) {
   const { pushToast } = useToast();
 
@@ -46,6 +62,7 @@ function TaskMineApp({ preferences, setPreferences }) {
   const [referrals, setReferrals] = useState(null);
   const [recentPayouts, setRecentPayouts] = useState([]);
   const [missingChannels, setMissingChannels] = useState([]);
+  const [adsStatus, setAdsStatus] = useState(null);
 
   const [tasksData, setTasksData] = useState({
     available: [],
@@ -71,6 +88,47 @@ function TaskMineApp({ preferences, setPreferences }) {
   const [rewardsSubTab, setRewardsSubTab] = useState("quests");
   const [leaderboardCache, setLeaderboardCache] = useState({});
   const lbCacheRef = useRef({});
+  const animationsEnabledRef = useRef(Boolean(preferences.animations));
+  animationsEnabledRef.current = Boolean(preferences.animations);
+
+  const refreshAdsStatus = useCallback(async () => {
+    try {
+      const data = await api.getAdsStatus();
+      if (data) {
+        setAdsStatus(data);
+      }
+    } catch (err) {
+      if (err instanceof BannedError) {
+        setPhase("banned");
+      }
+    }
+  }, []);
+
+  const refreshBalanceAndAds = useCallback(async () => {
+    try {
+      const [adsRes, bootRes] = await Promise.all([
+        api.getAdsStatus().catch(() => null),
+        api.bootstrap().catch(() => null),
+      ]);
+      if (adsRes) {
+        setAdsStatus(adsRes);
+      } else if (bootRes?.ads_status) {
+        setAdsStatus(bootRes.ads_status);
+      }
+      if (bootRes?.user) {
+        setUser(bootRes.user);
+      }
+    } catch (err) {
+      if (err instanceof BannedError) {
+        setPhase("banned");
+      }
+    }
+  }, []);
+
+  const { maybeShowInterstitialAfterTask } = useInterstitialAd(
+    adsStatus,
+    refreshAdsStatus
+  );
 
   const refreshRewards = useCallback(async () => {
     try {
@@ -181,6 +239,9 @@ function TaskMineApp({ preferences, setPreferences }) {
     setSettings(bootRes.settings);
     setReferrals(bootRes.referrals);
     setRecentPayouts(bootRes.recent_payouts || []);
+    if (bootRes.ads_status) {
+      setAdsStatus(bootRes.ads_status);
+    }
     if (bootRes.rewards_summary) {
       setRewardsSummary(bootRes.rewards_summary);
     }
@@ -316,8 +377,17 @@ function TaskMineApp({ preferences, setPreferences }) {
         refreshRewards();
       } else if (type === "rewards_updated") {
         refreshRewards();
+      } else if (type === "ads_status_updated") {
+        if (payload && typeof payload === "object") {
+          setAdsStatus(payload);
+        }
       } else if (type === "settings_updated") {
-        refreshWithdrawals();
+        if (!payload?.section || payload.section === "ads") {
+          refreshAdsStatus();
+        }
+        if (!payload?.section || payload.section === "payments") {
+          refreshWithdrawals();
+        }
       } else if (type === "balance_updated") {
         setUser((prev) =>
           prev
@@ -332,13 +402,31 @@ function TaskMineApp({ preferences, setPreferences }) {
                   (payload.reason === "referral" ||
                     payload.reason === "commission" ||
                     payload.reason === "quest_claim" ||
-                    payload.reason === "ref_tier_claim")
+                    payload.reason === "ref_tier_claim" ||
+                    payload.reason === "ads_rewarded" ||
+                    payload.reason === "ads_task")
                     ? Number(prev.total_earned || 0) + Number(payload.amount)
                     : prev.total_earned,
               }
             : prev
         );
-        if (payload.reason === "referral" && payload.amount) {
+        if (payload.reason === "ads_rewarded" && payload.amount) {
+          haptic("success");
+          if (animationsEnabledRef.current) fireAdsRewardConfetti();
+          pushToast({
+            type: "success",
+            title: `+$${Number(payload.amount || 0).toFixed(4)} USDT credited from Watch & Earn!`,
+            message: "Reward verified and added to your balance.",
+          });
+        } else if (payload.reason === "ads_task" && payload.amount) {
+          haptic("success");
+          if (animationsEnabledRef.current) fireAdsRewardConfetti();
+          pushToast({
+            type: "success",
+            title: `+$${Number(payload.amount || 0).toFixed(4)} USDT credited from Sponsored Task!`,
+            message: "Reward verified and added to your balance.",
+          });
+        } else if (payload.reason === "referral" && payload.amount) {
           haptic("success");
           pushToast({
             type: "success",
@@ -488,7 +576,7 @@ function TaskMineApp({ preferences, setPreferences }) {
         ]);
       }
     },
-    [pushToast, refreshRewards, refreshTasks, refreshWithdrawals]
+    [pushToast, refreshAdsStatus, refreshRewards, refreshTasks, refreshWithdrawals]
   );
 
   const { wsStatus } = useRealtime({
@@ -731,6 +819,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                 xAccount={xAccount}
                 tiktokAccount={tiktokAccount}
                 rewardsSummary={rewardsSummary}
+                adsStatus={adsStatus}
                 recentPayouts={recentPayouts}
                 monitoringTasks={tasksData.monitoring}
                 serverOffsetMs={serverOffsetMs}
@@ -751,6 +840,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                 }}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onOpenTikTokConnect={() => setTtModalOpen(true)}
+                onAdsFallbackRefresh={refreshBalanceAndAds}
                 onToast={pushToast}
               />
             </ErrorBoundary>
@@ -775,6 +865,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                 history={tasksData.history}
                 xAccount={xAccount}
                 tiktokAccount={tiktokAccount}
+                adsStatus={adsStatus}
                 serverOffsetMs={serverOffsetMs}
                 deepLinkTaskId={deepLinkTaskId}
                 onClearDeepLink={() => setDeepLinkTaskId(null)}
@@ -787,6 +878,8 @@ function TaskMineApp({ preferences, setPreferences }) {
                 onXAccountUpdated={handleXAccountUpdated}
                 onOpenTikTokConnect={() => setTtModalOpen(true)}
                 onTikTokAccountUpdated={handleTikTokAccountUpdated}
+                onAdsFallbackRefresh={refreshBalanceAndAds}
+                maybeShowInterstitialAfterTask={maybeShowInterstitialAfterTask}
                 onToast={pushToast}
                 animationsEnabled={animationsEnabled}
               />
@@ -814,6 +907,8 @@ function TaskMineApp({ preferences, setPreferences }) {
                 leaderboardCache={leaderboardCache}
                 onFetchLeaderboard={fetchLeaderboard}
                 referrals={referrals}
+                adsStatus={adsStatus}
+                onAdsFallbackRefresh={refreshBalanceAndAds}
                 animationsEnabled={animationsEnabled}
                 onRewardClaimed={handleRewardClaimed}
                 onGoToTasks={(platformFilter) => {

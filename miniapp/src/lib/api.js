@@ -196,6 +196,14 @@ export const api = {
       method: "GET",
     });
   },
+
+  getAdsStatus() {
+    return request("/ads/status", { method: "GET" });
+  },
+
+  logInterstitialImpression() {
+    return request("/ads/interstitial/log", { method: "POST" });
+  },
 };
 
 /**

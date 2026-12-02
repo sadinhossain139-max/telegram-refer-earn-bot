@@ -25,6 +25,7 @@ import { api } from "../lib/api";
 import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatShortDate } from "../lib/time";
 import { TikTokLogo } from "../components/BrandIcons";
+import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const SUB_TABS = [
@@ -110,6 +111,8 @@ export function RewardsPage({
   leaderboardCache = {},
   onFetchLeaderboard,
   referrals = null,
+  adsStatus = null,
+  onAdsFallbackRefresh,
   animationsEnabled = true,
   onRewardClaimed,
   onGoToTasks,
@@ -373,6 +376,11 @@ export function RewardsPage({
       {/* ================= SUB-TAB A: QUESTS ================= */}
       {subTab === "quests" && (
         <div className="space-y-3">
+          <WatchEarnCard
+            adsStatus={adsStatus}
+            onFallbackRefresh={onAdsFallbackRefresh}
+            onToast={onToast}
+          />
           {rewardsLoading && !rewardsData ? (
             <RewardsSkeleton />
           ) : quests.length === 0 ? (

@@ -59,6 +59,11 @@ from x_service import (
     verify_x_connect,
     verify_x_task_action,
 )
+from ads_service import (
+    get_user_ads_status,
+    log_interstitial_impression,
+    process_adsgram_s2s_reward,
+)
 from tiktok_service import (
     TikTokServiceError,
     check_tiktok_task_eligibility,
@@ -478,6 +483,43 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     "simple_ref_enabled": True,
                 }
 
+        async def _safe_get_ads_status() -> dict[str, Any]:
+            try:
+                return await get_user_ads_status(db, user_id)
+            except Exception as exc:
+                logger.warning("Could not fetch ads_status for %s: %s", user_id, exc)
+                return {
+                    "enabled": False,
+                    "rewarded": {
+                        "enabled": False,
+                        "block_id": "",
+                        "payout": 0.0005,
+                        "daily_limit": 15,
+                        "used_today": 0,
+                        "remaining_today": 0,
+                        "cooldown_sec": 60,
+                        "cooldown_remaining_sec": 0,
+                        "can_watch": False,
+                    },
+                    "task": {
+                        "enabled": False,
+                        "block_id": "",
+                        "payout": 0.001,
+                        "daily_limit": 20,
+                        "used_today": 0,
+                        "remaining_today": 0,
+                        "can_complete": False,
+                    },
+                    "interstitial": {
+                        "enabled": False,
+                        "block_id": "",
+                        "cooldown_sec": 600,
+                        "cooldown_remaining_sec": 0,
+                        "every_n_tasks": 3,
+                        "can_show": False,
+                    },
+                }
+
         (
             ref_stats,
             recent_refs,
@@ -487,6 +529,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             x_account_row,
             tiktok_account_row,
             rewards_summary,
+            ads_status,
         ) = await asyncio.gather(
             db.get_referral_stats(user_id),
             db.get_recent_referrals(user_id, limit=20),
@@ -496,6 +539,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             _safe_get_x_account(),
             _safe_get_tiktok_account(),
             _safe_get_rewards_summary(),
+            _safe_get_ads_status(),
         )
 
         bot_username = public_settings.get("bot_username", "")
@@ -554,6 +598,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 "recent": formatted_refs,
             },
             "rewards_summary": rewards_summary,
+            "ads_status": ads_status,
             "settings": public_settings,
             "force_join": force_join,
             "recent_payouts": formatted_payouts,
@@ -1213,6 +1258,106 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 status_code=exc.status_code,
                 content={"ok": False, "message": exc.message},
             )
+
+    # --------------------------------------------------------------
+    # AdsGram Monetization — Authenticated Mini App Routes (Phase A-1)
+    # --------------------------------------------------------------
+    @api_router.get("/ads/status")
+    async def api_get_ads_status(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        return await get_user_ads_status(db, int(user["user_id"]))
+
+    @api_router.post("/ads/interstitial/log")
+    async def api_log_interstitial(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        return await log_interstitial_impression(db, int(user["user_id"]))
+
+    # --------------------------------------------------------------
+    # AdsGram Monetization — S2S Reward Callback Webhooks (Phase A-1)
+    # --------------------------------------------------------------
+    async def _handle_adsgram_s2s(
+        request: Request,
+        forced_ad_type: Optional[str] = None,
+    ) -> JSONResponse:
+        if not config.adsgram_webhook_secret:
+            raise HTTPException(
+                status_code=503,
+                detail="AdsGram S2S webhook secret is not configured",
+            )
+
+        params: dict[str, Any] = dict(request.query_params)
+        if request.method == "POST":
+            try:
+                content_type = (request.headers.get("content-type") or "").lower()
+                if "application/json" in content_type:
+                    body_data = await request.json()
+                    if isinstance(body_data, dict):
+                        for k, v in body_data.items():
+                            params.setdefault(str(k), v)
+                elif "application/x-www-form-urlencoded" in content_type:
+                    form_data = await request.form()
+                    for k, v in form_data.items():
+                        params.setdefault(str(k), v)
+            except Exception:
+                pass
+
+        provided_secret = str(params.get("secret") or "").strip()
+        if not provided_secret or not hmac.compare_digest(
+            provided_secret, config.adsgram_webhook_secret
+        ):
+            raise HTTPException(status_code=403, detail="Invalid AdsGram webhook secret")
+
+        raw_user_id = (
+            params.get("userid")
+            if params.get("userid") is not None
+            else (
+                params.get("userId")
+                if params.get("userId") is not None
+                else params.get("user_id")
+            )
+        )
+        raw_user_id_str = str(raw_user_id).strip() if raw_user_id is not None else ""
+        if not raw_user_id_str or not raw_user_id_str.isdigit():
+            raise HTTPException(status_code=400, detail="Invalid or missing userid")
+
+        user_id = int(raw_user_id_str)
+        if user_id <= 0:
+            raise HTTPException(status_code=400, detail="Invalid userid")
+
+        ad_type = (
+            forced_ad_type
+            if forced_ad_type is not None
+            else str(params.get("type") or "rewarded").strip().lower()
+        )
+        if ad_type not in ("rewarded", "task"):
+            raise HTTPException(status_code=400, detail="Invalid ad type")
+
+        result = await process_adsgram_s2s_reward(
+            db=db,
+            user_id=user_id,
+            ad_type=ad_type,
+            raw_query=params,
+            bot=bot,
+        )
+        return JSONResponse(status_code=200, content=result)
+
+    @root_router.api_route(
+        "/api/webhooks/adsgram/reward",
+        methods=["GET", "POST"],
+        tags=["adsgram"],
+    )
+    async def adsgram_s2s_reward_webhook(request: Request) -> JSONResponse:
+        return await _handle_adsgram_s2s(request, forced_ad_type=None)
+
+    @root_router.api_route(
+        "/api/webhooks/adsgram/task",
+        methods=["GET", "POST"],
+        tags=["adsgram"],
+    )
+    async def adsgram_s2s_task_webhook(request: Request) -> JSONResponse:
+        return await _handle_adsgram_s2s(request, forced_ad_type="task")
 
     # --------------------------------------------------------------
     # WS /ws/app?token=<jwt>

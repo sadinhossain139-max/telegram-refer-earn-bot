@@ -20,6 +20,7 @@ import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatUsdt, getCountdownState } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
 import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
+import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const CONDITION_LABELS = {
@@ -60,6 +61,7 @@ export function HomePage({
   xAccount,
   tiktokAccount = null,
   rewardsSummary = null,
+  adsStatus = null,
   recentPayouts = [],
   monitoringTasks = [],
   serverOffsetMs = 0,
@@ -70,6 +72,7 @@ export function HomePage({
   onNavigateRewards,
   onOpenXConnect,
   onOpenTikTokConnect,
+  onAdsFallbackRefresh,
   onToast,
 }) {
   const [nowTick, setNowTick] = useState(0);
@@ -234,6 +237,14 @@ export function HomePage({
           </div>
         </div>
       </motion.section>
+
+      {/* Watch & Earn Rewarded Video Card (compact) */}
+      <WatchEarnCard
+        compact
+        adsStatus={adsStatus}
+        onFallbackRefresh={onAdsFallbackRefresh}
+        onToast={onToast}
+      />
 
       {/* Rewards & Rank Quick Card */}
       <button

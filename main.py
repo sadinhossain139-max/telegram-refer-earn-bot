@@ -81,6 +81,15 @@ def _check_mini_app_url() -> None:
         )
 
 
+def _check_adsgram_secret() -> None:
+    if not config.adsgram_webhook_secret:
+        logger.warning(
+            "ADSGRAM_WEBHOOK_SECRET is not set! AdsGram S2S reward callbacks "
+            "(/api/webhooks/adsgram/reward and /api/webhooks/adsgram/task) will reject "
+            "all requests with HTTP 503 until ADSGRAM_WEBHOOK_SECRET is configured."
+        )
+
+
 async def _register_chat_menu_button() -> None:
     """Register the bottom-left 'Open Task Mine' WebApp chat menu button."""
     base_url = config.webhook_url.rstrip("/")
@@ -104,6 +113,7 @@ async def lifespan(_app: FastAPI):
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
+    _check_adsgram_secret()
     await _register_chat_menu_button()
 
     webhook_base = config.webhook_url.rstrip("/")
@@ -257,6 +267,7 @@ async def run_polling() -> None:
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
+    _check_adsgram_secret()
     await _register_chat_menu_button()
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     try:
