@@ -21,9 +21,11 @@ import { BannedScreen } from "./components/BannedScreen";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForceJoinGate } from "./components/ForceJoinGate";
 import { SplashScreen } from "./components/SplashScreen";
+import { TermsGate } from "./components/TermsGate";
 import { ToastProvider, useToast } from "./components/ToastProvider";
 import { TikTokConnectModal } from "./components/TikTokConnectModal";
 import { XConnectModal } from "./components/XConnectModal";
+import { ThemeProvider } from "./context/ThemeContext";
 import { HomePage } from "./pages/HomePage";
 import { PayoutPage } from "./pages/PayoutPage";
 import { ProfilePage } from "./pages/ProfilePage";
@@ -50,8 +52,8 @@ function fireAdsRewardConfetti() {
 function TaskMineApp({ preferences, setPreferences }) {
   const { pushToast } = useToast();
 
-  const [phase, setPhase] = useState("booting"); // booting | ready | force_join | banned | error
-  const [bootMessage, setBootMessage] = useState("Authenticating with Telegram...");
+  const [phase, setPhase] = useState("booting"); // booting | force_join | terms | ready | banned | error
+  const [bootMessage, setBootMessage] = useState("Verifying Telegram session...");
   const [bootError, setBootError] = useState("");
 
   const [token, setToken] = useState(null);
@@ -62,6 +64,8 @@ function TaskMineApp({ preferences, setPreferences }) {
   const [referrals, setReferrals] = useState(null);
   const [recentPayouts, setRecentPayouts] = useState([]);
   const [missingChannels, setMissingChannels] = useState([]);
+  const [forceJoinChannels, setForceJoinChannels] = useState([]);
+  const [termsAccepted, setTermsAccepted] = useState(true);
   const [adsStatus, setAdsStatus] = useState(null);
 
   const [tasksData, setTasksData] = useState({
@@ -272,9 +276,25 @@ function TaskMineApp({ preferences, setPreferences }) {
     setPreferences(mergedPrefs);
     setHapticsEnabled(mergedPrefs.haptics);
 
-    if (bootRes.force_join && !bootRes.force_join.passed) {
-      setMissingChannels(bootRes.force_join.missing || []);
+    const fj = bootRes.force_join || {};
+    const fjChannels = fj.channels || [];
+    const fjMissing = fj.missing || [];
+    const fjBlocked =
+      (fj.required !== undefined ? Boolean(fj.required) : fjMissing.length > 0) &&
+      !fj.passed;
+    const accepted = Boolean(
+      bootRes.terms_accepted ?? bootRes.user?.terms_accepted ?? false
+    );
+
+    setForceJoinChannels(fjChannels);
+    setTermsAccepted(accepted);
+
+    if (fjBlocked) {
+      setMissingChannels(fjMissing);
       setPhase("force_join");
+    } else if (!accepted) {
+      setMissingChannels([]);
+      setPhase("terms");
     } else {
       setMissingChannels([]);
       setPhase("ready");
@@ -305,6 +325,9 @@ function TaskMineApp({ preferences, setPreferences }) {
       setToken(authRes.token);
       setUser(authRes.user);
       setSettings(authRes.settings);
+      setTermsAccepted(
+        Boolean(authRes.terms_accepted ?? authRes.user?.terms_accepted ?? false)
+      );
 
       if (authRes.user?.ip_is_duplicate) {
         const key = `tm_dup_ip_dismissed_${authRes.user.user_id}`;
@@ -319,12 +342,14 @@ function TaskMineApp({ preferences, setPreferences }) {
         setTasksSubTab("available");
       }
 
-      if (
-        authRes.force_join_status &&
-        !authRes.force_join_status.passed &&
-        (authRes.force_join_status.missing || []).length > 0
-      ) {
-        setMissingChannels(authRes.force_join_status.missing);
+      const fjStatus = authRes.force_join_status || {};
+      const fjRequired =
+        fjStatus.required !== undefined
+          ? Boolean(fjStatus.required)
+          : (fjStatus.missing || []).length > 0;
+      if (fjRequired && !fjStatus.passed) {
+        setForceJoinChannels(fjStatus.channels || []);
+        setMissingChannels(fjStatus.missing || []);
         setPhase("force_join");
         return;
       }
@@ -387,6 +412,9 @@ function TaskMineApp({ preferences, setPreferences }) {
         }
         if (!payload?.section || payload.section === "payments") {
           refreshWithdrawals();
+        }
+        if (payload?.section === "gates") {
+          loadPostAuthData().catch(() => {});
         }
       } else if (type === "balance_updated") {
         setUser((prev) =>
@@ -576,7 +604,14 @@ function TaskMineApp({ preferences, setPreferences }) {
         ]);
       }
     },
-    [pushToast, refreshAdsStatus, refreshRewards, refreshTasks, refreshWithdrawals]
+    [
+      loadPostAuthData,
+      pushToast,
+      refreshAdsStatus,
+      refreshRewards,
+      refreshTasks,
+      refreshWithdrawals,
+    ]
   );
 
   const { wsStatus } = useRealtime({
@@ -589,6 +624,9 @@ function TaskMineApp({ preferences, setPreferences }) {
 
   const handleForceJoinVerify = async () => {
     const res = await api.verifyForceJoin();
+    if (res?.channels) {
+      setForceJoinChannels(res.channels);
+    }
     if (res?.passed) {
       setMissingChannels([]);
       setPhase("booting");
@@ -600,9 +638,22 @@ function TaskMineApp({ preferences, setPreferences }) {
     return res;
   };
 
+  const handleAcceptTerms = async () => {
+    const res = await api.acceptTerms();
+    if (res?.ok || res?.terms_accepted) {
+      setTermsAccepted(true);
+      setUser((prev) => (prev ? { ...prev, terms_accepted: true } : prev));
+      setPhase("ready");
+    }
+    return res;
+  };
+
   const handleRecheckForceJoinFromProfile = async () => {
     try {
       const res = await api.verifyForceJoin();
+      if (res?.channels) {
+        setForceJoinChannels(res.channels);
+      }
       if (res?.passed) {
         haptic("success");
         pushToast({
@@ -779,10 +830,15 @@ function TaskMineApp({ preferences, setPreferences }) {
   if (phase === "force_join") {
     return (
       <ForceJoinGate
+        channels={forceJoinChannels}
         missing={missingChannels}
         onVerify={handleForceJoinVerify}
       />
     );
+  }
+
+  if (phase === "terms" || !termsAccepted) {
+    return <TermsGate onAccept={handleAcceptTerms} />;
   }
 
   const animationsEnabled = Boolean(preferences.animations);
@@ -1027,8 +1083,10 @@ function TaskMineApp({ preferences, setPreferences }) {
 export default function App() {
   const [preferences, setPreferences] = useState(DEFAULT_PREFS);
   return (
-    <ToastProvider enabled={Boolean(preferences.toasts)}>
-      <TaskMineApp preferences={preferences} setPreferences={setPreferences} />
-    </ToastProvider>
+    <ThemeProvider>
+      <ToastProvider enabled={Boolean(preferences.toasts)}>
+        <TaskMineApp preferences={preferences} setPreferences={setPreferences} />
+      </ToastProvider>
+    </ThemeProvider>
   );
 }

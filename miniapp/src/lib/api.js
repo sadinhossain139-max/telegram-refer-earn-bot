@@ -89,6 +89,10 @@ export const api = {
     return request("/force-join/verify", { method: "POST" });
   },
 
+  acceptTerms() {
+    return request("/terms/accept", { method: "POST" });
+  },
+
   getTasks() {
     return request("/tasks", { method: "GET" });
   },

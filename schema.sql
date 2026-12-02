@@ -312,3 +312,14 @@ INSERT INTO settings (key, value) VALUES
     ('ads_interstitial_every_n_tasks', '3'),
     ('ads_commission_enabled', 'false')
 ON CONFLICT (key) DO NOTHING;
+
+-- ------------------------------------------------------------------
+-- Phase G-1 Migration: Direct-Open Force-Join Toggle & Terms Gate
+-- ------------------------------------------------------------------
+ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
+
+INSERT INTO settings (key, value) VALUES
+    ('miniapp_force_join_enabled', 'true')
+ON CONFLICT (key) DO NOTHING;
+

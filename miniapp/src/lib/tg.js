@@ -40,14 +40,19 @@ export function initTelegramWebApp() {
   }
 
   try {
+    const isLight =
+      typeof document !== "undefined" &&
+      document.documentElement?.dataset?.theme === "light";
+    const bgHex = isLight ? "#F3F7F6" : BG_COLOR;
+    const bottomHex = isLight ? "#FFFFFF" : BG_COLOR;
     if (typeof tg.setHeaderColor === "function") {
-      tg.setHeaderColor(BG_COLOR);
+      tg.setHeaderColor(bgHex);
     }
     if (typeof tg.setBackgroundColor === "function") {
-      tg.setBackgroundColor(BG_COLOR);
+      tg.setBackgroundColor(bgHex);
     }
     if (typeof tg.setBottomBarColor === "function") {
-      tg.setBottomBarColor(BG_COLOR);
+      tg.setBottomBarColor(bottomHex);
     }
   } catch (_) {
     // Older Telegram clients may not support all color setters

@@ -9,6 +9,8 @@ import {
   Copy,
   Gift,
   Loader2,
+  Monitor,
+  Moon,
   Radio,
   RefreshCw,
   Send,
@@ -16,10 +18,12 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  Sun,
   Trophy,
   Users,
   Vibrate,
 } from "lucide-react";
+import { useTheme } from "../context/ThemeContext";
 import { api } from "../lib/api";
 import {
   copyToClipboard,
@@ -767,6 +771,9 @@ export function ProfilePage({
           <h3 className="text-sm font-bold text-white">Settings &amp; Utilities</h3>
         </div>
 
+        {/* Appearance (System | Light | Dark) */}
+        <AppearanceSelector />
+
         <div className="space-y-2">
           {prefRows.map((row) => {
             const Icon = row.icon;
@@ -855,3 +862,61 @@ export function ProfilePage({
     </div>
   );
 }
+
+function AppearanceSelector() {
+  const { mode, resolvedTheme, setThemeMode } = useTheme();
+  const options = [
+    { id: "system", label: "System", icon: Monitor },
+    { id: "light", label: "Light", icon: Sun },
+    { id: "dark", label: "Dark", icon: Moon },
+  ];
+
+  return (
+    <div className="p-3 rounded-xl bg-[#0B1215]/80 border border-white/5 space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <p className="text-xs font-bold text-slate-100">Appearance</p>
+          <p className="text-[10px] text-slate-400">
+            {mode === "system"
+              ? `Synced with Telegram (${resolvedTheme === "light" ? "Light" : "Dark"})`
+              : mode === "light"
+              ? "Frosted Porcelain Light"
+              : "Deep Obsidian Dark"}
+          </p>
+        </div>
+      </div>
+
+      <div
+        role="radiogroup"
+        aria-label="Appearance Theme"
+        className="tm-segmented-bar grid grid-cols-3 gap-1"
+      >
+        {options.map((opt) => {
+          const Icon = opt.icon;
+          const active = mode === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => {
+                haptic("selection");
+                setThemeMode(opt.id);
+              }}
+              className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all ${
+                active
+                  ? "tm-segmented-active text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{opt.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+

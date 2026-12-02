@@ -680,6 +680,7 @@ async def cb_admin_wd_queue(
 # ------------------------------------------------------------------
 async def _render_fc_list(message: Message, db: Database) -> None:
     channels = await db.get_all_force_channels()
+    fj_enabled = (await db.get_setting("miniapp_force_join_enabled", "true")).lower() == "true"
     rows = []
     if not channels:
         body = "No force-join channels configured yet."
@@ -702,11 +703,37 @@ async def _render_fc_list(message: Message, db: Database) -> None:
 
     text = (
         f"{e('channel')} <b>Force-Join Channels ({len(channels)})</b>\n\n"
+        f"<blockquote>"
+        f"{e('shield')} <b>Mini App Force-Join:</b> <b>{'ON' if fj_enabled else 'OFF'}</b>\n"
+        f"<i>Turn OFF during AdsGram moderation review so reviewers can access directly.</i>"
+        f"</blockquote>\n\n"
         f"<blockquote>{body}</blockquote>"
+    )
+    rows.append(
+        [
+            btn(
+                f"Mini App Force-Join: {'ON' if fj_enabled else 'OFF'}",
+                callback_data="admin:fc:toggle_miniapp",
+                style="success" if fj_enabled else "danger",
+                emoji_key="shield",
+            )
+        ]
     )
     rows.append([btn("Add Force-Join Channel", callback_data="admin:fc:add", style="success", emoji_key="rocket")])
     rows.append([btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back")])
     await _safe_edit(message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@admin_router.callback_query(F.data == "admin:fc:toggle_miniapp")
+async def cb_admin_fc_toggle_miniapp(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("miniapp_force_join_enabled", "true")).lower() == "true"
+    nxt = "false" if cur else "true"
+    await db.set_setting("miniapp_force_join_enabled", nxt)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "gates"})
+    if callback.message:
+        await _render_fc_list(callback.message, db)
+    await callback.answer(f"Mini App Force-Join turned {'ON' if nxt == 'true' else 'OFF'}.")
 
 
 @admin_router.callback_query(F.data == "admin:fc")
@@ -4326,6 +4353,7 @@ async def _render_ads_hub(
 
     master_on = cfg["enabled"]
     comm_on = cfg["commission_enabled"]
+    miniapp_fj_on = settings.get("miniapp_force_join_enabled", "true").lower() == "true"
     r_cfg = cfg["rewarded"]
     t_cfg = cfg["task"]
     i_cfg = cfg["interstitial"]
@@ -4352,7 +4380,9 @@ async def _render_ads_hub(
         f"<blockquote>"
         f"{e('shield')} <b>Master Status:</b> <b>{'ON' if master_on else 'OFF'}</b>\n"
         f"{e('lock')} <b>S2S Secret Status:</b> {secret_status}\n"
-        f"{e('gift')} <b>Ad Referral Commission:</b> <b>{'ON' if comm_on else 'OFF'}</b>"
+        f"{e('gift')} <b>Ad Referral Commission:</b> <b>{'ON' if comm_on else 'OFF'}</b>\n"
+        f"{e('channel')} <b>Mini App Force-Join:</b> <b>{'ON' if miniapp_fj_on else 'OFF'}</b> "
+        f"— <i>turn OFF during AdsGram moderation review so reviewers can access directly</i>"
         f"</blockquote>\n\n"
         f"<b>Format Summary:</b>\n"
         f"<blockquote>"
@@ -4393,6 +4423,14 @@ async def _render_ads_hub(
                     callback_data="admin:ads:toggle:commission",
                     style="success" if comm_on else "danger",
                     emoji_key="gift",
+                ),
+            ],
+            [
+                btn(
+                    f"Mini App Force-Join: {'ON' if miniapp_fj_on else 'OFF'}",
+                    callback_data="admin:ads:toggle:miniapp_fj",
+                    style="success" if miniapp_fj_on else "danger",
+                    emoji_key="channel",
                 ),
             ],
             [
@@ -4775,6 +4813,7 @@ _ADS_TOGGLE_MAP: dict[str, tuple[str, str, str, str]] = {
     # target -> (setting_key, default, label, return_section)
     "master": ("ads_enabled", "true", "Master Ads", "hub"),
     "commission": ("ads_commission_enabled", "false", "Ad Commission", "hub"),
+    "miniapp_fj": ("miniapp_force_join_enabled", "true", "Mini App Force-Join", "hub"),
     "rewarded": ("ads_rewarded_enabled", "true", "Rewarded Video", "rewarded"),
     "task": ("ads_task_enabled", "true", "AdsGram Tasks", "task"),
     "interstitial": ("ads_interstitial_enabled", "true", "Interstitial Ads", "interstitial"),
@@ -4792,7 +4831,11 @@ async def cb_admin_ads_toggle(callback: CallbackQuery, db: Database) -> None:
     cur = (await db.get_setting(key, default_val)).lower() == "true"
     new_val = "false" if cur else "true"
     await db.set_setting(key, new_val)
-    await _broadcast_ads_updated(db)
+    if target == "miniapp_fj":
+        await db.invalidate_settings_cache()
+        await publish_global_event("settings_updated", {"section": "gates"})
+    else:
+        await _broadcast_ads_updated(db)
     if callback.message:
         await _render_ads_section(callback.message, db, section, edit=True)
     await callback.answer(f"{label} turned {'ON' if new_val == 'true' else 'OFF'}.")

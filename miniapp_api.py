@@ -167,6 +167,7 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
         "tasks_completed_count": int(user.get("tasks_completed_count", 0)),
         "warnings_count": int(user.get("warnings_count", 0)),
         "force_join_passed": bool(user.get("force_join_passed", False)),
+        "terms_accepted": bool(user.get("terms_accepted", False)),
         "ip_verified": bool(user.get("ip_verified", False)),
         "ip_is_duplicate": bool(user.get("ip_is_duplicate", False)),
         "is_banned": bool(user.get("is_banned", False)),
@@ -344,15 +345,79 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "payout_channel_url": payout_ch_url,
             "bot_username": bot_username,
             "payment_methods": get_payment_methods_config(settings),
+            "miniapp_force_join_enabled": settings.get("miniapp_force_join_enabled", "true").lower() == "true",
+        }
+
+    async def _check_user_official_channels(bot_instance: Bot, user_id: int) -> dict[str, Any]:
+        fj_enabled = (await db.get_setting("miniapp_force_join_enabled", "true")).lower() == "true"
+        if not fj_enabled:
+            return {
+                "enabled": False,
+                "required": False,
+                "passed": True,
+                "channels": [],
+                "missing": [],
+            }
+
+        active_channels = await db.get_active_force_channels()
+        if not active_channels:
+            return {
+                "enabled": True,
+                "required": False,
+                "passed": True,
+                "channels": [],
+                "missing": [],
+            }
+
+        results: list[dict[str, Any]] = []
+        missing_list: list[dict[str, Any]] = []
+        for ch in active_channels:
+            raw_chat_id = str(ch.get("chat_id") or "").strip()
+            invite_link = str(ch.get("invite_link") or "").strip()
+            username = raw_chat_id.lstrip("@") if raw_chat_id.startswith("@") else ""
+            if not username and "t.me/" in invite_link and "+" not in invite_link and "joinchat" not in invite_link:
+                tail = invite_link.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+                if tail and not tail.startswith("+"):
+                    username = tail.lstrip("@")
+            join_url = invite_link or (f"https://t.me/{username}" if username else "")
+
+            joined = False
+            try:
+                member = await bot_instance.get_chat_member(chat_id=raw_chat_id, user_id=user_id)
+                status_val = getattr(member.status, "value", str(member.status))
+                joined = status_val in ("member", "administrator", "creator")
+            except Exception as exc:
+                logger.warning(
+                    "Official channel membership check failed for user %s in %s: %s",
+                    user_id,
+                    raw_chat_id,
+                    exc,
+                )
+                joined = False
+
+            entry = {
+                "id": int(ch["id"]),
+                "chat_id": raw_chat_id,
+                "title": ch.get("title") or raw_chat_id,
+                "username": f"@{username}" if username else "",
+                "url": join_url,
+                "invite_link": join_url,
+                "joined": joined,
+            }
+            results.append(entry)
+            if not joined:
+                missing_list.append(entry)
+
+        return {
+            "enabled": True,
+            "required": True,
+            "passed": len(missing_list) == 0,
+            "channels": results,
+            "missing": missing_list,
         }
 
     async def _check_force_join(user_id: int) -> dict[str, Any]:
-        channels = await db.get_active_force_channels()
-        missing = await get_unjoined_channels(bot, user_id, channels)
-        return {
-            "passed": len(missing) == 0,
-            "missing": [_serialize_channel(c) for c in missing],
-        }
+        return await _check_user_official_channels(bot, user_id)
 
     async def get_current_user(
         authorization: Optional[str] = Header(default=None),
@@ -425,7 +490,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             user = await db.get_user(user_id) or user
 
         # Live force-join status check
-        force_join_status = await _check_force_join(user_id)
+        force_join_status = await _check_user_official_channels(bot, user_id)
         if force_join_status["passed"]:
             if not user.get("force_join_passed"):
                 await db.set_force_join_passed(user_id, True)
@@ -444,6 +509,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "user": _serialize_user(user),
             "settings": public_settings,
             "force_join_status": force_join_status,
+            "terms_accepted": bool(user.get("terms_accepted", False)),
             "deep_link_task_id": deep_link_task_id,
         }
 
@@ -601,6 +667,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             "ads_status": ads_status,
             "settings": public_settings,
             "force_join": force_join,
+            "terms_accepted": bool(user.get("terms_accepted", False)),
             "recent_payouts": formatted_payouts,
             "server_now": _server_now_iso(),
         }
@@ -613,15 +680,38 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
-        status = await _check_force_join(user_id)
+        status = await _check_user_official_channels(bot, user_id)
         if status["passed"]:
             await db.set_force_join_passed(user_id, True)
             await db.try_credit_referral(user_id, bot)
             await evaluate_adv_referral_qualification(db, user_id, bot)
-            return {"passed": True, "missing": []}
+            return {
+                "ok": True,
+                "passed": True,
+                "missing_count": 0,
+                "channels": status["channels"],
+                "missing": [],
+            }
 
         await db.set_force_join_passed(user_id, False)
-        return {"passed": False, "missing": status["missing"]}
+        return {
+            "ok": True,
+            "passed": False,
+            "missing_count": len(status["missing"]),
+            "channels": status["channels"],
+            "missing": status["missing"],
+        }
+
+    # --------------------------------------------------------------
+    # POST /api/app/terms/accept
+    # --------------------------------------------------------------
+    @api_router.post("/terms/accept")
+    async def api_terms_accept(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+        await db.mark_user_terms_accepted(user_id)
+        return {"ok": True, "terms_accepted": True}
 
     # --------------------------------------------------------------
     # GET /api/app/tasks

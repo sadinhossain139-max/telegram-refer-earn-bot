@@ -79,6 +79,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ads_interstitial_cooldown_sec": "600",
     "ads_interstitial_every_n_tasks": "3",
     "ads_commission_enabled": "false",
+    "miniapp_force_join_enabled": "true",
 }
 
 
@@ -123,6 +124,7 @@ class Database:
         await self.run_phase_tt1_migration()
         await self.run_phase_p1_migration()
         await self.run_phase_a1_migration()
+        await self.run_phase_g1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -346,6 +348,27 @@ class Database:
         except Exception as exc:
             logger.warning("Phase A-1 auto-migration skipped/failed: %s", exc)
 
+    async def run_phase_g1_migration(self) -> None:
+        """Safely apply Phase G-1 terms_accepted columns and miniapp_force_join_enabled setting."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('miniapp_force_join_enabled', 'true')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase G-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase G-1 auto-migration skipped/failed: %s", exc)
+
     async def close(self) -> None:
         set_realtime_redis(None)
         if self.pool:
@@ -505,6 +528,19 @@ class Database:
             user_id,
             passed,
         )
+
+    async def mark_user_terms_accepted(self, user_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            """
+            UPDATE users
+            SET terms_accepted = TRUE,
+                terms_accepted_at = COALESCE(terms_accepted_at, NOW())
+            WHERE user_id = $1
+            """,
+            user_id,
+        )
+        return res.endswith("1") or "UPDATE 1" in res
 
     async def get_referral_stats(self, user_id: int) -> dict[str, int]:
         assert self.pool is not None

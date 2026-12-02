@@ -4,10 +4,13 @@ import {
   Gift,
   Home,
   ListChecks,
+  Moon,
+  Sun,
   User,
   Wallet,
   X,
 } from "lucide-react";
+import { useTheme } from "../context/ThemeContext";
 import { haptic } from "../lib/tg";
 import { RollingNumber } from "./RollingNumber";
 import { TaskMineLogo } from "./TaskMineLogo";
@@ -32,6 +35,9 @@ export function AppShell({
   animationsEnabled = true,
   children,
 }) {
+  const { resolvedTheme, toggleQuickTheme } = useTheme();
+  const isLight = resolvedTheme === "light";
+
   const wsDotClass =
     wsStatus === "connected"
       ? "bg-mint shadow-[0_0_8px_rgba(52,211,153,0.9)]"
@@ -43,7 +49,7 @@ export function AppShell({
     <div className="tm-ambient-bg min-h-screen w-full">
       <div className="min-h-screen flex flex-col max-w-md mx-auto relative">
         {/* Persistent Glass Top Header */}
-        <header className="sticky top-0 z-30 pt-safe px-4 pb-2.5 bg-[#0B1215]/75 backdrop-blur-2xl border-b border-emerald-400/15 shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
+        <header className="tm-glass-header sticky top-0 z-30 pt-safe px-4 pb-2.5 bg-[#0B1215]/75 backdrop-blur-2xl border-b border-emerald-400/15 shadow-[0_8px_24px_rgba(0,0,0,0.35)]">
           <div className="flex items-center justify-between gap-2 pt-1">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#162830] to-[#0D171B] border border-emerald-400/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_6px_16px_rgba(0,0,0,0.4)] flex items-center justify-center shrink-0">
@@ -72,23 +78,41 @@ export function AppShell({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                haptic("light");
-                onSelectTab("payout");
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-b from-[#172830]/95 to-[#0D171B]/95 border border-emerald-400/30 hover:border-mint/60 active:scale-95 transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_6px_16px_rgba(0,0,0,0.4)]"
-            >
-              <span className="w-2 h-2 rounded-full bg-mint shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
-              <RollingNumber
-                value={balance}
-                decimals={4}
-                prefix="$"
-                animate={animationsEnabled}
-                className="text-xs font-bold text-emerald-100 tabular-nums"
-              />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                aria-label={isLight ? "Switch to dark mode" : "Switch to light mode"}
+                onClick={() => {
+                  haptic("selection");
+                  toggleQuickTheme();
+                }}
+                className="w-8 h-8 rounded-full bg-gradient-to-b from-[#172830]/95 to-[#0D171B]/95 border border-emerald-400/25 hover:border-mint/55 flex items-center justify-center text-emerald-200 active:scale-95 transition-all"
+              >
+                {isLight ? (
+                  <Moon className="w-3.5 h-3.5 text-slate-700" />
+                ) : (
+                  <Sun className="w-3.5 h-3.5 text-gold" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  haptic("light");
+                  onSelectTab("payout");
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-b from-[#172830]/95 to-[#0D171B]/95 border border-emerald-400/30 hover:border-mint/60 active:scale-95 transition-all shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_6px_16px_rgba(0,0,0,0.4)]"
+              >
+                <span className="w-2 h-2 rounded-full bg-mint shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+                <RollingNumber
+                  value={balance}
+                  decimals={4}
+                  prefix="$"
+                  animate={animationsEnabled}
+                  className="text-xs font-bold text-emerald-100 tabular-nums"
+                />
+              </button>
+            </div>
           </div>
         </header>
 
@@ -129,7 +153,7 @@ export function AppShell({
         {/* Floating Frosted-Glass 5-Tab Bottom Dock */}
         <nav className="fixed bottom-0 left-0 right-0 z-40 px-3 pb-safe pointer-events-none">
           <div className="max-w-md mx-auto pointer-events-auto mb-1.5">
-            <div className="grid grid-cols-5 gap-1 p-1.5 rounded-2xl bg-[#111C21]/85 backdrop-blur-xl border border-emerald-400/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_16px_40px_rgba(0,0,0,0.68),0_0_24px_rgba(38,161,123,0.12)]">
+            <div className="tm-bottom-dock grid grid-cols-5 gap-1 p-1.5 rounded-2xl bg-[#111C21]/85 backdrop-blur-xl border border-emerald-400/25 shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_16px_40px_rgba(0,0,0,0.68),0_0_24px_rgba(38,161,123,0.12)]">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;

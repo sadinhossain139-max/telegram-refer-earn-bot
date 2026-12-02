@@ -9,6 +9,31 @@
     <meta name="theme-color" content="#0B1215" />
     <title>Task Mine — Earn USDT</title>
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem("tm_theme_mode") || "system";
+          var resolved = mode;
+          if (mode !== "dark" && mode !== "light") {
+            var tgScheme = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.colorScheme;
+            if (tgScheme === "light" || tgScheme === "dark") {
+              resolved = tgScheme;
+            } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+              resolved = "light";
+            } else {
+              resolved = "dark";
+            }
+          }
+          document.documentElement.dataset.theme = resolved;
+          document.documentElement.classList.toggle("dark", resolved === "dark");
+          document.documentElement.classList.toggle("light", resolved === "light");
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", resolved === "light" ? "#F3F7F6" : "#0B1215");
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
     <script src="https://sad.adsgram.ai/js/sad.min.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -17,7 +42,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#0B1215] text-slate-100 antialiased selection:bg-emerald-500/30">
+  <body class="antialiased selection:bg-emerald-500/30">
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
