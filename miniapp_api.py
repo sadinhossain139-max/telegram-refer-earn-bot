@@ -162,12 +162,21 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
         "full_name": user.get("full_name") or "User",
         "balance": float(Decimal(user["balance"])),
         "total_earned": float(Decimal(user["total_earned"])),
+        "tm_balance": float(Decimal(user.get("tm_balance") or 0)),
+        "tm_total_earned": float(Decimal(user.get("tm_total_earned") or 0)),
+        "streak_days": int(user.get("streak_days") or 0),
+        "best_streak": int(user.get("best_streak") or 0),
         "wallet_bep20": user.get("wallet_bep20"),
         "binance_uid": user.get("binance_uid"),
         "tasks_completed_count": int(user.get("tasks_completed_count", 0)),
         "warnings_count": int(user.get("warnings_count", 0)),
         "force_join_passed": bool(user.get("force_join_passed", False)),
         "terms_accepted": bool(user.get("terms_accepted", False)),
+        "notification_prefs": {
+            "commission": bool(user.get("notify_commission", True)),
+            "tasks": bool(user.get("notify_tasks", True)),
+            "streak": bool(user.get("notify_streak", True)),
+        },
         "ip_verified": bool(user.get("ip_verified", False)),
         "ip_is_duplicate": bool(user.get("ip_is_duplicate", False)),
         "is_banned": bool(user.get("is_banned", False)),
@@ -586,6 +595,26 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     },
                 }
 
+        async def _safe_get_streak_status() -> dict[str, Any]:
+            try:
+                from streak_service import get_user_streak_status
+
+                return await get_user_streak_status(db, user_id)
+            except Exception as exc:
+                logger.warning("Could not fetch streak_status for %s: %s", user_id, exc)
+                return {
+                    "enabled": False,
+                    "tm_balance": float(Decimal(user.get("tm_balance") or 0)),
+                    "tm_total_earned": float(Decimal(user.get("tm_total_earned") or 0)),
+                    "streak_days": int(user.get("streak_days") or 0),
+                    "best_streak": int(user.get("best_streak") or 0),
+                    "checked_in_today": False,
+                    "today_reward_tm": 10,
+                    "schedule": [],
+                    "requirement": {"type": "none", "required": 0, "current": 0, "met": True, "description": ""},
+                    "can_checkin": False,
+                }
+
         (
             ref_stats,
             recent_refs,
@@ -596,6 +625,8 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             tiktok_account_row,
             rewards_summary,
             ads_status,
+            streak_status,
+            _touch_ok,
         ) = await asyncio.gather(
             db.get_referral_stats(user_id),
             db.get_recent_referrals(user_id, limit=20),
@@ -606,6 +637,8 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             _safe_get_tiktok_account(),
             _safe_get_rewards_summary(),
             _safe_get_ads_status(),
+            _safe_get_streak_status(),
+            db.touch_user_active(user_id),
         )
 
         bot_username = public_settings.get("bot_username", "")
@@ -647,9 +680,18 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             sync_interval_days=int(public_settings.get("tt_sync_interval_days", 7)),
         )
 
+        notification_prefs = {
+            "commission": bool(user.get("notify_commission", True)),
+            "tasks": bool(user.get("notify_tasks", True)),
+            "streak": bool(user.get("notify_streak", True)),
+        }
+
         return {
             "user": _serialize_user(user),
             "balance": float(Decimal(user["balance"])),
+            "tm_balance": float(Decimal(user.get("tm_balance") or 0)),
+            "streak": streak_status,
+            "notification_prefs": notification_prefs,
             "warnings": int(user.get("warnings_count", 0)),
             "wallet_bep20": user.get("wallet_bep20"),
             "binance_uid": user.get("binance_uid"),
@@ -1363,6 +1405,62 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         return await log_interstitial_impression(db, int(user["user_id"]))
+
+    # --------------------------------------------------------------
+    # Phase N-1: Daily Streak (TM Token) & Notification Preferences
+    # --------------------------------------------------------------
+    @api_router.get("/streak/status")
+    async def api_get_streak_status(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        from streak_service import get_user_streak_status
+
+        return await get_user_streak_status(db, int(user["user_id"]))
+
+    @api_router.post("/streak/checkin")
+    async def api_streak_checkin(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        from streak_service import StreakCheckInError, perform_daily_checkin
+
+        try:
+            res = await perform_daily_checkin(db, int(user["user_id"]))
+            return JSONResponse(status_code=200, content=res)
+        except StreakCheckInError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "message": exc.message},
+            )
+
+    @api_router.patch("/notifications/preferences")
+    async def api_update_notification_prefs(
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        notify_commission = (
+            bool(body["commission"]) if "commission" in body and body["commission"] is not None else None
+        )
+        notify_tasks = (
+            bool(body["tasks"]) if "tasks" in body and body["tasks"] is not None else None
+        )
+        notify_streak = (
+            bool(body["streak"]) if "streak" in body and body["streak"] is not None else None
+        )
+
+        updated = await db.update_user_notification_prefs(
+            user_id=int(user["user_id"]),
+            notify_commission=notify_commission,
+            notify_tasks=notify_tasks,
+            notify_streak=notify_streak,
+        )
+        return {"ok": True, "notification_prefs": updated}
 
     # --------------------------------------------------------------
     # AdsGram Monetization — S2S Reward Callback Webhooks (Phase A-1)

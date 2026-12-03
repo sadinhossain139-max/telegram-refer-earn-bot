@@ -26,6 +26,7 @@ import { copyToClipboard, haptic, openTelegramLink } from "../lib/tg";
 import { formatShortDate } from "../lib/time";
 import { TikTokLogo } from "../components/BrandIcons";
 import { Icon3D } from "../components/Icon3D";
+import { DailyStreakCard } from "../components/DailyStreakCard";
 import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -113,6 +114,8 @@ export function RewardsPage({
   onFetchLeaderboard,
   referrals = null,
   adsStatus = null,
+  streak = null,
+  onStreakClaimed,
   onAdsFallbackRefresh,
   animationsEnabled = true,
   onRewardClaimed,
@@ -405,6 +408,15 @@ export function RewardsPage({
               </div>
             </div>
           </section>
+
+          {/* Daily Streak & TM Token Card */}
+          <DailyStreakCard
+            streak={streak}
+            onStreakClaimed={onStreakClaimed}
+            onGoToTasks={() => onGoToTasks?.("all")}
+            onToast={onToast}
+            animationsEnabled={animationsEnabled}
+          />
 
           <WatchEarnCard
             adsStatus={adsStatus}

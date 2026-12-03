@@ -67,6 +67,13 @@ function TaskMineApp({ preferences, setPreferences }) {
   const [forceJoinChannels, setForceJoinChannels] = useState([]);
   const [termsAccepted, setTermsAccepted] = useState(true);
   const [adsStatus, setAdsStatus] = useState(null);
+  const [streak, setStreak] = useState(null);
+  const [tmBalance, setTmBalance] = useState(0);
+  const [notificationPrefs, setNotificationPrefs] = useState({
+    commission: true,
+    tasks: true,
+    streak: true,
+  });
 
   const [tasksData, setTasksData] = useState({
     available: [],
@@ -94,6 +101,22 @@ function TaskMineApp({ preferences, setPreferences }) {
   const lbCacheRef = useRef({});
   const animationsEnabledRef = useRef(Boolean(preferences.animations));
   animationsEnabledRef.current = Boolean(preferences.animations);
+
+  const refreshStreak = useCallback(async () => {
+    try {
+      const data = await api.getStreakStatus();
+      if (data) {
+        setStreak(data);
+        if (data.tm_balance !== undefined) {
+          setTmBalance(Number(data.tm_balance || 0));
+        }
+      }
+    } catch (err) {
+      if (err instanceof BannedError) {
+        setPhase("banned");
+      }
+    }
+  }, []);
 
   const refreshAdsStatus = useCallback(async () => {
     try {
@@ -245,6 +268,21 @@ function TaskMineApp({ preferences, setPreferences }) {
     setRecentPayouts(bootRes.recent_payouts || []);
     if (bootRes.ads_status) {
       setAdsStatus(bootRes.ads_status);
+    }
+    if (bootRes.streak) {
+      setStreak(bootRes.streak);
+    }
+    if (bootRes.tm_balance !== undefined) {
+      setTmBalance(Number(bootRes.tm_balance || 0));
+    } else if (bootRes.user?.tm_balance !== undefined) {
+      setTmBalance(Number(bootRes.user.tm_balance || 0));
+    }
+    if (bootRes.notification_prefs) {
+      setNotificationPrefs({
+        commission: Boolean(bootRes.notification_prefs.commission ?? true),
+        tasks: Boolean(bootRes.notification_prefs.tasks ?? true),
+        streak: Boolean(bootRes.notification_prefs.streak ?? true),
+      });
     }
     if (bootRes.rewards_summary) {
       setRewardsSummary(bootRes.rewards_summary);
@@ -406,6 +444,32 @@ function TaskMineApp({ preferences, setPreferences }) {
         if (payload && typeof payload === "object") {
           setAdsStatus(payload);
         }
+      } else if (type === "streak_updated") {
+        if (payload && typeof payload === "object") {
+          setStreak(payload);
+          if (payload.tm_balance !== undefined) {
+            const nextTm = Number(payload.tm_balance || 0);
+            setTmBalance(nextTm);
+            setUser((prev) => (prev ? { ...prev, tm_balance: nextTm } : prev));
+          }
+        }
+      } else if (type === "commission_received") {
+        if (payload.new_balance !== undefined) {
+          setUser((prev) =>
+            prev ? { ...prev, balance: Number(payload.new_balance) } : prev
+          );
+        }
+        haptic("success");
+        const amt = Number(payload.amount || 0);
+        const friend = payload.friend || "your referral";
+        const pctLabel =
+          payload.pct !== undefined ? ` (${Number(payload.pct).toFixed(0)}%)` : "";
+        pushToast({
+          type: "success",
+          title: `💰 +$${amt.toFixed(4)} USDT commission from ${friend}!`,
+          message: `Lifetime Referral Commission${pctLabel} credited to your balance.`,
+        });
+        refreshRewards();
       } else if (type === "settings_updated") {
         if (!payload?.section || payload.section === "ads") {
           refreshAdsStatus();
@@ -415,6 +479,9 @@ function TaskMineApp({ preferences, setPreferences }) {
         }
         if (payload?.section === "gates") {
           loadPostAuthData().catch(() => {});
+        }
+        if (payload?.section === "streak") {
+          refreshStreak();
         }
       } else if (type === "balance_updated") {
         setUser((prev) =>
@@ -441,6 +508,7 @@ function TaskMineApp({ preferences, setPreferences }) {
         if (payload.reason === "ads_rewarded" && payload.amount) {
           haptic("success");
           if (animationsEnabledRef.current) fireAdsRewardConfetti();
+          refreshStreak();
           pushToast({
             type: "success",
             title: `+$${Number(payload.amount || 0).toFixed(4)} USDT credited from Watch & Earn!`,
@@ -449,6 +517,7 @@ function TaskMineApp({ preferences, setPreferences }) {
         } else if (payload.reason === "ads_task" && payload.amount) {
           haptic("success");
           if (animationsEnabledRef.current) fireAdsRewardConfetti();
+          refreshStreak();
           pushToast({
             type: "success",
             title: `+$${Number(payload.amount || 0).toFixed(4)} USDT credited from Sponsored Task!`,
@@ -462,16 +531,7 @@ function TaskMineApp({ preferences, setPreferences }) {
             message: "Your invited friend completed the verification requirements.",
           });
         } else if (payload.reason === "commission" && payload.amount) {
-          haptic("success");
-          const pctLabel =
-            payload.percent !== undefined
-              ? ` (${Number(payload.percent).toFixed(0)}%)`
-              : "";
-          pushToast({
-            type: "success",
-            title: `+$${formatUsdt(payload.amount, 4)} USDT Lifetime Commission${pctLabel}!`,
-            message: "Earned automatically from your referred friend's task!",
-          });
+          // Toast is shown by the dedicated `commission_received` event with friend details
           refreshRewards();
         }
       } else if (type === "task_updated") {
@@ -609,10 +669,30 @@ function TaskMineApp({ preferences, setPreferences }) {
       pushToast,
       refreshAdsStatus,
       refreshRewards,
+      refreshStreak,
       refreshTasks,
       refreshWithdrawals,
     ]
   );
+
+  const handleStreakClaimed = useCallback((res) => {
+    if (res?.status) {
+      setStreak(res.status);
+    }
+    if (res?.tm_balance !== undefined) {
+      const nextTm = Number(res.tm_balance || 0);
+      setTmBalance(nextTm);
+      setUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              tm_balance: nextTm,
+              streak_days: Number(res.streak_days ?? prev.streak_days ?? 0),
+            }
+          : prev
+      );
+    }
+  }, []);
 
   const { wsStatus } = useRealtime({
     token,
@@ -708,6 +788,7 @@ function TaskMineApp({ preferences, setPreferences }) {
     }));
     setTasksSubTab(isInstantSafe ? "history" : "monitoring");
     refreshRewards();
+    refreshStreak();
   };
 
   const handleRewardClaimed = useCallback(
@@ -876,6 +957,8 @@ function TaskMineApp({ preferences, setPreferences }) {
                 tiktokAccount={tiktokAccount}
                 rewardsSummary={rewardsSummary}
                 adsStatus={adsStatus}
+                streak={streak}
+                tmBalance={tmBalance}
                 recentPayouts={recentPayouts}
                 monitoringTasks={tasksData.monitoring}
                 serverOffsetMs={serverOffsetMs}
@@ -897,6 +980,7 @@ function TaskMineApp({ preferences, setPreferences }) {
                 onOpenXConnect={() => setXModalOpen(true)}
                 onOpenTikTokConnect={() => setTtModalOpen(true)}
                 onAdsFallbackRefresh={refreshBalanceAndAds}
+                onStreakClaimed={handleStreakClaimed}
                 onToast={pushToast}
               />
             </ErrorBoundary>
@@ -964,6 +1048,8 @@ function TaskMineApp({ preferences, setPreferences }) {
                 onFetchLeaderboard={fetchLeaderboard}
                 referrals={referrals}
                 adsStatus={adsStatus}
+                streak={streak}
+                onStreakClaimed={handleStreakClaimed}
                 onAdsFallbackRefresh={refreshBalanceAndAds}
                 animationsEnabled={animationsEnabled}
                 onRewardClaimed={handleRewardClaimed}
@@ -1044,6 +1130,9 @@ function TaskMineApp({ preferences, setPreferences }) {
                 commissionEarned={rewardsData?.commission?.total_earned ?? 0}
                 preferences={preferences}
                 onPreferencesChange={setPreferences}
+                notificationPrefs={notificationPrefs}
+                onNotificationPrefsChange={setNotificationPrefs}
+                streakReminderTime={streak?.reminder_time || "19:30"}
                 onRecheckForceJoin={handleRecheckForceJoinFromProfile}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onXAccountUpdated={handleXAccountUpdated}

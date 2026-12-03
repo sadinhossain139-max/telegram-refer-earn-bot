@@ -134,6 +134,10 @@ class AdminStates(StatesGroup):
     pm_edit_value = State()
     # Phase A-2: AdsGram Monetization FSM state
     ads_edit_value = State()
+    # Phase N-1: Daily Streak & TM FSM states
+    streak_edit_rewards = State()
+    streak_edit_req_count = State()
+    streak_edit_time_tz = State()
 
 
 # ------------------------------------------------------------------
@@ -244,14 +248,17 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
                 btn("AdsGram Ads", callback_data="admin:ads", style="primary", emoji_key="fire"),
             ],
             [
+                btn("Daily Streak & TM", callback_data="admin:streak", style="success", emoji_key="sparkles"),
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
-                btn("User Manager", callback_data="admin:users", style="primary", emoji_key="users"),
             ],
             [
+                btn("User Manager", callback_data="admin:users", style="primary", emoji_key="users"),
                 btn("Broadcast", callback_data="admin:broadcast", style="primary", emoji_key="megaphone"),
-                btn("Refresh Stats", callback_data="menu:admin", style="primary", emoji_key="refresh"),
             ],
-            [btn("Back to User Menu", callback_data="menu:dashboard", style="danger", emoji_key="back")],
+            [
+                btn("Refresh Stats", callback_data="menu:admin", style="primary", emoji_key="refresh"),
+                btn("Back to User Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
+            ],
         ]
     )
     return text, markup
@@ -971,20 +978,31 @@ async def cb_admin_task_view(callback: CallbackQuery, db: Database) -> None:
         f"<b>Status:</b> <b>{'Active' if t['is_active'] else 'Inactive'}</b>"
         f"</blockquote>"
     )
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
+    kb_rows = []
+    if t["is_active"]:
+        kb_rows.append(
             [
                 btn(
-                    "Disable" if t["is_active"] else "Enable",
-                    callback_data=f"admin:task:toggle:{task_id}",
-                    style="primary" if t["is_active"] else "success",
-                    emoji_key="settings",
-                ),
-                btn("Delete", callback_data=f"admin:task:del:{task_id}", style="danger", emoji_key="error"),
-            ],
-            [btn("Back to Tasks", callback_data="admin:tasks", style="danger", emoji_key="back")],
+                    "Send Task Alert",
+                    callback_data=f"admin:task:alert:{task_id}",
+                    style="primary",
+                    emoji_key="megaphone",
+                )
+            ]
+        )
+    kb_rows.append(
+        [
+            btn(
+                "Disable" if t["is_active"] else "Enable",
+                callback_data=f"admin:task:toggle:{task_id}",
+                style="primary" if t["is_active"] else "success",
+                emoji_key="settings",
+            ),
+            btn("Delete", callback_data=f"admin:task:del:{task_id}", style="danger", emoji_key="error"),
         ]
     )
+    kb_rows.append([btn("Back to Tasks", callback_data="admin:tasks", style="danger", emoji_key="back")])
+    markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     await _safe_edit(callback.message, text, markup)
     await callback.answer()
 
@@ -3239,12 +3257,14 @@ async def _render_comm_menu(
     s = await db.get_all_settings()
     mode = (s.get("commission_mode", "QUALIFIED_REFERRAL") or "OFF").upper()
     base_pct = Decimal(s.get("commission_base_percent", "5"))
+    comm_dm_on = s.get("commission_notify_enabled", "true").lower() == "true"
 
     text = (
         f"{e('sparkles')} <b>Lifetime Commission Settings</b>\n\n"
         f"<blockquote>"
         f"<b>Active Mode:</b> <code>{mode}</code>\n"
-        f"<b>Base Commission %:</b> <code>{base_pct:.2f}%</code>\n\n"
+        f"<b>Base Commission %:</b> <code>{base_pct:.2f}%</code>\n"
+        f"<b>Commission DM Alerts:</b> <b>{'ON' if comm_dm_on else 'OFF'}</b>\n\n"
         f"• <b>OFF</b> — {COMMISSION_MODE_LABELS['OFF']}\n"
         f"• <b>IMMEDIATE</b> — {COMMISSION_MODE_LABELS['IMMEDIATE']}\n"
         f"• <b>QUALIFIED_REFERRAL</b> — {COMMISSION_MODE_LABELS['QUALIFIED_REFERRAL']}\n"
@@ -3274,6 +3294,12 @@ async def _render_comm_menu(
             pct_row,
             [
                 btn("Custom Base %", callback_data="admin:rr:comm:pct:custom", style="primary", emoji_key="edit"),
+                btn(
+                    f"Commission DM: {'ON' if comm_dm_on else 'OFF'}",
+                    callback_data="admin:rr:comm:toggle_dm",
+                    style="success" if comm_dm_on else "danger",
+                    emoji_key="bell",
+                ),
             ],
             [btn("Back to Referral Hub", callback_data="admin:rr", style="danger", emoji_key="back")],
         ]
@@ -3282,6 +3308,19 @@ async def _render_comm_menu(
         await _safe_edit(target_msg, text, markup)
     else:
         await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data == "admin:rr:comm:toggle_dm")
+async def cb_admin_rr_comm_toggle_dm(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("commission_notify_enabled", "true")).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting("commission_notify_enabled", new_val)
+    await db.invalidate_settings_cache()
+    if callback.message:
+        await _render_comm_menu(callback.message, db, edit=True)
+    await callback.answer(
+        f"Commission DM Alerts turned {'ON' if new_val == 'true' else 'OFF'}."
+    )
 
 
 @admin_router.callback_query(StateFilter("*"), F.data == "admin:rr:comm")
@@ -5100,4 +5139,624 @@ async def msg_admin_ads_edit_value(
 
     await state.clear()
     await _render_ads_hub(message, db, edit=False)
+
+
+# ------------------------------------------------------------------
+# Phase N-1: Daily Streak & TM Token Admin Hub
+# ------------------------------------------------------------------
+async def _broadcast_streak_updated(db: Database) -> None:
+    await db.invalidate_settings_cache()
+    try:
+        await publish_global_event("settings_updated", {"section": "streak"})
+    except Exception as exc:
+        logger.debug("Could not broadcast settings_updated (streak): %s", exc)
+
+
+async def _render_streak_hub(
+    target_msg: Message, db: Database, edit: bool = True
+) -> None:
+    from streak_service import (
+        REQUIREMENT_LABELS,
+        get_local_today,
+        get_streak_config,
+    )
+
+    s = await db.get_all_settings()
+    cfg = get_streak_config(s)
+    today = get_local_today(cfg["timezone"])
+    stats = await db.get_streak_admin_stats(today)
+
+    req_label = REQUIREMENT_LABELS.get(cfg["requirement_type"], cfg["requirement_type"])
+    req_line = (
+        req_label
+        if cfg["requirement_type"] == "none"
+        else f"{req_label} (<b>{cfg['requirement_count']}</b>)"
+    )
+
+    text = (
+        f"{e('sparkles')} <b>Daily Streak &amp; TM Token Hub</b>\n\n"
+        f"<blockquote>"
+        f"🔥 <b>Today's Check-Ins:</b> <code>{stats['checkins_today']}</code>\n"
+        f"🪙 <b>TM Paid (24h):</b> <code>{stats['tm_paid_today']:g} TM</code>\n"
+        f"🏦 <b>All-Time TM Distributed:</b> <code>{stats['tm_all_time']:g} TM</code>\n"
+        f"🏆 <b>Longest Active Streak:</b> <code>{stats['longest_active_streak']} Days</code> "
+        f"(Best: <code>{stats['all_time_best_streak']}d</code>)\n\n"
+        f"⚙️ <b>Status:</b> <b>{'ON' if cfg['enabled'] else 'OFF'}</b>\n"
+        f"🎯 <b>Requirement:</b> {req_line}\n"
+        f"🎁 <b>7-Day TM Rewards:</b> <code>{cfg['rewards_csv']}</code>\n"
+        f"⏰ <b>Daily Reminder:</b> <b>{'ON' if cfg['reminder_enabled'] else 'OFF'}</b> "
+        f"at <code>{escape(cfg['reminder_time'])}</code> (<code>{escape(cfg['timezone'])}</code>)"
+        f"</blockquote>"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Streak: {'ON' if cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:streak:toggle:enabled",
+                    style="success" if cfg["enabled"] else "danger",
+                    emoji_key="fire",
+                ),
+                btn(
+                    f"{cfg['reminder_time']} Reminder: {'ON' if cfg['reminder_enabled'] else 'OFF'}",
+                    callback_data="admin:streak:toggle:reminder",
+                    style="success" if cfg["reminder_enabled"] else "danger",
+                    emoji_key="bell",
+                ),
+            ],
+            [
+                btn(
+                    "Requirement Mode",
+                    callback_data="admin:streak:req_mode",
+                    style="primary",
+                    emoji_key="tasks",
+                ),
+                btn(
+                    f"Req Count ({cfg['requirement_count']})",
+                    callback_data="admin:streak:req_count",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+            ],
+            [
+                btn(
+                    "Edit 7-Day TM Rewards",
+                    callback_data="admin:streak:edit_rewards",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+                btn(
+                    "Edit Time & TZ",
+                    callback_data="admin:streak:time_tz",
+                    style="primary",
+                    emoji_key="clock",
+                ),
+            ],
+            [
+                btn(
+                    "Send Test Reminder to Me",
+                    callback_data="admin:streak:test_reminder",
+                    style="primary",
+                    emoji_key="megaphone",
+                ),
+            ],
+            [
+                btn("Refresh", callback_data="admin:streak", style="primary", emoji_key="refresh"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, markup)
+    else:
+        await target_msg.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:streak")
+async def cb_admin_streak_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_streak_hub(callback.message, db, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:streak:toggle:"))
+async def cb_admin_streak_toggle(callback: CallbackQuery, db: Database) -> None:
+    which = callback.data.split(":")[-1]
+    if which == "enabled":
+        cur = (await db.get_setting("streak_enabled", "true")).lower() == "true"
+        new_val = "false" if cur else "true"
+        await db.set_setting("streak_enabled", new_val)
+        msg = f"Daily Streak turned {'ON' if new_val == 'true' else 'OFF'}."
+    elif which == "reminder":
+        cur = (await db.get_setting("streak_reminder_enabled", "true")).lower() == "true"
+        new_val = "false" if cur else "true"
+        await db.set_setting("streak_reminder_enabled", new_val)
+        msg = f"Daily Streak Reminder turned {'ON' if new_val == 'true' else 'OFF'}."
+    else:
+        await callback.answer("Unknown toggle.", show_alert=True)
+        return
+
+    await _broadcast_streak_updated(db)
+    if callback.message:
+        await _render_streak_hub(callback.message, db, edit=True)
+    await callback.answer(msg)
+
+
+@admin_router.callback_query(F.data == "admin:streak:req_mode")
+async def cb_admin_streak_req_mode_menu(callback: CallbackQuery, db: Database) -> None:
+    from streak_service import REQUIREMENT_LABELS
+
+    cur = (await db.get_setting("streak_requirement_type", "none") or "none").lower()
+    text = (
+        f"{e('tasks')} <b>Select Check-In Requirement Mode</b>\n\n"
+        f"<blockquote>"
+        f"<b>Current:</b> <code>{escape(REQUIREMENT_LABELS.get(cur, cur))}</code>\n\n"
+        f"• <b>Free Tap:</b> Users can check in immediately each day\n"
+        f"• <b>Complete Tasks Today:</b> Must complete N valid tasks today\n"
+        f"• <b>Watch Ads Today:</b> Must watch N rewarded ads today\n"
+        f"• <b>Task or Ad:</b> Must complete N tasks/ads combined today"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    "Free Tap",
+                    callback_data="admin:streak:set_req:none",
+                    style="success" if cur == "none" else "primary",
+                ),
+                btn(
+                    "Complete Tasks",
+                    callback_data="admin:streak:set_req:min_tasks",
+                    style="success" if cur == "min_tasks" else "primary",
+                ),
+            ],
+            [
+                btn(
+                    "Watch Ads",
+                    callback_data="admin:streak:set_req:min_ads",
+                    style="success" if cur == "min_ads" else "primary",
+                ),
+                btn(
+                    "Task or Ad",
+                    callback_data="admin:streak:set_req:task_or_ad",
+                    style="success" if cur == "task_or_ad" else "primary",
+                ),
+            ],
+            [btn("Back to Streak Hub", callback_data="admin:streak", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:streak:set_req:"))
+async def cb_admin_streak_set_req(callback: CallbackQuery, db: Database) -> None:
+    from streak_service import VALID_REQUIREMENT_TYPES
+
+    mode = callback.data.split(":")[-1].strip().lower()
+    if mode not in VALID_REQUIREMENT_TYPES:
+        await callback.answer("Invalid requirement mode.", show_alert=True)
+        return
+    await db.set_setting("streak_requirement_type", mode)
+    await _broadcast_streak_updated(db)
+    if callback.message:
+        await _render_streak_hub(callback.message, db, edit=True)
+    await callback.answer(f"Requirement mode updated to {mode}.")
+
+
+@admin_router.callback_query(F.data == "admin:streak:req_count")
+async def cb_admin_streak_req_count_menu(callback: CallbackQuery, db: Database) -> None:
+    cur = str(await db.get_setting("streak_requirement_count", "1"))
+    text = (
+        f"{e('settings')} <b>Daily Requirement Count</b>\n\n"
+        f"<blockquote>Current required count: <code>{escape(cur)}</code>\n"
+        f"Pick a preset or enter a custom positive integer:</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("1", callback_data="admin:streak:set_count:1", style="success" if cur == "1" else "primary"),
+                btn("2", callback_data="admin:streak:set_count:2", style="success" if cur == "2" else "primary"),
+                btn("3", callback_data="admin:streak:set_count:3", style="success" if cur == "3" else "primary"),
+            ],
+            [btn("Custom Count", callback_data="admin:streak:set_count:custom", style="primary", emoji_key="edit")],
+            [btn("Back to Streak Hub", callback_data="admin:streak", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:streak:set_count:custom")
+async def cb_admin_streak_count_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.streak_edit_req_count)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('settings')} <b>Custom Daily Requirement Count</b>\n\n"
+            "<blockquote>Send a positive integer (e.g. <code>1</code>, <code>2</code>, <code>5</code>):</blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:streak:set_count:"))
+async def cb_admin_streak_set_count(callback: CallbackQuery, db: Database) -> None:
+    raw = callback.data.split(":")[-1]
+    if not raw.isdigit() or int(raw) <= 0:
+        await callback.answer("Invalid count.", show_alert=True)
+        return
+    await db.set_setting("streak_requirement_count", str(int(raw)))
+    await _broadcast_streak_updated(db)
+    if callback.message:
+        await _render_streak_hub(callback.message, db, edit=True)
+    await callback.answer(f"Requirement count set to {raw}.")
+
+
+@admin_router.message(AdminStates.streak_edit_req_count)
+async def msg_admin_streak_req_count(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0 or int(raw) > 100:
+        await message.answer(
+            f"{e('error')} Please enter a whole number between <code>1</code> and <code>100</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    await db.set_setting("streak_requirement_count", str(int(raw)))
+    await _broadcast_streak_updated(db)
+    await state.clear()
+    await _render_streak_hub(message, db, edit=False)
+
+
+@admin_router.callback_query(F.data == "admin:streak:edit_rewards")
+async def cb_admin_streak_edit_rewards(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    cur = await db.get_setting("streak_rewards_csv", "10,15,20,30,40,50,100")
+    await state.set_state(AdminStates.streak_edit_rewards)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('edit')} <b>Edit 7-Day TM Rewards</b>\n\n"
+            f"<blockquote>Current: <code>{escape(cur)}</code>\n\n"
+            f"Send 7 comma-separated positive integers (Day 1 to Day 7).\n"
+            f"Example: <code>10,15,20,30,40,50,100</code></blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.streak_edit_rewards)
+async def msg_admin_streak_rewards(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    nums: list[int] = []
+    for p in parts:
+        if not p.isdigit() or int(p) <= 0:
+            nums = []
+            break
+        nums.append(int(p))
+    if len(nums) != 7:
+        await message.answer(
+            f"{e('error')} Please send exactly <b>7</b> comma-separated positive whole numbers "
+            f"(e.g. <code>10,15,20,30,40,50,100</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+    csv_val = ",".join(str(x) for x in nums)
+    await db.set_setting("streak_rewards_csv", csv_val)
+    await _broadcast_streak_updated(db)
+    await state.clear()
+    await _render_streak_hub(message, db, edit=False)
+
+
+@admin_router.callback_query(F.data == "admin:streak:time_tz")
+async def cb_admin_streak_time_tz_menu(callback: CallbackQuery, db: Database) -> None:
+    r_time = await db.get_setting("streak_reminder_time", "19:30")
+    tz = await db.get_setting("streak_timezone", "Asia/Dhaka")
+    text = (
+        f"{e('clock')} <b>Reminder Time &amp; Timezone</b>\n\n"
+        f"<blockquote>Current: <code>{escape(r_time)}</code> in <code>{escape(tz)}</code>\n\n"
+        f"Select a quick preset or enter custom <code>HH:MM Timezone</code>:</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("19:30 Asia/Dhaka", callback_data="admin:streak:set_tz:dhaka", style="primary"),
+                btn("19:30 UTC", callback_data="admin:streak:set_tz:utc", style="primary"),
+            ],
+            [btn("Custom Time & TZ", callback_data="admin:streak:set_tz:custom", style="primary", emoji_key="edit")],
+            [btn("Back to Streak Hub", callback_data="admin:streak", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:streak:set_tz:custom")
+async def cb_admin_streak_tz_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.streak_edit_time_tz)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('clock')} <b>Custom Reminder Time &amp; Timezone</b>\n\n"
+            "<blockquote>Send in format: <code>HH:MM IANA_Timezone</code>\n"
+            "Example: <code>19:30 Asia/Dhaka</code> or <code>20:00 UTC</code></blockquote>",
+            _cancel_kb(),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:streak:set_tz:"))
+async def cb_admin_streak_set_tz_preset(callback: CallbackQuery, db: Database) -> None:
+    preset = callback.data.split(":")[-1]
+    if preset == "dhaka":
+        await db.set_setting("streak_reminder_time", "19:30")
+        await db.set_setting("streak_timezone", "Asia/Dhaka")
+    elif preset == "utc":
+        await db.set_setting("streak_reminder_time", "19:30")
+        await db.set_setting("streak_timezone", "UTC")
+    else:
+        await callback.answer("Unknown preset.", show_alert=True)
+        return
+    await _broadcast_streak_updated(db)
+    if callback.message:
+        await _render_streak_hub(callback.message, db, edit=True)
+    await callback.answer("Reminder schedule updated.")
+
+
+@admin_router.message(AdminStates.streak_edit_time_tz)
+async def msg_admin_streak_time_tz(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    raw = (message.text or "").strip()
+    parts = raw.split()
+    if len(parts) != 2:
+        await message.answer(
+            f"{e('error')} Use format <code>HH:MM IANA_Timezone</code> (e.g. <code>19:30 Asia/Dhaka</code>):",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    hhmm, tz_name = parts[0], parts[1]
+    try:
+        h_str, m_str = hhmm.split(":")
+        h, m = int(h_str), int(m_str)
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            raise ValueError()
+        hhmm_norm = f"{h:02d}:{m:02d}"
+    except Exception:
+        await message.answer(
+            f"{e('error')} Invalid time <code>{escape(hhmm)}</code>. Use 24h format like <code>19:30</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    try:
+        ZoneInfo(tz_name)
+    except Exception:
+        await message.answer(
+            f"{e('error')} Invalid IANA timezone <code>{escape(tz_name)}</code>. "
+            f"Examples: <code>Asia/Dhaka</code>, <code>UTC</code>, <code>Asia/Dubai</code>:",
+            reply_markup=_cancel_kb(),
+        )
+        return
+
+    await db.set_setting("streak_reminder_time", hhmm_norm)
+    await db.set_setting("streak_timezone", tz_name)
+    await _broadcast_streak_updated(db)
+    await state.clear()
+    await _render_streak_hub(message, db, edit=False)
+
+
+@admin_router.callback_query(F.data == "admin:streak:test_reminder")
+async def cb_admin_streak_test_reminder(
+    callback: CallbackQuery, db: Database, bot: Bot
+) -> None:
+    if not callback.from_user:
+        return
+    from notifications_service import send_daily_streak_reminder
+    from streak_service import get_user_streak_status
+
+    status = await get_user_streak_status(db, callback.from_user.id)
+    req_desc = status.get("requirement", {}).get("description") or ""
+    outcome = await send_daily_streak_reminder(
+        bot=bot,
+        user_id=callback.from_user.id,
+        streak_days=int(status.get("streak_days") or 3),
+        today_reward_tm=int(status.get("today_reward_tm") or 20),
+        requirement_description=req_desc,
+    )
+    if outcome == "sent":
+        await callback.answer("Test streak reminder sent to your DM!", show_alert=True)
+    else:
+        await callback.answer(f"Could not send test DM ({outcome}).", show_alert=True)
+
+
+# ------------------------------------------------------------------
+# Phase N-1: Admin-Triggered Filtered Private Task Alert Flow
+# ------------------------------------------------------------------
+@admin_router.callback_query(F.data.startswith("admin:task:alert:"))
+async def cb_admin_task_alert_picker(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    raw_id = callback.data.split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid task.", show_alert=True)
+        return
+    task_id = int(raw_id)
+    t = await db.get_task_by_id(task_id)
+    if not t or not t["is_active"]:
+        await callback.answer("Task must be active to send alerts.", show_alert=True)
+        return
+
+    counts = await db.get_task_alert_audience_counts(task_id)
+    text = (
+        f"{e('megaphone')} <b>Send Private Task Alert — Task #{task_id}</b>\n\n"
+        f"<blockquote>"
+        f"📌 <b>Task:</b> {escape(t['title'])}\n"
+        f"💎 <b>Reward:</b> <code>+${Decimal(t['reward']):.4f} USDT</code>\n\n"
+        f"Select your target audience below.\n"
+        f"<i>Users who already completed this task or muted task alerts are automatically excluded.</i>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"All Eligible ({counts['all']})",
+                    callback_data=f"admin:task:alert_preview:{task_id}:all",
+                    style="primary",
+                ),
+            ],
+            [
+                btn(
+                    f"Active 7 Days ({counts['active_7d']})",
+                    callback_data=f"admin:task:alert_preview:{task_id}:active_7d",
+                    style="primary",
+                ),
+                btn(
+                    f"Active 30 Days ({counts['active_30d']})",
+                    callback_data=f"admin:task:alert_preview:{task_id}:active_30d",
+                    style="primary",
+                ),
+            ],
+            [
+                btn(
+                    f"Verified X ({counts['x_verified']})",
+                    callback_data=f"admin:task:alert_preview:{task_id}:x_verified",
+                    style="primary",
+                ),
+                btn(
+                    f"Verified TikTok ({counts['tiktok_verified']})",
+                    callback_data=f"admin:task:alert_preview:{task_id}:tiktok_verified",
+                    style="primary",
+                ),
+            ],
+            [btn("Back to Task", callback_data=f"admin:task:view:{task_id}", style="danger", emoji_key="back")],
+        ]
+    )
+    await _safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:task:alert_preview:"))
+async def cb_admin_task_alert_preview(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    from notifications_service import AUDIENCE_FILTER_LABELS, build_task_alert_message
+
+    parts = callback.data.split(":")
+    if len(parts) < 5 or not parts[3].isdigit():
+        await callback.answer("Invalid preview request.", show_alert=True)
+        return
+    task_id = int(parts[3])
+    filt = parts[4].strip().lower()
+    if filt not in AUDIENCE_FILTER_LABELS:
+        await callback.answer("Invalid audience filter.", show_alert=True)
+        return
+
+    t = await db.get_task_by_id(task_id)
+    if not t or not t["is_active"]:
+        await callback.answer("Task is no longer active.", show_alert=True)
+        return
+
+    counts = await db.get_task_alert_audience_counts(task_id)
+    target_count = int(counts.get(filt, 0))
+    preview_msg, _ = build_task_alert_message(t)
+
+    text = (
+        f"{e('megaphone')} <b>Confirm Task Alert Dispatch</b>\n\n"
+        f"🎯 <b>Audience:</b> <code>{escape(AUDIENCE_FILTER_LABELS[filt])}</code>\n"
+        f"👥 <b>Eligible Recipients:</b> <code>{target_count}</code>\n\n"
+        f"<b>Preview Message:</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{preview_msg}\n"
+        f"━━━━━━━━━━━━━━━━━━━━"
+    )
+    kb_rows = []
+    if target_count > 0:
+        kb_rows.append(
+            [
+                btn(
+                    f"Confirm & Send to {target_count} Users",
+                    callback_data=f"admin:task:alert_send:{task_id}:{filt}",
+                    style="success",
+                    emoji_key="rocket",
+                )
+            ]
+        )
+    kb_rows.append(
+        [
+            btn("Cancel", callback_data=f"admin:task:alert:{task_id}", style="danger", emoji_key="back")
+        ]
+    )
+    await _safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:task:alert_send:"))
+async def cb_admin_task_alert_send(
+    callback: CallbackQuery, db: Database, bot: Bot
+) -> None:
+    if not callback.message or not callback.from_user:
+        return
+    from notifications_service import AUDIENCE_FILTER_LABELS, send_filtered_task_alert
+
+    parts = callback.data.split(":")
+    if len(parts) < 5 or not parts[3].isdigit():
+        await callback.answer("Invalid dispatch request.", show_alert=True)
+        return
+    task_id = int(parts[3])
+    filt = parts[4].strip().lower()
+    if filt not in AUDIENCE_FILTER_LABELS:
+        await callback.answer("Invalid audience filter.", show_alert=True)
+        return
+
+    t = await db.get_task_by_id(task_id)
+    if not t or not t["is_active"]:
+        await callback.answer("Task is no longer active.", show_alert=True)
+        return
+
+    await _safe_edit(
+        callback.message,
+        f"{e('rocket')} <b>Dispatching Task Alert...</b>\n\n"
+        f"<blockquote>"
+        f"📌 <b>Task:</b> {escape(t['title'])}\n"
+        f"🎯 <b>Filter:</b> <code>{escape(AUDIENCE_FILTER_LABELS[filt])}</code>\n"
+        f"⏳ Sending in background at ~20 msgs/sec. You will see the summary here when complete."
+        f"</blockquote>",
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Back to Task", callback_data=f"admin:task:view:{task_id}", style="primary", emoji_key="back")]
+            ]
+        ),
+    )
+    await callback.answer("Task alert dispatch started!")
+
+    asyncio.create_task(
+        send_filtered_task_alert(
+            bot=bot,
+            db=db,
+            task=t,
+            audience_filter=filt,
+            admin_chat_id=callback.message.chat.id,
+            status_message_id=callback.message.message_id,
+        )
+    )
+
 

@@ -21,6 +21,7 @@ from handlers_admin import admin_router
 from handlers_user import priority_router, user_router
 from miniapp_api import BannedUserError, create_miniapp_router
 from monitor import monitor_router, run_leave_monitor_worker
+from streak_service import run_streak_reminder_scheduler
 from verify_web import create_verify_router
 
 logging.basicConfig(
@@ -69,6 +70,7 @@ def build_bot_and_dispatcher(db: Database) -> tuple[Bot, Dispatcher]:
 db = Database(database_url=config.database_url, redis_url=config.redis_url)
 bot, dp = build_bot_and_dispatcher(db)
 monitor_task: Optional[asyncio.Task] = None
+streak_reminder_task: Optional[asyncio.Task] = None
 validated_secret: Optional[str] = _validated_webhook_secret(config.webhook_secret)
 
 
@@ -109,7 +111,7 @@ async def _register_chat_menu_button() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global monitor_task
+    global monitor_task, streak_reminder_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
@@ -146,16 +148,19 @@ async def lifespan(_app: FastAPI):
             logger.exception("CRITICAL: Failed to register Telegram webhook on startup!")
 
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
+    streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
     try:
         yield
     finally:
-        if monitor_task:
-            monitor_task.cancel()
-            try:
-                await monitor_task
-            except asyncio.CancelledError:
-                pass
-            monitor_task = None
+        for bg_task in (monitor_task, streak_reminder_task):
+            if bg_task:
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
+        monitor_task = None
+        streak_reminder_task = None
         # IMPORTANT: Do NOT call bot.delete_webhook() on shutdown.
         # On Render zero-downtime deploys, the old container shuts down AFTER the new
         # container starts, which would wipe the active webhook to "".
@@ -263,25 +268,28 @@ async def serve_miniapp_spa(full_path: str):
 
 
 async def run_polling() -> None:
-    global monitor_task
+    global monitor_task, streak_reminder_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
     _check_adsgram_secret()
     await _register_chat_menu_button()
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
+    streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         logger.info("Starting bot in local polling mode...")
         await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
-        if monitor_task:
-            monitor_task.cancel()
-            try:
-                await monitor_task
-            except asyncio.CancelledError:
-                pass
-            monitor_task = None
+        for bg_task in (monitor_task, streak_reminder_task):
+            if bg_task:
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
+        monitor_task = None
+        streak_reminder_task = None
         await bot.session.close()
         await db.close()
 

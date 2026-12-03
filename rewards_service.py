@@ -385,7 +385,7 @@ async def credit_task_commission(
                     comm,
                 )
 
-        # Publish real-time updates (best-effort)
+        # Publish real-time updates + private Telegram DM (best-effort)
         try:
             await publish_user_event(
                 referrer_id,
@@ -408,6 +408,23 @@ async def credit_task_commission(
             )
         except Exception as exc:
             logger.debug("Could not publish commission realtime event for %s: %s", referrer_id, exc)
+
+        try:
+            from notifications_service import send_commission_received_notification
+
+            await send_commission_received_notification(
+                bot=bot,
+                db=db,
+                referrer_id=referrer_id,
+                referee=referee,
+                referee_id=referee_id,
+                commission_pct=pct,
+                task_reward=source_amount,
+                commission_usdt=comm,
+                new_balance=Decimal(new_balance),
+            )
+        except Exception as exc:
+            logger.debug("Could not send commission notification for %s: %s", referrer_id, exc)
 
         return {
             "referrer_id": referrer_id,

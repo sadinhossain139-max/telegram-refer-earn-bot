@@ -80,6 +80,14 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ads_interstitial_every_n_tasks": "3",
     "ads_commission_enabled": "false",
     "miniapp_force_join_enabled": "true",
+    "commission_notify_enabled": "true",
+    "streak_enabled": "true",
+    "streak_rewards_csv": "10,15,20,30,40,50,100",
+    "streak_requirement_type": "none",
+    "streak_requirement_count": "1",
+    "streak_reminder_enabled": "true",
+    "streak_reminder_time": "19:30",
+    "streak_timezone": "Asia/Dhaka",
 }
 
 
@@ -125,6 +133,7 @@ class Database:
         await self.run_phase_p1_migration()
         await self.run_phase_a1_migration()
         await self.run_phase_g1_migration()
+        await self.run_phase_n1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -368,6 +377,53 @@ class Database:
             logger.info("Phase G-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase G-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_n1_migration(self) -> None:
+        """Safely apply Phase N-1 notifications, filtered task alerts, and Daily Streak (TM token) schema."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS tm_balance NUMERIC(14, 2) NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS tm_total_earned NUMERIC(14, 2) NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_days INT NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS best_streak INT NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_checkin_date DATE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_streak_reminder_date DATE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ DEFAULT NOW()",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_commission BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_tasks BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_streak BOOLEAN NOT NULL DEFAULT TRUE",
+            """
+            CREATE TABLE IF NOT EXISTS tm_transactions (
+                id         BIGSERIAL PRIMARY KEY,
+                user_id    BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                amount     NUMERIC(14, 2) NOT NULL,
+                tx_type    TEXT NOT NULL,
+                note       TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_tm_tx_user_date ON tm_transactions (user_id, created_at DESC)",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('commission_notify_enabled', 'true'),
+                ('streak_enabled', 'true'),
+                ('streak_rewards_csv', '10,15,20,30,40,50,100'),
+                ('streak_requirement_type', 'none'),
+                ('streak_requirement_count', '1'),
+                ('streak_reminder_enabled', 'true'),
+                ('streak_reminder_time', '19:30'),
+                ('streak_timezone', 'Asia/Dhaka')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase N-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase N-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -2142,6 +2198,365 @@ class Database:
             all_time["total_payout_usdt"] = round(all_time["total_payout_usdt"] + a_payout, 4)
 
         return {"today": today, "all_time": all_time}
+
+    # ------------------------------------------------------------------
+    # Phase N-1: Notifications, Filtered Task Alerts & Daily Streak Helpers
+    # ------------------------------------------------------------------
+    async def touch_user_active(self, user_id: int) -> None:
+        """Best-effort update of users.last_active_at for audience filtering."""
+        assert self.pool is not None
+        try:
+            await self.pool.execute(
+                "UPDATE users SET last_active_at = NOW() WHERE user_id = $1",
+                int(user_id),
+            )
+        except Exception:
+            pass
+
+    async def update_user_notification_prefs(
+        self,
+        user_id: int,
+        notify_commission: Optional[bool] = None,
+        notify_tasks: Optional[bool] = None,
+        notify_streak: Optional[bool] = None,
+    ) -> dict[str, bool]:
+        """Update per-user Telegram DM notification toggles and return updated prefs."""
+        assert self.pool is not None
+        sets: list[str] = []
+        args: list[Any] = []
+        idx = 1
+        if notify_commission is not None:
+            sets.append(f"notify_commission = ${idx}")
+            args.append(bool(notify_commission))
+            idx += 1
+        if notify_tasks is not None:
+            sets.append(f"notify_tasks = ${idx}")
+            args.append(bool(notify_tasks))
+            idx += 1
+        if notify_streak is not None:
+            sets.append(f"notify_streak = ${idx}")
+            args.append(bool(notify_streak))
+            idx += 1
+
+        if sets:
+            args.append(int(user_id))
+            row = await self.pool.fetchrow(
+                f"""
+                UPDATE users
+                SET {', '.join(sets)}
+                WHERE user_id = ${idx}
+                RETURNING notify_commission, notify_tasks, notify_streak
+                """,
+                *args,
+            )
+        else:
+            row = await self.pool.fetchrow(
+                """
+                SELECT notify_commission, notify_tasks, notify_streak
+                FROM users
+                WHERE user_id = $1
+                """,
+                int(user_id),
+            )
+        if not row:
+            return {"commission": True, "tasks": True, "streak": True}
+        return {
+            "commission": bool(row["notify_commission"]),
+            "tasks": bool(row["notify_tasks"]),
+            "streak": bool(row["notify_streak"]),
+        }
+
+    async def get_user_today_activity_counts(
+        self,
+        user_id: int,
+        tz_name: str = "Asia/Dhaka",
+    ) -> dict[str, int]:
+        """Count valid tasks and credited ads completed since local midnight in tz_name."""
+        assert self.pool is not None
+        from datetime import timezone as _tz
+        from zoneinfo import ZoneInfo
+
+        try:
+            tz = ZoneInfo((tz_name or "Asia/Dhaka").strip())
+        except Exception:
+            tz = _tz.utc
+
+        now_local = datetime.now(tz)
+        midnight_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        midnight_utc = midnight_local.astimezone(_tz.utc)
+
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                (
+                    SELECT COUNT(*)::INT
+                    FROM user_tasks
+                    WHERE user_id = $1
+                      AND status IN ('monitoring', 'completed_safe')
+                      AND joined_at >= $2
+                ) AS tasks_today,
+                (
+                    SELECT COUNT(*)::INT
+                    FROM ad_events
+                    WHERE user_id = $1
+                      AND status = 'credited'
+                      AND created_at >= $2
+                ) AS ads_today
+            """,
+            int(user_id),
+            midnight_utc,
+        )
+        if not row:
+            return {"tasks_today": 0, "ads_today": 0}
+        return {
+            "tasks_today": int(row["tasks_today"] or 0),
+            "ads_today": int(row["ads_today"] or 0),
+        }
+
+    async def get_task_alert_recipients(
+        self,
+        task_id: int,
+        audience_filter: str = "all",
+    ) -> list[int]:
+        """
+        Query eligible non-banned users with notify_tasks = TRUE who have NOT yet
+        completed/submitted `task_id`, filtered by `audience_filter`.
+        """
+        assert self.pool is not None
+        filt = (audience_filter or "all").strip().lower()
+
+        extra_clause = ""
+        if filt == "active_7d":
+            extra_clause = """
+              AND (
+                  COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '7 days'
+                  OR u.last_checkin_date >= CURRENT_DATE - 7
+                  OR EXISTS (
+                      SELECT 1 FROM user_tasks ut7
+                      WHERE ut7.user_id = u.user_id AND ut7.joined_at >= NOW() - INTERVAL '7 days'
+                  )
+              )
+            """
+        elif filt == "active_30d":
+            extra_clause = """
+              AND (
+                  COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '30 days'
+                  OR u.last_checkin_date >= CURRENT_DATE - 30
+                  OR EXISTS (
+                      SELECT 1 FROM user_tasks ut30
+                      WHERE ut30.user_id = u.user_id AND ut30.joined_at >= NOW() - INTERVAL '30 days'
+                  )
+              )
+            """
+        elif filt == "x_verified":
+            extra_clause = """
+              AND EXISTS (
+                  SELECT 1 FROM user_x_accounts ux WHERE ux.user_id = u.user_id
+              )
+            """
+        elif filt == "tiktok_verified":
+            extra_clause = """
+              AND EXISTS (
+                  SELECT 1 FROM user_tiktok_accounts utt WHERE utt.user_id = u.user_id
+              )
+            """
+
+        rows = await self.pool.fetch(
+            f"""
+            SELECT u.user_id
+            FROM users u
+            WHERE u.is_banned = FALSE
+              AND COALESCE(u.notify_tasks, TRUE) = TRUE
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_tasks ut
+                  WHERE ut.user_id = u.user_id AND ut.task_id = $1
+              )
+              {extra_clause}
+            ORDER BY u.user_id ASC
+            """,
+            int(task_id),
+        )
+        return [int(r["user_id"]) for r in rows]
+
+    async def get_task_alert_audience_counts(self, task_id: int) -> dict[str, int]:
+        """Return live eligible recipient counts for each task alert audience filter."""
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            WITH eligible AS (
+                SELECT
+                    u.user_id,
+                    COALESCE(u.last_active_at, u.created_at) AS active_ts,
+                    u.last_checkin_date
+                FROM users u
+                WHERE u.is_banned = FALSE
+                  AND COALESCE(u.notify_tasks, TRUE) = TRUE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM user_tasks ut
+                      WHERE ut.user_id = u.user_id AND ut.task_id = $1
+                  )
+            )
+            SELECT
+                COUNT(*)::INT AS all_count,
+                COUNT(*) FILTER (
+                    WHERE active_ts >= NOW() - INTERVAL '7 days'
+                       OR last_checkin_date >= CURRENT_DATE - 7
+                       OR EXISTS (
+                           SELECT 1 FROM user_tasks ut7
+                           WHERE ut7.user_id = eligible.user_id
+                             AND ut7.joined_at >= NOW() - INTERVAL '7 days'
+                       )
+                )::INT AS active_7d_count,
+                COUNT(*) FILTER (
+                    WHERE active_ts >= NOW() - INTERVAL '30 days'
+                       OR last_checkin_date >= CURRENT_DATE - 30
+                       OR EXISTS (
+                           SELECT 1 FROM user_tasks ut30
+                           WHERE ut30.user_id = eligible.user_id
+                             AND ut30.joined_at >= NOW() - INTERVAL '30 days'
+                       )
+                )::INT AS active_30d_count,
+                COUNT(*) FILTER (
+                    WHERE EXISTS (
+                        SELECT 1 FROM user_x_accounts ux WHERE ux.user_id = eligible.user_id
+                    )
+                )::INT AS x_verified_count,
+                COUNT(*) FILTER (
+                    WHERE EXISTS (
+                        SELECT 1 FROM user_tiktok_accounts utt WHERE utt.user_id = eligible.user_id
+                    )
+                )::INT AS tiktok_verified_count
+            FROM eligible
+            """,
+            int(task_id),
+        )
+        if not row:
+            return {
+                "all": 0,
+                "active_7d": 0,
+                "active_30d": 0,
+                "x_verified": 0,
+                "tiktok_verified": 0,
+            }
+        return {
+            "all": int(row["all_count"] or 0),
+            "active_7d": int(row["active_7d_count"] or 0),
+            "active_30d": int(row["active_30d_count"] or 0),
+            "x_verified": int(row["x_verified_count"] or 0),
+            "tiktok_verified": int(row["tiktok_verified_count"] or 0),
+        }
+
+    async def get_streak_reminder_candidates(
+        self,
+        today_date: Any,
+        include_zero_streak: bool = True,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        """
+        Return non-banned users with notify_streak = TRUE who haven't checked in today
+        and haven't received today's streak reminder yet.
+        Includes users with streak_days > 0, and (when include_zero_streak=True) users
+        active within the last 14 days.
+        """
+        assert self.pool is not None
+        if include_zero_streak:
+            streak_clause = """
+              AND (
+                  COALESCE(u.streak_days, 0) > 0
+                  OR COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '14 days'
+                  OR EXISTS (
+                      SELECT 1 FROM user_tasks ut14
+                      WHERE ut14.user_id = u.user_id AND ut14.joined_at >= NOW() - INTERVAL '14 days'
+                  )
+              )
+            """
+        else:
+            streak_clause = "AND COALESCE(u.streak_days, 0) > 0"
+
+        rows = await self.pool.fetch(
+            f"""
+            SELECT
+                u.user_id,
+                COALESCE(u.streak_days, 0)::INT AS streak_days,
+                u.last_checkin_date
+            FROM users u
+            WHERE u.is_banned = FALSE
+              AND COALESCE(u.notify_streak, TRUE) = TRUE
+              AND u.last_checkin_date IS DISTINCT FROM $1
+              AND u.last_streak_reminder_date IS DISTINCT FROM $1
+              {streak_clause}
+            ORDER BY COALESCE(u.streak_days, 0) DESC, u.user_id ASC
+            LIMIT $2
+            """,
+            today_date,
+            int(limit),
+        )
+        return [dict(r) for r in rows]
+
+    async def mark_streak_reminder_sent(self, user_ids: list[int], today_date: Any) -> None:
+        """Record that today's streak reminder was dispatched to the given user IDs."""
+        if not user_ids:
+            return
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            UPDATE users
+            SET last_streak_reminder_date = $2
+            WHERE user_id = ANY($1::BIGINT[])
+            """,
+            [int(uid) for uid in user_ids],
+            today_date,
+        )
+
+    async def get_streak_admin_stats(self, today_date: Any) -> dict[str, Any]:
+        """Return live admin dashboard statistics for Daily Streak & TM Token."""
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                (
+                    SELECT COUNT(*)::INT
+                    FROM users
+                    WHERE last_checkin_date = $1
+                ) AS checkins_today,
+                (
+                    SELECT COALESCE(SUM(amount), 0)
+                    FROM tm_transactions
+                    WHERE tx_type = 'daily_streak'
+                      AND created_at >= NOW() - INTERVAL '24 hours'
+                ) AS tm_paid_24h,
+                (
+                    SELECT COALESCE(SUM(tm_total_earned), 0)
+                    FROM users
+                ) AS tm_all_time,
+                (
+                    SELECT COALESCE(MAX(streak_days), 0)::INT
+                    FROM users
+                    WHERE last_checkin_date >= ($1::DATE - 1)
+                ) AS longest_active_streak,
+                (
+                    SELECT COALESCE(MAX(best_streak), 0)::INT
+                    FROM users
+                ) AS all_time_best_streak
+            """,
+            today_date,
+        )
+        if not row:
+            return {
+                "checkins_today": 0,
+                "tm_paid_today": 0.0,
+                "tm_all_time": 0.0,
+                "longest_active_streak": 0,
+                "all_time_best_streak": 0,
+            }
+        return {
+            "checkins_today": int(row["checkins_today"] or 0),
+            "tm_paid_today": float(Decimal(row["tm_paid_24h"] or 0)),
+            "tm_all_time": float(Decimal(row["tm_all_time"] or 0)),
+            "longest_active_streak": int(row["longest_active_streak"] or 0),
+            "all_time_best_streak": int(row["all_time_best_streak"] or 0),
+        }
+
 
 
 

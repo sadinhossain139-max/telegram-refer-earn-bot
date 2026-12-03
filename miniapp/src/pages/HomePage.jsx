@@ -23,6 +23,7 @@ import { formatUsdt, getCountdownState } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
 import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
 import { Icon3D } from "../components/Icon3D";
+import { DailyStreakCard } from "../components/DailyStreakCard";
 import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -65,6 +66,8 @@ export function HomePage({
   tiktokAccount = null,
   rewardsSummary = null,
   adsStatus = null,
+  streak = null,
+  tmBalance = 0,
   recentPayouts = [],
   monitoringTasks = [],
   serverOffsetMs = 0,
@@ -76,6 +79,7 @@ export function HomePage({
   onOpenXConnect,
   onOpenTikTokConnect,
   onAdsFallbackRefresh,
+  onStreakClaimed,
   onToast,
 }) {
   const [nowTick, setNowTick] = useState(0);
@@ -218,12 +222,29 @@ export function HomePage({
                 </span>
               </div>
 
-              <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0B1215]/60 border border-emerald-400/25 text-xs backdrop-blur-md">
-                <Sparkles className="w-3.5 h-3.5 text-gold shrink-0" />
-                <span className="text-slate-300">Earned:</span>
-                <span className="font-mono font-bold text-emerald-200 tabular-nums">
-                  ${formatUsdt(totalEarned, 4)}
-                </span>
+              <div className="mt-3 flex items-center gap-2 flex-wrap">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0B1215]/60 border border-emerald-400/25 text-xs backdrop-blur-md">
+                  <Sparkles className="w-3.5 h-3.5 text-gold shrink-0" />
+                  <span className="text-slate-300">Earned:</span>
+                  <span className="font-mono font-bold text-emerald-200 tabular-nums">
+                    ${formatUsdt(totalEarned, 4)}
+                  </span>
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0B1215]/70 border border-gold/35 text-xs backdrop-blur-md shadow-[0_0_16px_rgba(243,186,47,0.14)]">
+                  <Icon3D
+                    name="tm-token"
+                    alt="TM Token"
+                    glow="gold"
+                    className="w-4 h-4 shrink-0"
+                  />
+                  <span className="font-mono font-extrabold text-gold tabular-nums">
+                    {Number(
+                      tmBalance ?? streak?.tm_balance ?? user?.tm_balance ?? 0
+                    ).toLocaleString(undefined, { maximumFractionDigits: 2 })}{" "}
+                    TM
+                  </span>
+                </div>
               </div>
             </div>
 
@@ -315,6 +336,15 @@ export function HomePage({
           </p>
         </div>
       </section>
+
+      {/* Daily Streak & TM Token Check-In Card */}
+      <DailyStreakCard
+        streak={streak}
+        onStreakClaimed={onStreakClaimed}
+        onGoToTasks={onNavigateTasks}
+        onToast={onToast}
+        animationsEnabled={animationsEnabled}
+      />
 
       {/* Watch & Earn Rewarded Video Card (compact) */}
       <WatchEarnCard

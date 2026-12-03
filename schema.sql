@@ -323,3 +323,40 @@ INSERT INTO settings (key, value) VALUES
     ('miniapp_force_join_enabled', 'true')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase N-1 Migration: Real-Time Notifications, Filtered Task Alerts & Daily Streak (TM Token)
+-- ------------------------------------------------------------------
+ALTER TABLE users ADD COLUMN IF NOT EXISTS tm_balance NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS tm_total_earned NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_days INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS best_streak INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_checkin_date DATE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_streak_reminder_date DATE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ DEFAULT NOW();
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_commission BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_tasks BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_streak BOOLEAN NOT NULL DEFAULT TRUE;
+
+CREATE TABLE IF NOT EXISTS tm_transactions (
+    id         BIGSERIAL PRIMARY KEY,
+    user_id    BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    amount     NUMERIC(14, 2) NOT NULL,
+    tx_type    TEXT NOT NULL,
+    note       TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tm_tx_user_date ON tm_transactions (user_id, created_at DESC);
+
+INSERT INTO settings (key, value) VALUES
+    ('commission_notify_enabled', 'true'),
+    ('streak_enabled', 'true'),
+    ('streak_rewards_csv', '10,15,20,30,40,50,100'),
+    ('streak_requirement_type', 'none'),
+    ('streak_requirement_count', '1'),
+    ('streak_reminder_enabled', 'true'),
+    ('streak_reminder_time', '19:30'),
+    ('streak_timezone', 'Asia/Dhaka')
+ON CONFLICT (key) DO NOTHING;
+
+

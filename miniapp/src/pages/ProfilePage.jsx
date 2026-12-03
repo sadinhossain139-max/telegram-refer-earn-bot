@@ -36,6 +36,7 @@ import { formatShortDate, formatUsdt } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
 import { TikTokLogo } from "../components/BrandIcons";
 import { Icon3D } from "../components/Icon3D";
+import { NotificationPrefsCard } from "../components/NotificationPrefsCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const RULE_BADGES = {
@@ -80,6 +81,9 @@ export function ProfilePage({
   commissionEarned = 0,
   preferences,
   onPreferencesChange,
+  notificationPrefs = { commission: true, tasks: true, streak: true },
+  onNotificationPrefsChange,
+  streakReminderTime = "19:30",
   onRecheckForceJoin,
   onOpenXConnect,
   onXAccountUpdated,
@@ -763,6 +767,14 @@ export function ProfilePage({
           )}
         </div>
       </section>
+
+      {/* 2.5 Bot Notifications Panel */}
+      <NotificationPrefsCard
+        notificationPrefs={notificationPrefs}
+        onChange={onNotificationPrefsChange}
+        onToast={onToast}
+        reminderTime={streakReminderTime}
+      />
 
       {/* 3. Settings Panel */}
       <section className="tm-glass-card p-4 space-y-3">

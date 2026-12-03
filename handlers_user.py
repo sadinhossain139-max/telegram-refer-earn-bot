@@ -1831,3 +1831,33 @@ async def send_admin_payout_ticket(bot: Bot, wd: dict[str, Any]) -> None:
             )
         except Exception as exc:
             logger.warning("Could not send payout ticket #%s to admin %s: %s", wd["id"], admin_id, exc)
+
+
+# ------------------------------------------------------------------
+# Quick Mute Callbacks for Private Bot Notifications
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data.startswith("notif_mute:"))
+async def cb_notif_mute(callback: CallbackQuery, db: Database) -> None:
+    if not callback.from_user:
+        return
+    kind = (callback.data or "").split(":", 1)[-1].strip().lower()
+    user_id = callback.from_user.id
+
+    if kind == "commission":
+        await db.update_user_notification_prefs(user_id, notify_commission=False)
+        label = "Commission alerts"
+    elif kind == "tasks":
+        await db.update_user_notification_prefs(user_id, notify_tasks=False)
+        label = "New task alerts"
+    elif kind == "streak":
+        await db.update_user_notification_prefs(user_id, notify_streak=False)
+        label = "Daily streak reminders"
+    else:
+        await callback.answer("Unknown notification setting.", show_alert=False)
+        return
+
+    await callback.answer(
+        f"🔕 {label} muted. You can re-enable anytime in Mini App → Profile.",
+        show_alert=True,
+    )
+

@@ -208,6 +208,21 @@ export const api = {
   logInterstitialImpression() {
     return request("/ads/interstitial/log", { method: "POST" });
   },
+
+  getStreakStatus() {
+    return request("/streak/status", { method: "GET" });
+  },
+
+  claimDailyStreak() {
+    return request("/streak/checkin", { method: "POST" });
+  },
+
+  updateNotificationPrefs(prefs) {
+    return request("/notifications/preferences", {
+      method: "PATCH",
+      body: JSON.stringify(prefs),
+    });
+  },
 };
 
 /**

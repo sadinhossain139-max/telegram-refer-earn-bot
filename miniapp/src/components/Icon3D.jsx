@@ -16,6 +16,9 @@ import verifiedShield from "../assets/3d/verified-shield.png";
 import cryptoWallet from "../assets/3d/crypto-wallet.png";
 import tiktok3d from "../assets/3d/tiktok-3d.png";
 import x3d from "../assets/3d/x-3d.png";
+import tmToken from "../assets/3d/tm-token.png";
+import streakFlame from "../assets/3d/streak-flame.png";
+import bellNotify from "../assets/3d/bell-notify.png";
 
 const ICON_MAP = {
   "crystal-hero": crystalHero,
@@ -33,6 +36,9 @@ const ICON_MAP = {
   "crypto-wallet": cryptoWallet,
   "tiktok-3d": tiktok3d,
   "x-3d": x3d,
+  "tm-token": tmToken,
+  "streak-flame": streakFlame,
+  "bell-notify": bellNotify,
 };
 
 const ICON_ALIASES = {
@@ -43,7 +49,9 @@ const ICON_ALIASES = {
   wallet: "crypto-wallet",
   shield: "verified-shield",
   bolt: "streak-bolt",
-  streak: "streak-bolt",
+  streak: "streak-flame",
+  tm: "tm-token",
+  bell: "bell-notify",
   x: "x-3d",
   twitter: "x-3d",
   tiktok: "tiktok-3d",
