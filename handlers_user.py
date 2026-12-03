@@ -1937,3 +1937,231 @@ async def cb_notif_mute(callback: CallbackQuery, db: Database) -> None:
         show_alert=True,
     )
 
+
+# ------------------------------------------------------------------
+# Phase BC-1: Broadcast Command Trigger Button Handler (`bcast_cmd:*`)
+# ------------------------------------------------------------------
+@user_router.callback_query(F.data.startswith("bcast_cmd:"))
+async def cb_broadcast_command_trigger(
+    callback: CallbackQuery,
+    db: Database,
+    bot: Bot,
+    state: FSMContext,
+) -> None:
+    if not callback.from_user:
+        return
+    cmd = (callback.data or "").split(":", 1)[1].strip().lower()
+    await callback.answer()
+    await state.clear()
+
+    tg_user = callback.from_user
+    user, _ = await db.register_or_update_user(
+        user_id=tg_user.id,
+        username=tg_user.username,
+        full_name=tg_user.full_name,
+    )
+    if user.get("is_banned"):
+        if callback.message:
+            await callback.message.answer(
+                f"{e('banned')} <b>Account Suspended</b>\n\n"
+                "<blockquote>Your account has been banned for violating the rules.</blockquote>"
+            )
+        return
+
+    if cmd in ("/cancel", "/close"):
+        if callback.message:
+            try:
+                await callback.message.delete()
+            except Exception:
+                pass
+        return
+
+    base_url = (config.webhook_url or "").strip().rstrip("/")
+    miniapp_url = f"{base_url}/app" if base_url.startswith("https://") else ""
+
+    def _miniapp_btn(label: str, path: str = "/app", style: str = "success", emoji_key: str = "rocket"):
+        if base_url.startswith("https://"):
+            return btn(label, web_app=WebAppInfo(url=f"{base_url}{path}"), style=style, emoji_key=emoji_key)
+        return btn("Open Dashboard", callback_data="menu:dashboard", style=style, emoji_key="dashboard")
+
+    if cmd == "/tasks":
+        tasks = await db.get_available_tasks_for_user(tg_user.id)
+        if tasks and callback.message:
+            text, markup = build_task_card_view(tasks, 0)
+            await callback.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+            return
+        if callback.message:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_miniapp_btn("Open Tasks in Mini App", "/app", "success", "tasks")],
+                    [btn("Main Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard")],
+                ]
+            )
+            await callback.message.answer(
+                f"{e('tasks')} <b>Available Tasks</b>\n\n"
+                f"<blockquote>Open the Mini App to browse all live Telegram, X, TikTok &amp; AdsGram earning tasks!</blockquote>",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        return
+
+    if cmd in ("/payout", "/withdraw", "/wallet"):
+        if callback.message:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_miniapp_btn("Open Instant Payouts", "/app", "success", "withdraw")],
+                    [
+                        btn("Wallet Menu", callback_data="menu:wallet", style="primary", emoji_key="wallet"),
+                        btn("Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard"),
+                    ],
+                ]
+            )
+            await callback.message.answer(
+                f"{e('withdraw')} <b>Wallet &amp; Instant Payouts</b>\n\n"
+                f"<blockquote>"
+                f"{e('usdt')} <b>Available Balance:</b> <code>${Decimal(user['balance']):.4f} USDT</code>\n"
+                f"Withdraw via <b>xRocket Wallet (Instant)</b>, <b>Binance UID</b>, or <b>USDT (BEP-20)</b>."
+                f"</blockquote>",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        return
+
+    if cmd == "/streak":
+        if callback.message:
+            streak_days = int(user.get("streak_days") or 0)
+            tm_bal = Decimal(user.get("tm_balance") or 0)
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_miniapp_btn("Claim Daily Streak (TM)", "/app", "success", "fire")],
+                    [btn("Main Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard")],
+                ]
+            )
+            await callback.message.answer(
+                f"{e('fire')} <b>Daily Streak &amp; TM Rewards</b>\n\n"
+                f"<blockquote>"
+                f"<b>Current Streak:</b> <b>{streak_days} Days</b>\n"
+                f"{e('sparkles')} <b>TM Balance:</b> <code>{tm_bal:.2f} TM</code>\n"
+                f"Tap below to check in and protect your daily streak!"
+                f"</blockquote>",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        return
+
+    if cmd in ("/rewards", "/refer"):
+        if callback.message:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_miniapp_btn("Open Rewards & Quests", "/app", "success", "gift")],
+                    [
+                        btn("Referral Hub", callback_data="menu:refer", style="primary", emoji_key="refer"),
+                        btn("Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard"),
+                    ],
+                ]
+            )
+            await callback.message.answer(
+                f"{e('gift')} <b>Rewards, Tiers &amp; Quests</b>\n\n"
+                f"<blockquote>Earn lifetime referral commissions, unlock referral tiers, and claim milestone USDT quests!</blockquote>",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        return
+
+    if cmd == "/profile":
+        if callback.message:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_miniapp_btn("Open Full Profile", "/app", "primary", "profile")],
+                    [
+                        btn("Bot Profile", callback_data="menu:profile", style="primary", emoji_key="user"),
+                        btn("Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard"),
+                    ],
+                ]
+            )
+            await callback.message.answer(
+                f"{e('profile')} <b>Your Task Mine Profile</b>\n\n"
+                f"<blockquote>"
+                f"{e('usdt')} <b>Balance:</b> <code>${Decimal(user['balance']):.4f} USDT</code>\n"
+                f"{e('tasks')} <b>Completed Tasks:</b> <b>{int(user.get('tasks_completed_count') or 0)}</b>"
+                f"</blockquote>",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        return
+
+    if cmd == "/order":
+        if callback.message:
+            order_uname = config.order_bot_username
+            rows = []
+            if order_uname:
+                rows.append([btn(f"Open @{order_uname}", url=f"https://t.me/{order_uname}", style="success", emoji_key="rocket")])
+            if config.resolved_order_miniapp_url.startswith("https://"):
+                rows.append([btn("Order Marketplace Mini App", web_app=WebAppInfo(url=config.resolved_order_miniapp_url), style="primary", emoji_key="tasks")])
+            rows.append([btn("Main Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard")])
+            await callback.message.answer(
+                f"{e('rocket')} <b>Task Mine Order Marketplace</b>\n\n"
+                f"<blockquote>Promote your Telegram Channel, X (Twitter), or TikTok with real organic users!</blockquote>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                disable_web_page_preview=True,
+            )
+        return
+
+    if cmd == "/help":
+        if callback.message:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_miniapp_btn("Open Task Mine App", "/app", "success", "rocket")],
+                    [btn("Main Dashboard", callback_data="menu:dashboard", style="primary", emoji_key="dashboard")],
+                ]
+            )
+            await callback.message.answer(
+                f"{e('shield')} <b>Task Mine Quick Guide</b>\n\n"
+                f"<blockquote>"
+                f"1. Complete verified Telegram, X &amp; TikTok tasks to earn USDT.\n"
+                f"2. Claim your Daily Streak every day to earn TM tokens.\n"
+                f"3. Invite friends for lifetime commissions &amp; tier bonuses.\n"
+                f"4. Withdraw anytime via xRocket (Instant), Binance UID, or BEP-20!"
+                f"</blockquote>",
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        return
+
+    # Default (`/start` or any unrecognized command): run standard start/dashboard flow
+    if await needs_ip_verification(user, db):
+        if callback.message:
+            text, markup = build_ip_verify_view()
+            await callback.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+        return
+
+    channels = await db.get_active_force_channels()
+    unjoined = await get_unjoined_channels(bot, tg_user.id, channels)
+    if unjoined:
+        if callback.message:
+            text, markup = build_force_join_view(unjoined)
+            await callback.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+        return
+
+    if not user.get("force_join_passed"):
+        await db.set_force_join_passed(tg_user.id, True)
+        user["force_join_passed"] = True
+
+    await db.try_credit_referral(tg_user.id, bot)
+    await evaluate_adv_referral_qualification(db, tg_user.id, bot)
+
+    user = await db.get_user(tg_user.id) or user
+    ref_stats = await db.get_referral_stats(tg_user.id)
+    max_warnings = int(await db.get_setting("max_warnings_ban", "3"))
+    text, markup = await build_dashboard_view_with_channels(
+        user=user,
+        ref_stats=ref_stats,
+        max_warnings=max_warnings,
+        is_admin=tg_user.id in config.admin_ids,
+        db=db,
+        bot=bot,
+    )
+    if callback.message:
+        await callback.message.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+

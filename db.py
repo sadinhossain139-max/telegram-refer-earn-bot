@@ -167,6 +167,7 @@ class Database:
         await self.run_phase_af1_migration()
         await self.run_phase_o1_migration()
         await self.run_phase_xr1_migration()
+        await self.run_phase_bc1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -728,6 +729,46 @@ class Database:
             logger.info("Phase XR-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase XR-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_bc1_migration(self) -> None:
+        """Safely apply Phase BC-1 broadcast_campaigns table and indexes."""
+        assert self.pool is not None
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+                id              BIGSERIAL PRIMARY KEY,
+                title           TEXT,
+                media_type      TEXT DEFAULT 'text',
+                media_file_id   TEXT,
+                html_content    TEXT NOT NULL DEFAULT '',
+                raw_text        TEXT,
+                entities_json   JSONB DEFAULT '[]'::jsonb,
+                buttons_json    JSONB DEFAULT '[]'::jsonb,
+                audience_filter TEXT DEFAULT 'all',
+                pin_message     BOOLEAN DEFAULT FALSE,
+                is_template     BOOLEAN DEFAULT FALSE,
+                status          TEXT DEFAULT 'draft',
+                scheduled_at    TIMESTAMPTZ,
+                total_targets   INT DEFAULT 0,
+                sent_count      INT DEFAULT 0,
+                failed_count    INT DEFAULT 0,
+                blocked_count   INT DEFAULT 0,
+                last_user_id    BIGINT DEFAULT 0,
+                created_by      BIGINT,
+                created_at      TIMESTAMPTZ DEFAULT NOW(),
+                completed_at    TIMESTAMPTZ
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_broadcast_campaigns_status_sched ON broadcast_campaigns (status, scheduled_at)",
+            "CREATE INDEX IF NOT EXISTS idx_broadcast_campaigns_templates ON broadcast_campaigns (is_template, created_at DESC) WHERE is_template = TRUE",
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            logger.info("Phase BC-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase BC-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -3991,6 +4032,294 @@ class Database:
         if not row:
             return None
         return await self.get_client_order(int(row["id"]))
+
+    # ------------------------------------------------------------------
+    # Phase BC-1: Premium Emoji & Multi-Button Broadcast Studio Queries
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _broadcast_audience_where(audience_filter: str) -> str:
+        flt = (audience_filter or "all").strip().lower()
+        if flt == "active_7d":
+            return (
+                "u.is_banned = FALSE "
+                "AND COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '7 days'"
+            )
+        if flt == "active_30d":
+            return (
+                "u.is_banned = FALSE "
+                "AND COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '30 days'"
+            )
+        if flt == "organic_only":
+            return (
+                "u.is_banned = FALSE "
+                "AND COALESCE(u.trust_status, 'organic') IN ('organic', 'whitelisted')"
+            )
+        if flt == "unclaimed_streak":
+            return (
+                "u.is_banned = FALSE "
+                "AND (u.last_checkin_date IS NULL OR u.last_checkin_date < CURRENT_DATE)"
+            )
+        if flt == "zero_tasks":
+            return "u.is_banned = FALSE AND COALESCE(u.tasks_completed_count, 0) = 0"
+        if flt == "social_connected":
+            return (
+                "u.is_banned = FALSE AND ("
+                "EXISTS (SELECT 1 FROM user_x_accounts x WHERE x.user_id = u.user_id) "
+                "OR EXISTS (SELECT 1 FROM user_tiktok_accounts tt WHERE tt.user_id = u.user_id)"
+                ")"
+            )
+        return "u.is_banned = FALSE"
+
+    async def count_broadcast_audience(self, audience_filter: str = "all") -> int:
+        assert self.pool is not None
+        where_sql = self._broadcast_audience_where(audience_filter)
+        val = await self.pool.fetchval(f"SELECT COUNT(*)::INT FROM users u WHERE {where_sql}")
+        return int(val or 0)
+
+    async def get_broadcast_audience_counts(self) -> dict[str, int]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                (SELECT COUNT(*)::INT FROM users u WHERE u.is_banned = FALSE) AS all_users,
+                (SELECT COUNT(*)::INT FROM users u
+                 WHERE u.is_banned = FALSE
+                   AND COALESCE(u.trust_status, 'organic') IN ('organic', 'whitelisted')) AS organic_only,
+                (SELECT COUNT(*)::INT FROM users u
+                 WHERE u.is_banned = FALSE
+                   AND COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '7 days') AS active_7d,
+                (SELECT COUNT(*)::INT FROM users u
+                 WHERE u.is_banned = FALSE
+                   AND COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '30 days') AS active_30d,
+                (SELECT COUNT(*)::INT FROM users u
+                 WHERE u.is_banned = FALSE
+                   AND (u.last_checkin_date IS NULL OR u.last_checkin_date < CURRENT_DATE)) AS unclaimed_streak,
+                (SELECT COUNT(*)::INT FROM users u
+                 WHERE u.is_banned = FALSE
+                   AND COALESCE(u.tasks_completed_count, 0) = 0) AS zero_tasks,
+                (SELECT COUNT(*)::INT FROM users u
+                 WHERE u.is_banned = FALSE AND (
+                     EXISTS (SELECT 1 FROM user_x_accounts x WHERE x.user_id = u.user_id)
+                     OR EXISTS (SELECT 1 FROM user_tiktok_accounts tt WHERE tt.user_id = u.user_id)
+                 )) AS social_connected,
+                (SELECT COUNT(*)::INT FROM broadcast_campaigns WHERE is_template = TRUE) AS templates
+            """
+        )
+        if not row:
+            return {
+                "all": 0,
+                "organic_only": 0,
+                "active_7d": 0,
+                "active_30d": 0,
+                "unclaimed_streak": 0,
+                "zero_tasks": 0,
+                "social_connected": 0,
+                "templates": 0,
+            }
+        return {
+            "all": int(row["all_users"] or 0),
+            "organic_only": int(row["organic_only"] or 0),
+            "active_7d": int(row["active_7d"] or 0),
+            "active_30d": int(row["active_30d"] or 0),
+            "unclaimed_streak": int(row["unclaimed_streak"] or 0),
+            "zero_tasks": int(row["zero_tasks"] or 0),
+            "social_connected": int(row["social_connected"] or 0),
+            "templates": int(row["templates"] or 0),
+        }
+
+    async def fetch_broadcast_batch(
+        self,
+        audience_filter: str = "all",
+        after_user_id: int = 0,
+        limit: int = 100,
+    ) -> list[int]:
+        assert self.pool is not None
+        where_sql = self._broadcast_audience_where(audience_filter)
+        rows = await self.pool.fetch(
+            f"""
+            SELECT u.user_id
+            FROM users u
+            WHERE {where_sql}
+              AND u.user_id > $1
+            ORDER BY u.user_id ASC
+            LIMIT $2
+            """,
+            int(after_user_id or 0),
+            max(1, int(limit)),
+        )
+        return [int(r["user_id"]) for r in rows]
+
+    @staticmethod
+    def _normalize_broadcast_row(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        for key in ("entities_json", "buttons_json"):
+            val = d.get(key)
+            if isinstance(val, str):
+                try:
+                    d[key] = json.loads(val)
+                except Exception:
+                    d[key] = []
+            elif val is None:
+                d[key] = []
+        return d
+
+    async def create_broadcast_campaign(
+        self,
+        *,
+        title: Optional[str] = None,
+        media_type: str = "text",
+        media_file_id: Optional[str] = None,
+        html_content: str = "",
+        raw_text: Optional[str] = None,
+        entities_json: Optional[list[dict[str, Any]]] = None,
+        buttons_json: Optional[list[list[dict[str, Any]]]] = None,
+        audience_filter: str = "all",
+        pin_message: bool = False,
+        is_template: bool = False,
+        status: str = "draft",
+        scheduled_at: Optional[datetime] = None,
+        total_targets: int = 0,
+        created_by: Optional[int] = None,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO broadcast_campaigns (
+                title, media_type, media_file_id, html_content, raw_text,
+                entities_json, buttons_json, audience_filter, pin_message,
+                is_template, status, scheduled_at, total_targets, created_by
+            )
+            VALUES (
+                $1, $2, $3, $4, $5,
+                $6::jsonb, $7::jsonb, $8, $9,
+                $10, $11, $12, $13, $14
+            )
+            RETURNING *
+            """,
+            title,
+            (media_type or "text").strip().lower(),
+            media_file_id,
+            html_content or "",
+            raw_text,
+            json.dumps(entities_json or []),
+            json.dumps(buttons_json or []),
+            (audience_filter or "all").strip().lower(),
+            bool(pin_message),
+            bool(is_template),
+            (status or "draft").strip().lower(),
+            scheduled_at,
+            int(total_targets or 0),
+            created_by,
+        )
+        return self._normalize_broadcast_row(row)
+
+    async def get_broadcast_campaign(self, campaign_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM broadcast_campaigns WHERE id = $1",
+            int(campaign_id),
+        )
+        return self._normalize_broadcast_row(row) if row else None
+
+    async def update_broadcast_progress(
+        self,
+        campaign_id: int,
+        *,
+        sent_count: int,
+        failed_count: int,
+        blocked_count: int,
+        last_user_id: int,
+    ) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            UPDATE broadcast_campaigns
+            SET sent_count = $2,
+                failed_count = $3,
+                blocked_count = $4,
+                last_user_id = $5
+            WHERE id = $1
+            """,
+            int(campaign_id),
+            int(sent_count),
+            int(failed_count),
+            int(blocked_count),
+            int(last_user_id),
+        )
+
+    async def set_broadcast_status(
+        self,
+        campaign_id: int,
+        status: str,
+        *,
+        completed: bool = False,
+        total_targets: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE broadcast_campaigns
+            SET status = $2,
+                total_targets = COALESCE($3, total_targets),
+                completed_at = CASE WHEN $4::BOOLEAN THEN NOW() ELSE completed_at END
+            WHERE id = $1
+            RETURNING *
+            """,
+            int(campaign_id),
+            status.strip().lower(),
+            total_targets,
+            bool(completed),
+        )
+        return self._normalize_broadcast_row(row) if row else None
+
+    async def list_broadcast_templates(self, limit: int = 20) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT * FROM broadcast_campaigns
+            WHERE is_template = TRUE
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            max(1, int(limit)),
+        )
+        return [self._normalize_broadcast_row(r) for r in rows]
+
+    async def delete_broadcast_template(self, campaign_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            "UPDATE broadcast_campaigns SET is_template = FALSE WHERE id = $1 AND is_template = TRUE",
+            int(campaign_id),
+        )
+        return res.endswith("1")
+
+    async def list_recent_broadcast_campaigns(self, limit: int = 12) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT * FROM broadcast_campaigns
+            WHERE is_template = FALSE
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            max(1, int(limit)),
+        )
+        return [self._normalize_broadcast_row(r) for r in rows]
+
+    async def fetch_due_scheduled_broadcasts(self) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT * FROM broadcast_campaigns
+            WHERE status = 'scheduled'
+              AND scheduled_at IS NOT NULL
+              AND scheduled_at <= NOW()
+            ORDER BY scheduled_at ASC
+            LIMIT 5
+            """
+        )
+        return [self._normalize_broadcast_row(r) for r in rows]
+
 
 
 

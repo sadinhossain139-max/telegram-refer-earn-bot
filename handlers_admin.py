@@ -16,6 +16,16 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from ads_service import get_ads_config
+from broadcast_service import (
+    AUDIENCE_LABELS,
+    build_broadcast_keyboard,
+    build_campaign_monitor_view,
+    extract_rich_message_payload,
+    launch_broadcast_campaign,
+    parse_broadcast_buttons,
+    parse_schedule_input,
+    send_broadcast_message_to_chat,
+)
 from channels import (
     close_task_channel_post,
     mask_display_name,
@@ -160,6 +170,10 @@ class AdminStates(StatesGroup):
     xr_max_auto_amount = State()
     xr_webhook_secret = State()
     xr_api_base_url = State()
+    # Phase BC-1: Premium Emoji & Multi-Button Broadcast Studio FSM states
+    broadcast_buttons = State()
+    broadcast_schedule = State()
+    broadcast_template_title = State()
 
 
 # ------------------------------------------------------------------
@@ -2807,146 +2821,682 @@ async def cb_admin_user_resetip(callback: CallbackQuery, db: Database) -> None:
 
 
 # ------------------------------------------------------------------
-# Broadcast (Text / Photo + Optional Inline URL Buttons)
+# Phase BC-1: Premium Emoji & Styled Multi-Button Broadcast Studio
 # ------------------------------------------------------------------
-@admin_router.callback_query(F.data == "admin:broadcast")
-async def cb_admin_broadcast(callback: CallbackQuery, state: FSMContext) -> None:
+async def _build_broadcast_studio_home(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    counts = await db.get_broadcast_audience_counts()
+    text = (
+        f"{e('megaphone')} <b>Broadcast Studio (Premium Emoji &amp; Multi-Button)</b>\n\n"
+        f"<blockquote>"
+        f"Step 1 of 4 — Choose your target audience segment below.\n"
+        f"• Preserves 100% of Telegram Premium Custom Emojis in body &amp; button icons.\n"
+        f"• Supports multi-row colored buttons (Blue / Green / Red), command triggers, Mini App &amp; copy buttons, auto-pin, scheduling &amp; templates."
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(f"All Users ({counts['all']})", callback_data="admin:bc:aud:all", style="primary", emoji_key="users"),
+                btn(f"Organic Only ({counts['organic_only']})", callback_data="admin:bc:aud:organic_only", style="success", emoji_key="shield"),
+            ],
+            [
+                btn(f"Active 7 Days ({counts['active_7d']})", callback_data="admin:bc:aud:active_7d", style="primary", emoji_key="fire"),
+                btn(f"Active 30 Days ({counts['active_30d']})", callback_data="admin:bc:aud:active_30d", style="primary", emoji_key="clock"),
+            ],
+            [
+                btn(f"Unclaimed Streak ({counts['unclaimed_streak']})", callback_data="admin:bc:aud:unclaimed_streak", style="primary", emoji_key="sparkles"),
+                btn(f"Zero Tasks ({counts['zero_tasks']})", callback_data="admin:bc:aud:zero_tasks", style="primary", emoji_key="tasks"),
+            ],
+            [
+                btn(f"X / TikTok ({counts['social_connected']})", callback_data="admin:bc:aud:social_connected", style="primary", emoji_key="link"),
+                btn(f"Saved Templates ({counts['templates']})", callback_data="admin:bc:templates", style="success", emoji_key="template"),
+            ],
+            [
+                btn("Active / Recent Campaigns", callback_data="admin:bc:history", style="primary", emoji_key="chart"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+def _build_broadcast_controls_card(
+    draft: dict[str, Any],
+    target_count: int,
+    extra_note: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    aud = str(draft.get("audience_filter") or "all")
+    aud_label = AUDIENCE_LABELS.get(aud, "All Users")
+    pin_on = bool(draft.get("pin_message", False))
+    media_type = str(draft.get("media_type") or "text").upper()
+    btn_rows = draft.get("buttons_json") or []
+    btn_count = sum(len(r) for r in btn_rows if isinstance(r, list))
+    note_block = f"\n\n{extra_note}" if extra_note else ""
+
+    text = (
+        f"{e('megaphone')} <b>Step 4 of 4 — Live Preview &amp; Launch Controls</b>\n\n"
+        f"<blockquote>"
+        f"{e('users')} <b>Audience:</b> <b>{escape(aud_label)}</b> (<code>{target_count}</code> users)\n"
+        f"{e('tasks')} <b>Type:</b> <code>{media_type}</code> | <b>Buttons:</b> <b>{btn_count}</b> ({len(btn_rows)} rows)\n"
+        f"{e('pin')} <b>Pin in User Chat:</b> <b>{'ON' if pin_on else 'OFF'}</b>"
+        f"</blockquote>{note_block}"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Pin in User Chat: {'ON' if pin_on else 'OFF'}",
+                    callback_data="admin:bc:toggle_pin",
+                    style="success" if pin_on else "primary",
+                    emoji_key="pin",
+                ),
+                btn("Save as Template", callback_data="admin:bc:save_tpl", style="primary", emoji_key="template"),
+            ],
+            [
+                btn(
+                    f"Send Now to {target_count} Users",
+                    callback_data="admin:bc:send_now",
+                    style="success",
+                    emoji_key="rocket",
+                ),
+            ],
+            [
+                btn("Schedule Send", callback_data="admin:bc:schedule", style="primary", emoji_key="schedule"),
+                btn("Edit Buttons", callback_data="admin:bc:edit_buttons", style="primary", emoji_key="settings"),
+            ],
+            [
+                btn("Cancel", callback_data="admin:broadcast", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+async def _send_broadcast_live_preview(
+    bot: Bot,
+    chat_id: int,
+    db: Database,
+    draft: dict[str, Any],
+    extra_note: str = "",
+) -> None:
+    buttons_json = draft.get("buttons_json") or []
+    primary_kb = build_broadcast_keyboard(buttons_json, include_custom_emojis=True)
+    fallback_kb = build_broadcast_keyboard(buttons_json, include_custom_emojis=False)
+    try:
+        await send_broadcast_message_to_chat(
+            bot,
+            chat_id,
+            draft,
+            reply_markup=primary_kb,
+            fallback_markup=fallback_kb,
+        )
+    except Exception as exc:
+        extra_note = f"{e('warning')} <b>Preview warning:</b> <code>{escape(str(exc)[:180])}</code>"
+
+    target_count = await db.count_broadcast_audience(str(draft.get("audience_filter") or "all"))
+    ctrl_text, ctrl_kb = _build_broadcast_controls_card(draft, target_count, extra_note=extra_note)
+    await bot.send_message(
+        chat_id=chat_id,
+        text=ctrl_text,
+        reply_markup=ctrl_kb,
+        disable_web_page_preview=True,
+    )
+
+
+def _broadcast_buttons_prompt_text() -> str:
+    return (
+        f"{e('settings')} <b>Step 3 of 4 — Multi-Button Builder (Optional)</b>\n\n"
+        f"<blockquote>"
+        f"Send button rows using <code>[ Label | Action | Color ]</code>.\n"
+        f"Each new line creates a new row; put multiple <code>[ ... ]</code> on one line for side-by-side buttons!\n\n"
+        f"<b>Copy-Paste Examples:</b>\n"
+        f"<code>[🔥 Restart Bot | /start | primary]</code>\n"
+        f"<code>[🎯 Earn Tasks | webapp:/app | success] [📢 Channel | https://t.me/TaskMineOfficial | primary]</code>\n"
+        f"<code>[📋 Copy Code | copy:TASKMINE2026 | success] [❌ Close | /cancel | danger]</code>\n\n"
+        f"<b>Colors:</b> <code>primary</code> (Blue), <code>success</code> (Green), <code>danger</code> (Red)\n"
+        f"<b>Actions:</b> <code>/command</code>, <code>https://...</code>, <code>webapp:/app</code>, <code>copy:TEXT</code>\n"
+        f"<i>Tip: Put Telegram Premium Custom Emojis right inside the button name — they become real button icons automatically!</i>"
+        f"</blockquote>"
+    )
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:broadcast")
+async def cb_admin_broadcast(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_broadcast_studio_home(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:aud:"))
+async def cb_admin_bc_select_audience(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    aud = (callback.data or "").split(":")[-1].strip().lower()
+    if aud not in AUDIENCE_LABELS:
+        aud = "all"
+    count = await db.count_broadcast_audience(aud)
     await state.set_state(AdminStates.broadcast_content)
+    await state.update_data(
+        bc_draft={
+            "audience_filter": aud,
+            "pin_message": False,
+            "buttons_json": [],
+        }
+    )
     if callback.message:
         await _safe_edit(
             callback.message,
-            f"{e('megaphone')} <b>Broadcast to All Active Users</b>\n\n"
-            "<blockquote>Send the <b>text</b> or <b>photo (with caption)</b> you want to broadcast.\n"
-            "HTML formatting is supported.\n\n"
-            "Optional URL buttons (add lines at the end):\n"
-            "<code>[Button Text | https://example.com]</code></blockquote>",
-            _cancel_kb("menu:admin"),
+            f"{e('megaphone')} <b>Step 2 of 4 — Compose Message</b>\n\n"
+            f"<blockquote>"
+            f"{e('users')} <b>Selected Audience:</b> <b>{escape(AUDIENCE_LABELS[aud])}</b> (<code>{count}</code> users)\n\n"
+            f"Send your broadcast message now (<b>Text, Photo, Video, GIF, or Document</b>).\n"
+            f"Any <b>Telegram Premium Custom Emojis</b>, bold/italic/quotes, and links you include will be preserved 100% identically!"
+            f"</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Back to Segments", callback_data="admin:broadcast", style="danger", emoji_key="back")]]
+            ),
         )
     await callback.answer()
 
 
-def _extract_broadcast_buttons(raw_text: str) -> tuple[str, Optional[InlineKeyboardMarkup]]:
-    lines = raw_text.splitlines()
-    body_lines: list[str] = []
-    btn_rows: list[list] = []
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]") and "|" in stripped:
-            inner = stripped[1:-1]
-            label, url = inner.split("|", 1)
-            label, url = label.strip(), url.strip()
-            if label and (url.startswith("https://") or url.startswith("http://")):
-                btn_rows.append([btn(label, url=url, style="primary", emoji_key="link")])
-                continue
-        body_lines.append(line)
-
-    clean_text = "\n".join(body_lines).strip()
-    markup = InlineKeyboardMarkup(inline_keyboard=btn_rows) if btn_rows else None
-    return clean_text, markup
-
-
 @admin_router.message(AdminStates.broadcast_content)
-async def msg_admin_broadcast_preview(message: Message, state: FSMContext) -> None:
-    photo_id = message.photo[-1].file_id if message.photo else None
-    raw_text = (message.caption if photo_id else message.text) or ""
-    if not photo_id and not raw_text.strip():
-        await message.answer("Please send text or a photo.", reply_markup=_cancel_kb("menu:admin"))
+async def msg_admin_broadcast_compose(
+    message: Message, state: FSMContext
+) -> None:
+    payload = extract_rich_message_payload(message)
+    if payload["media_type"] == "text" and not payload["raw_text"].strip():
+        await message.answer(
+            f"{e('warning')} Please send text, photo, video, GIF, or document.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="admin:broadcast", style="danger", emoji_key="back")]]
+            ),
+        )
         return
 
-    clean_text, parsed_kb = _extract_broadcast_buttons(raw_text)
-    await state.update_data(bc_photo_id=photo_id, bc_text=clean_text, bc_raw_text=raw_text)
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {"audience_filter": "all", "pin_message": False})
+    draft.update(payload)
+    await state.update_data(bc_draft=draft)
+    await state.set_state(AdminStates.broadcast_buttons)
 
-    confirm_kb = InlineKeyboardMarkup(
+    kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [btn("Confirm & Send Broadcast", callback_data="admin:bc:confirm", style="success", emoji_key="megaphone")],
-            [btn("Cancel", callback_data="menu:admin", style="danger", emoji_key="back")],
+            [btn("Skip Buttons ->", callback_data="admin:bc:skip_buttons", style="primary", emoji_key="next")],
+            [btn("Cancel", callback_data="admin:broadcast", style="danger", emoji_key="back")],
         ]
     )
-    if photo_id:
-        await message.answer_photo(photo=photo_id, caption=clean_text or None, reply_markup=parsed_kb)
-    else:
-        await message.answer(clean_text, reply_markup=parsed_kb, disable_web_page_preview=True)
-
     await message.answer(
-        f"{e('megaphone')} <b>Preview above.</b> Ready to send to all active users?",
-        reply_markup=confirm_kb,
+        _broadcast_buttons_prompt_text(),
+        reply_markup=kb,
+        disable_web_page_preview=True,
     )
 
 
-@admin_router.callback_query(F.data == "admin:bc:confirm")
-async def cb_admin_broadcast_send(
-    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+@admin_router.callback_query(F.data == "admin:bc:edit_buttons")
+async def cb_admin_bc_edit_buttons(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if not data.get("bc_draft"):
+        await callback.answer("Draft expired. Start a new broadcast.", show_alert=True)
+        return
+    await state.set_state(AdminStates.broadcast_buttons)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Keep / Skip Buttons ->", callback_data="admin:bc:skip_buttons", style="primary", emoji_key="next")],
+            [btn("Clear All Buttons", callback_data="admin:bc:clear_buttons", style="danger", emoji_key="error")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, _broadcast_buttons_prompt_text(), kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:bc:clear_buttons")
+async def cb_admin_bc_clear_buttons(
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
 ) -> None:
     data = await state.get_data()
-    if not data.get("bc_raw_text") and not data.get("bc_photo_id"):
-        await callback.answer("Nothing to broadcast.", show_alert=True)
+    draft = dict(data.get("bc_draft") or {})
+    if not draft:
+        await callback.answer("Draft expired.", show_alert=True)
+        return
+    draft["buttons_json"] = []
+    await state.update_data(bc_draft=draft)
+    await state.set_state(None)
+    await callback.answer("Buttons cleared.")
+    if callback.from_user:
+        await _send_broadcast_live_preview(bot, callback.from_user.id, db, draft)
+
+
+@admin_router.callback_query(F.data == "admin:bc:skip_buttons")
+async def cb_admin_bc_skip_buttons(
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {})
+    if not draft:
+        await callback.answer("Draft expired. Please start again.", show_alert=True)
+        return
+    await state.set_state(None)
+    await callback.answer("Generating live preview...")
+    if callback.from_user:
+        await _send_broadcast_live_preview(bot, callback.from_user.id, db, draft)
+
+
+@admin_router.message(AdminStates.broadcast_buttons)
+async def msg_admin_broadcast_buttons(
+    message: Message, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {})
+    if not draft:
+        await state.clear()
+        await message.answer("Broadcast draft expired. Open Broadcast Studio again.")
         return
 
-    photo_id = data.get("bc_photo_id")
-    clean_text, parsed_kb = _extract_broadcast_buttons(data.get("bc_raw_text", ""))
-    await state.clear()
-    await callback.answer("Broadcast started!")
+    rows, warnings = parse_broadcast_buttons(message)
+    if not rows:
+        warn_txt = "\n".join(warnings[:4]) if warnings else "No valid [ Label | Action | Color ] blocks found."
+        await message.answer(
+            f"{e('warning')} <b>Could not parse buttons:</b>\n"
+            f"<blockquote><code>{escape(warn_txt)}</code></blockquote>\n"
+            f"Try again or tap <b>Skip Buttons</b>.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Skip Buttons ->", callback_data="admin:bc:skip_buttons", style="primary", emoji_key="next")],
+                    [btn("Cancel", callback_data="admin:broadcast", style="danger", emoji_key="back")],
+                ]
+            ),
+        )
+        return
 
-    user_ids = await db.get_all_active_user_ids()
-    total = len(user_ids)
-    sent = blocked = failed = 0
+    draft["buttons_json"] = rows
+    await state.update_data(bc_draft=draft)
+    await state.set_state(None)
+    extra_note = ""
+    if warnings:
+        extra_note = f"{e('warning')} <i>Skipped lines:</i> <code>{escape('; '.join(warnings[:3]))}</code>"
+    if message.from_user:
+        await _send_broadcast_live_preview(bot, message.from_user.id, db, draft, extra_note=extra_note)
 
-    status_msg = callback.message
-    if status_msg:
+
+@admin_router.callback_query(F.data == "admin:bc:toggle_pin")
+async def cb_admin_bc_toggle_pin(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {})
+    if not draft:
+        await callback.answer("Draft expired.", show_alert=True)
+        return
+    draft["pin_message"] = not bool(draft.get("pin_message", False))
+    await state.update_data(bc_draft=draft)
+    target_count = await db.count_broadcast_audience(str(draft.get("audience_filter") or "all"))
+    ctrl_text, ctrl_kb = _build_broadcast_controls_card(draft, target_count)
+    if callback.message:
+        await _safe_edit(callback.message, ctrl_text, ctrl_kb)
+    await callback.answer(f"Pin in User Chat: {'ON' if draft['pin_message'] else 'OFF'}")
+
+
+@admin_router.callback_query(F.data == "admin:bc:save_tpl")
+async def cb_admin_bc_save_tpl_start(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if not data.get("bc_draft"):
+        await callback.answer("Draft expired.", show_alert=True)
+        return
+    await state.set_state(AdminStates.broadcast_template_title)
+    if callback.message:
         await _safe_edit(
-            status_msg,
-            f"{e('megaphone')} <b>Broadcasting...</b> 0 / {total}",
-            InlineKeyboardMarkup(inline_keyboard=[]),
+            callback.message,
+            f"{e('pending')} <b>Save Broadcast Template</b>\n\n"
+            f"<blockquote>Send a short title for this template (e.g. <code>Weekend Streak Promo</code>):</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="admin:bc:skip_buttons", style="danger", emoji_key="back")]]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.broadcast_template_title)
+async def msg_admin_bc_save_tpl_done(
+    message: Message, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    title = (message.text or "").strip()[:80]
+    if not title:
+        await message.answer("Please send a non-empty template title.")
+        return
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {})
+    if not draft:
+        await state.clear()
+        await message.answer("Draft expired.")
+        return
+
+    await db.create_broadcast_campaign(
+        title=title,
+        media_type=draft.get("media_type", "text"),
+        media_file_id=draft.get("media_file_id"),
+        html_content=draft.get("html_content", ""),
+        raw_text=draft.get("raw_text", ""),
+        entities_json=draft.get("entities_json") or [],
+        buttons_json=draft.get("buttons_json") or [],
+        audience_filter=draft.get("audience_filter", "all"),
+        pin_message=bool(draft.get("pin_message", False)),
+        is_template=True,
+        status="draft",
+        created_by=message.from_user.id if message.from_user else None,
+    )
+    await state.set_state(None)
+    if message.from_user:
+        await _send_broadcast_live_preview(
+            bot,
+            message.from_user.id,
+            db,
+            draft,
+            extra_note=f"{e('success')} Saved as template <b>{escape(title)}</b>!",
         )
 
-    for idx, uid in enumerate(user_ids, start=1):
-        try:
-            if photo_id:
-                await bot.send_photo(chat_id=uid, photo=photo_id, caption=clean_text or None, reply_markup=parsed_kb)
-            else:
-                await bot.send_message(chat_id=uid, text=clean_text, reply_markup=parsed_kb, disable_web_page_preview=True)
-            sent += 1
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(exc.retry_after)
-            try:
-                if photo_id:
-                    await bot.send_photo(chat_id=uid, photo=photo_id, caption=clean_text or None, reply_markup=parsed_kb)
-                else:
-                    await bot.send_message(chat_id=uid, text=clean_text, reply_markup=parsed_kb, disable_web_page_preview=True)
-                sent += 1
-            except Exception:
-                failed += 1
-        except TelegramForbiddenError:
-            blocked += 1
-        except Exception:
-            failed += 1
 
-        if idx % 25 == 0 and status_msg:
-            await _safe_edit(
-                status_msg,
-                f"{e('megaphone')} <b>Broadcasting...</b> {idx} / {total}\n"
-                f"<blockquote>{e('success')} Sent: <b>{sent}</b> | "
-                f"{e('banned')} Blocked: <b>{blocked}</b> | "
-                f"{e('error')} Failed: <b>{failed}</b></blockquote>",
-                InlineKeyboardMarkup(inline_keyboard=[]),
+@admin_router.callback_query(F.data == "admin:bc:send_now")
+async def cb_admin_bc_send_now(
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {})
+    if not draft or (draft.get("media_type", "text") == "text" and not draft.get("html_content")):
+        await callback.answer("Nothing to broadcast. Draft expired.", show_alert=True)
+        return
+
+    aud = str(draft.get("audience_filter") or "all")
+    total_targets = await db.count_broadcast_audience(aud)
+    if total_targets <= 0:
+        await callback.answer("No users match this audience segment.", show_alert=True)
+        return
+
+    campaign = await db.create_broadcast_campaign(
+        title=draft.get("title") or f"Broadcast ({AUDIENCE_LABELS.get(aud, aud)})",
+        media_type=draft.get("media_type", "text"),
+        media_file_id=draft.get("media_file_id"),
+        html_content=draft.get("html_content", ""),
+        raw_text=draft.get("raw_text", ""),
+        entities_json=draft.get("entities_json") or [],
+        buttons_json=draft.get("buttons_json") or [],
+        audience_filter=aud,
+        pin_message=bool(draft.get("pin_message", False)),
+        is_template=False,
+        status="running",
+        total_targets=total_targets,
+        created_by=callback.from_user.id if callback.from_user else None,
+    )
+    await state.clear()
+    await callback.answer(f"Broadcast #{campaign['id']} launched!")
+
+    mon_text, mon_kb = build_campaign_monitor_view(campaign)
+    monitor_chat_id = callback.message.chat.id if callback.message else None
+    monitor_msg_id = callback.message.message_id if callback.message else None
+    if callback.message:
+        await _safe_edit(callback.message, mon_text, mon_kb)
+
+    launch_broadcast_campaign(
+        bot,
+        db,
+        int(campaign["id"]),
+        monitor_chat_id=monitor_chat_id,
+        monitor_message_id=monitor_msg_id,
+    )
+
+
+@admin_router.callback_query(F.data == "admin:bc:schedule")
+async def cb_admin_bc_schedule_start(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if not data.get("bc_draft"):
+        await callback.answer("Draft expired.", show_alert=True)
+        return
+    await state.set_state(AdminStates.broadcast_schedule)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('clock')} <b>Schedule Broadcast</b>\n\n"
+            f"<blockquote>"
+            f"Current Server Time (UTC): <code>{now_utc}</code>\n\n"
+            f"Send when to launch this broadcast:\n"
+            f"• Relative: <code>+30m</code>, <code>+2h</code>, <code>+1d</code>\n"
+            f"• Exact UTC: <code>YYYY-MM-DD HH:MM</code>"
+            f"</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="admin:bc:skip_buttons", style="danger", emoji_key="back")]]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.broadcast_schedule)
+async def msg_admin_bc_schedule_done(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    dt = parse_schedule_input(message.text or "")
+    if not dt:
+        await message.answer(
+            f"{e('warning')} Invalid future time. Send <code>+30m</code>, <code>+2h</code>, or <code>YYYY-MM-DD HH:MM</code> (UTC).",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="admin:bc:skip_buttons", style="danger", emoji_key="back")]]
+            ),
+        )
+        return
+
+    data = await state.get_data()
+    draft = dict(data.get("bc_draft") or {})
+    if not draft:
+        await state.clear()
+        await message.answer("Draft expired.")
+        return
+
+    aud = str(draft.get("audience_filter") or "all")
+    total_targets = await db.count_broadcast_audience(aud)
+    campaign = await db.create_broadcast_campaign(
+        title=draft.get("title") or f"Scheduled ({AUDIENCE_LABELS.get(aud, aud)})",
+        media_type=draft.get("media_type", "text"),
+        media_file_id=draft.get("media_file_id"),
+        html_content=draft.get("html_content", ""),
+        raw_text=draft.get("raw_text", ""),
+        entities_json=draft.get("entities_json") or [],
+        buttons_json=draft.get("buttons_json") or [],
+        audience_filter=aud,
+        pin_message=bool(draft.get("pin_message", False)),
+        is_template=False,
+        status="scheduled",
+        scheduled_at=dt,
+        total_targets=total_targets,
+        created_by=message.from_user.id if message.from_user else None,
+    )
+    await state.clear()
+    mon_text, mon_kb = build_campaign_monitor_view(campaign)
+    await message.answer(mon_text, reply_markup=mon_kb, disable_web_page_preview=True)
+
+
+# ------------------------------------------------------------------
+# Saved Templates & Campaign History / Live Controls
+# ------------------------------------------------------------------
+@admin_router.callback_query(F.data == "admin:bc:templates")
+async def cb_admin_bc_templates(callback: CallbackQuery, db: Database) -> None:
+    templates = await db.list_broadcast_templates(limit=20)
+    rows = []
+    if not templates:
+        body = "No saved templates yet. Create a broadcast and tap <b>Save as Template</b>."
+    else:
+        lines = []
+        for tpl in templates:
+            tid = int(tpl["id"])
+            title = (tpl.get("title") or f"Template #{tid}")[:32]
+            aud_lbl = AUDIENCE_LABELS.get(str(tpl.get("audience_filter") or "all"), "All")
+            lines.append(f"• <b>#{tid}</b> {escape(title)} (<i>{escape(aud_lbl)}</i>)")
+            rows.append(
+                [
+                    btn(f"Load: {title[:22]}", callback_data=f"admin:bc:tpl:load:{tid}", style="success", emoji_key="rocket"),
+                    btn("Del", callback_data=f"admin:bc:tpl:del:{tid}", style="danger", emoji_key="error"),
+                ]
             )
-        await asyncio.sleep(0.05)
+        body = "\n".join(lines)
 
-    summary = (
-        f"{e('success')} <b>Broadcast Complete!</b>\n\n"
-        f"<blockquote>"
-        f"Total Targeted: <b>{total}</b>\n"
-        f"{e('success')} Sent: <b>{sent}</b>\n"
-        f"{e('banned')} Blocked: <b>{blocked}</b>\n"
-        f"{e('error')} Failed: <b>{failed}</b>"
-        f"</blockquote>"
+    rows.append([btn("Back to Broadcast Studio", callback_data="admin:broadcast", style="primary", emoji_key="back")])
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('pending')} <b>Saved Broadcast Templates ({len(templates)})</b>\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:tpl:load:"))
+async def cb_admin_bc_tpl_load(
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid template.", show_alert=True)
+        return
+    tpl = await db.get_broadcast_campaign(int(raw_id))
+    if not tpl:
+        await callback.answer("Template not found.", show_alert=True)
+        return
+    draft = {
+        "title": tpl.get("title"),
+        "media_type": tpl.get("media_type", "text"),
+        "media_file_id": tpl.get("media_file_id"),
+        "html_content": tpl.get("html_content", ""),
+        "raw_text": tpl.get("raw_text", ""),
+        "entities_json": tpl.get("entities_json") or [],
+        "buttons_json": tpl.get("buttons_json") or [],
+        "audience_filter": tpl.get("audience_filter", "all"),
+        "pin_message": bool(tpl.get("pin_message", False)),
+    }
+    await state.set_state(None)
+    await state.update_data(bc_draft=draft)
+    await callback.answer("Template loaded!")
+    if callback.from_user:
+        await _send_broadcast_live_preview(
+            bot,
+            callback.from_user.id,
+            db,
+            draft,
+            extra_note=f"{e('success')} Loaded template: <b>{escape(str(tpl.get('title') or ''))}</b>",
+        )
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:tpl:del:"))
+async def cb_admin_bc_tpl_del(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if raw_id.isdigit():
+        await db.delete_broadcast_template(int(raw_id))
+    await callback.answer("Template removed.")
+    await cb_admin_bc_templates(callback, db)
+
+
+@admin_router.callback_query(F.data == "admin:bc:history")
+async def cb_admin_bc_history(callback: CallbackQuery, db: Database) -> None:
+    campaigns = await db.list_recent_broadcast_campaigns(limit=10)
+    rows = []
+    if not campaigns:
+        body = "No broadcast campaigns sent yet."
+    else:
+        lines = []
+        for c in campaigns:
+            cid = int(c["id"])
+            st = str(c.get("status") or "draft").upper()
+            sent = int(c.get("sent_count") or 0)
+            tot = int(c.get("total_targets") or 0)
+            lines.append(f"• <b>#{cid}</b> [{st}] — <code>{sent}/{tot}</code> sent")
+            rows.append(
+                [
+                    btn(
+                        f"#{cid} ({st}) {sent}/{tot}",
+                        callback_data=f"admin:bc:monitor:{cid}",
+                        style="success" if st == "RUNNING" else "primary",
+                        emoji_key="megaphone",
+                    )
+                ]
+            )
+        body = "\n".join(lines)
+
+    rows.append([btn("Back to Broadcast Studio", callback_data="admin:broadcast", style="danger", emoji_key="back")])
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('chart')} <b>Recent &amp; Active Campaigns</b>\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:monitor:"))
+async def cb_admin_bc_monitor(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid campaign.", show_alert=True)
+        return
+    camp = await db.get_broadcast_campaign(int(raw_id))
+    if not camp:
+        await callback.answer("Campaign not found.", show_alert=True)
+        return
+    if callback.message:
+        text, kb = build_campaign_monitor_view(camp)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:pause:"))
+async def cb_admin_bc_pause(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid campaign.", show_alert=True)
+        return
+    camp = await db.set_broadcast_status(int(raw_id), "paused")
+    if camp and callback.message:
+        text, kb = build_campaign_monitor_view(camp)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer("Campaign paused.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:resume:"))
+async def cb_admin_bc_resume(callback: CallbackQuery, bot: Bot, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid campaign.", show_alert=True)
+        return
+    cid = int(raw_id)
+    camp = await db.set_broadcast_status(cid, "running")
+    if not camp:
+        await callback.answer("Campaign not found.", show_alert=True)
+        return
+    if callback.message:
+        text, kb = build_campaign_monitor_view(camp)
+        await _safe_edit(callback.message, text, kb)
+    launch_broadcast_campaign(
+        bot,
+        db,
+        cid,
+        monitor_chat_id=callback.message.chat.id if callback.message else None,
+        monitor_message_id=callback.message.message_id if callback.message else None,
     )
-    done_kb = InlineKeyboardMarkup(
-        inline_keyboard=[[btn("Back to Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back")]]
-    )
-    if status_msg:
-        await _safe_edit(status_msg, summary, done_kb)
+    await callback.answer(f"Campaign #{cid} resumed!")
+
+
+@admin_router.callback_query(F.data.startswith("admin:bc:stop:"))
+async def cb_admin_bc_stop(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid campaign.", show_alert=True)
+        return
+    camp = await db.set_broadcast_status(int(raw_id), "cancelled", completed=True)
+    if camp and callback.message:
+        text, kb = build_campaign_monitor_view(camp)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer("Campaign stopped.")
 
 
 # ==================================================================
@@ -7221,7 +7771,7 @@ async def _build_xrocket_hub(
         if mode == "auto_guarded"
         else "1-Tap Admin Approve"
     )
-    status_display = "ON 🟢" if enabled else "OFF 🔴"
+    status_display = f"{e('status_on')} ON" if enabled else f"{e('status_off')} OFF"
     banner_block = f"{extra_banner}\n\n" if extra_banner else ""
 
     text = (
@@ -7248,7 +7798,7 @@ async def _build_xrocket_hub(
                     f"xRocket: {'ON' if enabled else 'OFF'}",
                     callback_data="admin:xr:toggle_enabled",
                     style="success" if enabled else "danger",
-                    emoji_key="live" if enabled else "error",
+                    emoji_key="status_on" if enabled else "status_off",
                 ),
                 btn(
                     f"Mode: {'Auto' if mode == 'auto_guarded' else 'Manual'}",

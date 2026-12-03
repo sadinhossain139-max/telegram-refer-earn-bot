@@ -587,6 +587,40 @@ INSERT INTO settings (key, value) VALUES
     ('xrocket_require_organic', 'true')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase BC-1 Migration: Premium Emoji & Styled Multi-Button Broadcast Studio
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS broadcast_campaigns (
+    id              BIGSERIAL PRIMARY KEY,
+    title           TEXT,
+    media_type      TEXT DEFAULT 'text',
+    media_file_id   TEXT,
+    html_content    TEXT NOT NULL DEFAULT '',
+    raw_text        TEXT,
+    entities_json   JSONB DEFAULT '[]'::jsonb,
+    buttons_json    JSONB DEFAULT '[]'::jsonb,
+    audience_filter TEXT DEFAULT 'all',
+    pin_message     BOOLEAN DEFAULT FALSE,
+    is_template     BOOLEAN DEFAULT FALSE,
+    status          TEXT DEFAULT 'draft',
+    scheduled_at    TIMESTAMPTZ,
+    total_targets   INT DEFAULT 0,
+    sent_count      INT DEFAULT 0,
+    failed_count    INT DEFAULT 0,
+    blocked_count   INT DEFAULT 0,
+    last_user_id    BIGINT DEFAULT 0,
+    created_by      BIGINT,
+    created_at      TIMESTAMPTZ DEFAULT NOW(),
+    completed_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_broadcast_campaigns_status_sched
+    ON broadcast_campaigns (status, scheduled_at);
+
+CREATE INDEX IF NOT EXISTS idx_broadcast_campaigns_templates
+    ON broadcast_campaigns (is_template, created_at DESC)
+    WHERE is_template = TRUE;
+
 
 
 

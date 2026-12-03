@@ -16,6 +16,7 @@ from aiogram.types import MenuButtonWebApp, Update, WebAppInfo
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from broadcast_service import run_broadcast_scheduler
 from config import config
 from db import Database
 from handlers_admin import admin_router
@@ -105,6 +106,7 @@ order_bot, order_dp = build_order_bot_and_dispatcher(db, bot)
 dp["order_bot"] = order_bot
 monitor_task: Optional[asyncio.Task] = None
 streak_reminder_task: Optional[asyncio.Task] = None
+broadcast_scheduler_task: Optional[asyncio.Task] = None
 validated_secret: Optional[str] = _validated_webhook_secret(config.webhook_secret)
 order_webhook_secret: Optional[str] = _derive_order_webhook_secret(validated_secret)
 
@@ -165,7 +167,7 @@ async def _register_order_chat_menu_button() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global monitor_task, streak_reminder_task
+    global monitor_task, streak_reminder_task, broadcast_scheduler_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
@@ -223,10 +225,11 @@ async def lifespan(_app: FastAPI):
 
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
+    broadcast_scheduler_task = asyncio.create_task(run_broadcast_scheduler(bot, db))
     try:
         yield
     finally:
-        for bg_task in (monitor_task, streak_reminder_task):
+        for bg_task in (monitor_task, streak_reminder_task, broadcast_scheduler_task):
             if bg_task:
                 bg_task.cancel()
                 try:
@@ -235,6 +238,7 @@ async def lifespan(_app: FastAPI):
                     pass
         monitor_task = None
         streak_reminder_task = None
+        broadcast_scheduler_task = None
         # IMPORTANT: Do NOT call bot.delete_webhook() on shutdown.
         # On Render zero-downtime deploys, the old container shuts down AFTER the new
         # container starts, which would wipe the active webhook to "".
@@ -384,7 +388,7 @@ async def serve_verify_miniapp_root():
 
 
 async def run_polling() -> None:
-    global monitor_task, streak_reminder_task
+    global monitor_task, streak_reminder_task, broadcast_scheduler_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
@@ -393,6 +397,7 @@ async def run_polling() -> None:
     await _register_order_chat_menu_button()
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
+    broadcast_scheduler_task = asyncio.create_task(run_broadcast_scheduler(bot, db))
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         if order_bot is not None and order_dp is not None:
@@ -406,7 +411,7 @@ async def run_polling() -> None:
             logger.info("Starting bot in local polling mode...")
             await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
-        for bg_task in (monitor_task, streak_reminder_task):
+        for bg_task in (monitor_task, streak_reminder_task, broadcast_scheduler_task):
             if bg_task:
                 bg_task.cancel()
                 try:
@@ -415,6 +420,7 @@ async def run_polling() -> None:
                     pass
         monitor_task = None
         streak_reminder_task = None
+        broadcast_scheduler_task = None
         await bot.session.close()
         if order_bot is not None:
             await order_bot.session.close()

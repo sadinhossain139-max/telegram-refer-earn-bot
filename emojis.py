@@ -55,8 +55,22 @@ CUSTOM_EMOJIS: dict[str, dict[str, str]] = {
     "share":     {"text_id": "5301274104773494565", "btn_id": "5301274104773494565", "fallback": "🔂", "used_in": "Button"},
     "link":      {"text_id": "6158869165571577797", "btn_id": "6158869165571577797", "fallback": "🔗", "used_in": "Text / Button"},
     "lock":      {"text_id": "5197288647275071607", "btn_id": "5197288647275071607", "fallback": "🛡", "used_in": "Text / Channel"},
-    "user":      {"text_id": "5258011929993026890", "btn_id": "5258011929993026890", "fallback": "👤", "used_in": "Text / Channel"},
-    "users":     {"text_id": "4960891456869893259", "btn_id": "4960891456869893259", "fallback": "💠", "used_in": "Text / Button"},
+    "user":       {"text_id": "5258011929993026890", "btn_id": "5258011929993026890", "fallback": "👤", "used_in": "Text / Channel"},
+    "users":      {"text_id": "4960891456869893259", "btn_id": "4960891456869893259", "fallback": "💠", "used_in": "Text / Button"},
+
+    # Notifications, xRocket & Broadcast Studio (Bot API 9.4)
+    "bolt":       {"text_id": "5345905193005371012", "btn_id": "5345905193005371012", "fallback": "⚡", "used_in": "Text / Button"},
+    "check":      {"text_id": "5235641107500512518", "btn_id": "5235641107500512518", "fallback": "✅", "used_in": "Text / Button"},
+    "coin":       {"text_id": "5382164415019768638", "btn_id": "5382164415019768638", "fallback": "🪙", "used_in": "Text / Button"},
+    "spark":      {"text_id": "6122880586626375272", "btn_id": "6122880586626375272", "fallback": "✨", "used_in": "Text / Button"},
+    "pin":        {"text_id": "5280657037687016089", "btn_id": "5280657037687016089", "fallback": "📌", "used_in": "Text / Button"},
+    "pause":      {"text_id": "6035330890932950435", "btn_id": "6035330890932950435", "fallback": "⏸", "used_in": "Text / Button"},
+    "play":       {"text_id": "5850346984501680054", "btn_id": "5850346984501680054", "fallback": "▶️", "used_in": "Text / Button"},
+    "stop":       {"text_id": "5891184096192763888", "btn_id": "5891184096192763888", "fallback": "🛑", "used_in": "Text / Button"},
+    "template":   {"text_id": "5308022477648056652", "btn_id": "5308022477648056652", "fallback": "📋", "used_in": "Text / Button"},
+    "schedule":   {"text_id": "5787488119490088755", "btn_id": "5787488119490088755", "fallback": "⏰", "used_in": "Text / Button"},
+    "status_on":  {"text_id": "5375540600491756132", "btn_id": "5375540600491756132", "fallback": "🟢", "used_in": "Text / Button"},
+    "status_off": {"text_id": "5359637522005643687", "btn_id": "5359637522005643687", "fallback": "🔴", "used_in": "Text / Button"},
 }
 
 # Backward-compatible aliases for earlier phase keys
