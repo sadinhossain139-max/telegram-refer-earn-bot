@@ -319,7 +319,9 @@ class TikTokConnectStartRequest(BaseModel):
 # ------------------------------------------------------------------
 # Router Factory
 # ------------------------------------------------------------------
-def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
+def create_miniapp_router(
+    bot: Bot, db: Database, order_bot: Optional[Bot] = None
+) -> APIRouter:
     root_router = APIRouter()
     api_router = APIRouter(prefix="/api/app", tags=["miniapp"])
     _bot_username_cache: dict[str, str] = {}
@@ -1100,6 +1102,10 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             # 5. Auto-close Task Channel post if max_users reached
             if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
                 await close_task_channel_post(bot, db, result)
+                if result.get("client_order_id"):
+                    from order_service import handle_task_slot_filled_for_order
+
+                    await handle_task_slot_filled_for_order(db, order_bot, result)
                 await publish_global_event(
                     "task_updated",
                     {

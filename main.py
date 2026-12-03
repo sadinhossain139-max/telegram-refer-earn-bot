@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -21,6 +22,8 @@ from handlers_admin import admin_router
 from handlers_user import priority_router, user_router
 from miniapp_api import BannedUserError, create_miniapp_router
 from monitor import monitor_router, run_leave_monitor_worker
+from order_api import create_order_router
+from order_bot import order_router
 from streak_service import run_streak_reminder_scheduler
 from verify_web import create_verify_router
 
@@ -31,6 +34,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 ALLOWED_UPDATES = ["message", "callback_query", "chat_member"]
+ORDER_ALLOWED_UPDATES = ["message", "callback_query"]
 WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 MINIAPP_DIST_DIR = (Path(__file__).resolve().parent / "miniapp" / "dist").resolve()
 
@@ -45,6 +49,12 @@ def _validated_webhook_secret(secret: str) -> Optional[str]:
             "letters, digits, underscores (_), and hyphens (-)."
         )
     return secret
+
+
+def _derive_order_webhook_secret(secret: Optional[str]) -> Optional[str]:
+    if not secret:
+        return None
+    return hashlib.sha256(f"{secret}:order".encode("utf-8")).hexdigest()
 
 
 def build_bot_and_dispatcher(db: Database) -> tuple[Bot, Dispatcher]:
@@ -67,11 +77,36 @@ def build_bot_and_dispatcher(db: Database) -> tuple[Bot, Dispatcher]:
     return bot, dp
 
 
+def build_order_bot_and_dispatcher(
+    db: Database, main_bot: Bot
+) -> tuple[Optional[Bot], Optional[Dispatcher]]:
+    if not config.order_bot_token:
+        logger.warning(
+            "ORDER_BOT_TOKEN is not set; skipping @%s startup. Main Task Mine bot will run normally.",
+            config.order_bot_username,
+        )
+        return None, None
+
+    o_bot = Bot(
+        token=config.order_bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    o_storage = RedisStorage.from_url(config.redis_url) if config.redis_url else MemoryStorage()
+    o_dp = Dispatcher(storage=o_storage)
+    o_dp["db"] = db
+    o_dp["main_bot"] = main_bot
+    o_dp.include_router(order_router)
+    return o_bot, o_dp
+
+
 db = Database(database_url=config.database_url, redis_url=config.redis_url)
 bot, dp = build_bot_and_dispatcher(db)
+order_bot, order_dp = build_order_bot_and_dispatcher(db, bot)
+dp["order_bot"] = order_bot
 monitor_task: Optional[asyncio.Task] = None
 streak_reminder_task: Optional[asyncio.Task] = None
 validated_secret: Optional[str] = _validated_webhook_secret(config.webhook_secret)
+order_webhook_secret: Optional[str] = _derive_order_webhook_secret(validated_secret)
 
 
 def _check_mini_app_url() -> None:
@@ -109,6 +144,25 @@ async def _register_chat_menu_button() -> None:
         logger.warning("Failed to set chat menu button: %s", exc)
 
 
+async def _register_order_chat_menu_button() -> None:
+    """Register the bottom-left 'Order Marketplace' WebApp button on @TaskMineOrderBot."""
+    if order_bot is None:
+        return
+    order_url = config.resolved_order_miniapp_url
+    if not order_url.startswith("https://"):
+        return
+    try:
+        await order_bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="Order Marketplace",
+                web_app=WebAppInfo(url=order_url),
+            )
+        )
+        logger.info("Registered Order Bot chat menu button -> %s", order_url)
+    except Exception as exc:
+        logger.warning("Failed to set Order Bot chat menu button: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global monitor_task, streak_reminder_task
@@ -117,6 +171,7 @@ async def lifespan(_app: FastAPI):
     _check_mini_app_url()
     _check_adsgram_secret()
     await _register_chat_menu_button()
+    await _register_order_chat_menu_button()
 
     webhook_base = config.webhook_url.rstrip("/")
     if not webhook_base:
@@ -147,6 +202,25 @@ async def lifespan(_app: FastAPI):
         except Exception:
             logger.exception("CRITICAL: Failed to register Telegram webhook on startup!")
 
+        if order_bot is not None:
+            try:
+                order_webhook_target = f"{webhook_base}/webhook/order"
+                await order_bot.set_webhook(
+                    url=order_webhook_target,
+                    secret_token=order_webhook_secret,
+                    allowed_updates=ORDER_ALLOWED_UPDATES,
+                    drop_pending_updates=False,
+                )
+                o_info = await order_bot.get_webhook_info()
+                logger.info(
+                    "Order Bot webhook active -> url='%s' | pending_updates=%s | last_error='%s'",
+                    o_info.url,
+                    o_info.pending_update_count,
+                    o_info.last_error_message or "none",
+                )
+            except Exception:
+                logger.exception("Failed to register Order Bot webhook on startup!")
+
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
     try:
@@ -165,10 +239,14 @@ async def lifespan(_app: FastAPI):
         # On Render zero-downtime deploys, the old container shuts down AFTER the new
         # container starts, which would wipe the active webhook to "".
         await bot.session.close()
+        if order_bot is not None:
+            await order_bot.session.close()
         await db.close()
 
 
 app = FastAPI(title="Refer & Earn Telegram Bot", lifespan=lifespan)
+app.state.main_bot = bot
+app.state.order_bot = order_bot
 
 
 @app.exception_handler(BannedUserError)
@@ -177,7 +255,8 @@ async def banned_user_exception_handler(_request: Request, _exc: BannedUserError
 
 
 app.include_router(create_verify_router(bot, db))
-app.include_router(create_miniapp_router(bot, db))
+app.include_router(create_miniapp_router(bot, db, order_bot=order_bot))
+app.include_router(create_order_router(main_bot=bot, order_bot=order_bot, db=db))
 
 
 @app.get("/health")
@@ -202,6 +281,7 @@ async def health() -> dict[str, object]:
         "webhook_configured": webhook_configured,
         "webhook_pending_updates": pending_updates,
         "webhook_has_error": has_webhook_error,
+        "order_bot_enabled": order_bot is not None,
     }
 
 
@@ -219,6 +299,25 @@ async def telegram_webhook(
         await dp.feed_update(bot, update)
     except Exception:
         logger.exception("Unhandled error while processing Telegram webhook update")
+    return {"ok": True}
+
+
+@app.post("/webhook/order")
+async def order_telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+) -> dict[str, bool]:
+    if order_bot is None or order_dp is None:
+        raise HTTPException(status_code=503, detail="Order bot is not configured")
+    if order_webhook_secret and x_telegram_bot_api_secret_token != order_webhook_secret:
+        raise HTTPException(status_code=403, detail="Invalid order webhook secret")
+
+    try:
+        payload = await request.json()
+        update = Update.model_validate(payload, context={"bot": order_bot})
+        await order_dp.feed_update(order_bot, update)
+    except Exception:
+        logger.exception("Unhandled error while processing Order Bot webhook update")
     return {"ok": True}
 
 
@@ -267,6 +366,17 @@ async def serve_miniapp_spa(full_path: str):
     return _serve_spa_index()
 
 
+@app.get("/order", include_in_schema=False)
+@app.get("/order/", include_in_schema=False)
+async def serve_order_miniapp_root():
+    return _serve_spa_index()
+
+
+@app.get("/order/{full_path:path}", include_in_schema=False)
+async def serve_order_miniapp_spa(full_path: str):
+    return await serve_miniapp_spa(full_path)
+
+
 async def run_polling() -> None:
     global monitor_task, streak_reminder_task
     await db.connect()
@@ -274,12 +384,21 @@ async def run_polling() -> None:
     _check_mini_app_url()
     _check_adsgram_secret()
     await _register_chat_menu_button()
+    await _register_order_chat_menu_button()
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
     try:
         await bot.delete_webhook(drop_pending_updates=True)
-        logger.info("Starting bot in local polling mode...")
-        await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
+        if order_bot is not None and order_dp is not None:
+            await order_bot.delete_webhook(drop_pending_updates=True)
+            logger.info("Starting Main Bot + @%s concurrently in polling mode...", config.order_bot_username)
+            await asyncio.gather(
+                dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES),
+                order_dp.start_polling(order_bot, allowed_updates=ORDER_ALLOWED_UPDATES),
+            )
+        else:
+            logger.info("Starting bot in local polling mode...")
+            await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
         for bg_task in (monitor_task, streak_reminder_task):
             if bg_task:
@@ -291,6 +410,8 @@ async def run_polling() -> None:
         monitor_task = None
         streak_reminder_task = None
         await bot.session.close()
+        if order_bot is not None:
+            await order_bot.session.close()
         await db.close()
 
 

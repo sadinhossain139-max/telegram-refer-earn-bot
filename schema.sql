@@ -448,5 +448,108 @@ INSERT INTO settings (key, value) VALUES
     ('antifraud_default_allow_duplicates', 'false')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase O-1 Migration: Client Order Marketplace (@TaskMineOrderBot)
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS order_clients (
+    user_id         BIGINT PRIMARY KEY,
+    username        TEXT,
+    first_name      TEXT,
+    deposit_balance NUMERIC(14, 4) NOT NULL DEFAULT 0,
+    total_deposited NUMERIC(14, 4) NOT NULL DEFAULT 0,
+    total_spent     NUMERIC(14, 4) NOT NULL DEFAULT 0,
+    total_orders    INT NOT NULL DEFAULT 0,
+    is_banned       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS order_packages (
+    id                    SERIAL PRIMARY KEY,
+    slug                  TEXT UNIQUE NOT NULL,
+    platform              TEXT NOT NULL,
+    action_type           TEXT NOT NULL,
+    title                 TEXT NOT NULL,
+    description           TEXT DEFAULT '',
+    price_per_1k          NUMERIC(12, 4) NOT NULL,
+    default_worker_reward NUMERIC(12, 4) NOT NULL,
+    min_qty               INT NOT NULL DEFAULT 50,
+    max_qty               INT NOT NULL DEFAULT 50000,
+    presets_csv           TEXT NOT NULL DEFAULT '100,250,500,1000,2500,5000',
+    is_active             BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order            INT NOT NULL DEFAULT 0
+);
+
+INSERT INTO order_packages (
+    slug, platform, action_type, title, description,
+    price_per_1k, default_worker_reward, min_qty, max_qty, presets_csv, is_active, sort_order
+) VALUES
+    ('tg_channel_join', 'telegram', 'channel_join', 'Telegram Channel Join', 'Real Telegram users join your public channel with retention monitoring.', 15.0000, 0.0050, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 1),
+    ('tg_group_join', 'telegram', 'group_join', 'Telegram Group Join', 'Real Telegram users join your public group with retention monitoring.', 15.0000, 0.0050, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 2),
+    ('x_follow', 'x', 'x_follow', 'X (Twitter) Followers', 'Verified X accounts follow your profile.', 18.0000, 0.0060, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 3),
+    ('x_like_rt', 'x', 'x_engage_combo', 'X Post Like + Retweet', 'Verified X users like and retweet your target post.', 20.0000, 0.0070, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 4),
+    ('x_full_combo', 'x', 'x_engage_combo', 'X Follow + Like + RT + Comment', 'Full X engagement package: follow, like, retweet, and reply.', 28.0000, 0.0100, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 5),
+    ('tiktok_follow', 'tiktok', 'tiktok_follow', 'TikTok Followers', 'Verified TikTok users follow your creator profile.', 18.0000, 0.0060, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 6),
+    ('tiktok_like_comment', 'tiktok', 'tiktok_engage', 'TikTok Video Like + Comment', 'Verified TikTok users like and comment on your video.', 20.0000, 0.0070, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 7)
+ON CONFLICT (slug) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS client_orders (
+    id                     BIGSERIAL PRIMARY KEY,
+    order_code             TEXT UNIQUE NOT NULL,
+    client_user_id         BIGINT NOT NULL REFERENCES order_clients(user_id) ON DELETE CASCADE,
+    package_id             INT REFERENCES order_packages(id),
+    platform               TEXT NOT NULL,
+    action_type            TEXT NOT NULL,
+    task_title             TEXT NOT NULL,
+    target_url             TEXT NOT NULL,
+    target_chat_id         TEXT,
+    target_username        TEXT,
+    instructions           TEXT,
+    quantity               INT NOT NULL,
+    quality_tier           TEXT NOT NULL DEFAULT 'organic',
+    retention_hours        INT NOT NULL DEFAULT 24,
+    extra_options          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    base_price_usdt        NUMERIC(12, 4) NOT NULL,
+    addon_price_usdt       NUMERIC(12, 4) NOT NULL DEFAULT 0,
+    final_price_usdt       NUMERIC(12, 4) NOT NULL,
+    payment_method         TEXT,
+    payment_reference      TEXT,
+    paid_at                TIMESTAMPTZ,
+    status                 TEXT NOT NULL DEFAULT 'awaiting_payment',
+    admin_worker_reward    NUMERIC(12, 4),
+    admin_allow_duplicates BOOLEAN NOT NULL DEFAULT FALSE,
+    admin_retention_hours  INT,
+    admin_send_push        BOOLEAN NOT NULL DEFAULT FALSE,
+    admin_note             TEXT,
+    published_task_id      BIGINT,
+    reviewed_by            BIGINT,
+    reviewed_at            TIMESTAMPTZ,
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_client_orders_client_created ON client_orders (client_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_orders_status_created ON client_orders (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_client_orders_published_task ON client_orders (published_task_id);
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS client_order_id BIGINT;
+
+INSERT INTO settings (key, value) VALUES
+    ('order_portal_enabled', 'true'),
+    ('order_payment_bep20_address', ''),
+    ('order_payment_binance_uid', ''),
+    ('order_payment_note', 'Send exact USDT amount via BEP-20 (BSC) or Binance Pay UID, then paste your TxHash or Order ID.'),
+    ('order_organic_surcharge_pct', '25'),
+    ('order_tg_ret_48h_pct', '15'),
+    ('order_tg_ret_72h_pct', '30'),
+    ('order_tg_ret_168h_pct', '60'),
+    ('order_x_age_90d_pct', '20'),
+    ('order_x_age_180d_pct', '35'),
+    ('order_min_followers_50_pct', '20'),
+    ('order_min_followers_200_pct', '40'),
+    ('order_priority_push_fee_usdt', '2.00')
+ON CONFLICT (key) DO NOTHING;
+
+
 
 

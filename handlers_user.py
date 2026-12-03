@@ -1127,7 +1127,9 @@ async def cb_tasks_page(callback: CallbackQuery, db: Database, bot: Bot) -> None
 
 
 @user_router.callback_query(F.data.startswith("task_verify:"))
-async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> None:
+async def cb_task_verify(
+    callback: CallbackQuery, db: Database, bot: Bot, order_bot: Optional[Bot] = None
+) -> None:
     if not callback.from_user or not callback.message:
         return
 
@@ -1262,6 +1264,10 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
         # Auto-close Task Channel post if this completion filled the last slot
         if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
             await close_task_channel_post(bot, db, result)
+            if result.get("client_order_id"):
+                from order_service import handle_task_slot_filled_for_order
+
+                await handle_task_slot_filled_for_order(db, order_bot, result)
             try:
                 await publish_global_event(
                     "task_updated",

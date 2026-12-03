@@ -54,6 +54,20 @@ class Config:
         default_factory=lambda: os.getenv("ADSGRAM_WEBHOOK_SECRET", "").strip()
     )
 
+    # Client Order Marketplace Bot (@TaskMineOrderBot — Phase O-1)
+    order_bot_token: str = field(
+        default_factory=lambda: os.getenv("ORDER_BOT_TOKEN", "").strip()
+    )
+    order_bot_username: str = field(
+        default_factory=lambda: (
+            os.getenv("ORDER_BOT_USERNAME", "TaskMineOrderBot").strip().lstrip("@")
+            or "TaskMineOrderBot"
+        )
+    )
+    order_miniapp_url: str = field(
+        default_factory=lambda: os.getenv("ORDER_MINIAPP_URL", "").strip().rstrip("/")
+    )
+
     @property
     def use_webhook(self) -> bool:
         return bool(self.webhook_url)
@@ -62,6 +76,14 @@ class Config:
     def full_webhook_url(self) -> str:
         path = self.webhook_path if self.webhook_path.startswith("/") else f"/{self.webhook_path}"
         return f"{self.webhook_url}{path}"
+
+    @property
+    def resolved_order_miniapp_url(self) -> str:
+        if self.order_miniapp_url:
+            return self.order_miniapp_url
+        if self.webhook_url:
+            return f"{self.webhook_url.rstrip('/')}/order"
+        return ""
 
 
 config = Config()

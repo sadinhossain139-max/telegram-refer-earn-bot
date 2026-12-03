@@ -140,6 +140,12 @@ class AdminStates(StatesGroup):
     streak_edit_time_tz = State()
     # Phase AF-1: Per-Task Audience Confirmation step
     task_audience_confirm = State()
+    # Phase O-1: Client Order Marketplace FSM states
+    order_worker_reward = State()
+    order_hold_hours = State()
+    order_reject_reason = State()
+    order_pkg_edit_value = State()
+    order_setting_edit = State()
 
 
 # ------------------------------------------------------------------
@@ -217,6 +223,12 @@ def _cancel_kb(back_cb: str = "admin_cancel") -> InlineKeyboardMarkup:
 async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarkup]:
     stats = await db.get_admin_stats()
     pending_count = stats.get("pending_wd_count", 0)
+    try:
+        order_stats = await db.get_order_marketplace_stats()
+        pending_orders = int(order_stats.get("pending_review", 0))
+    except Exception:
+        pending_orders = 0
+
     text = (
         f"{e('admin')} <b>Admin Control Center</b>\n\n"
         f"<blockquote>"
@@ -226,6 +238,7 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
         f"{e('clock')} <b>Active Monitored Tasks:</b> <b>{stats.get('active_monitored_tasks', 0)}</b>\n"
         f"{e('withdraw')} <b>Pending Withdrawals:</b> <b>{pending_count}</b> "
         f"(<code>${Decimal(stats.get('pending_wd_usdt', 0)):.4f} USDT</code>)\n"
+        f"{e('rocket')} <b>Pending Client Orders:</b> <b>{pending_orders}</b>\n"
         f"{e('usdt')} <b>Total Paid USDT:</b> <code>${Decimal(stats.get('total_paid_usdt', 0)):.4f}</code>\n"
         f"{e('warning')} <b>Penalized Leaves:</b> <b>{stats.get('penalized_leaves', 0)}</b>"
         f"</blockquote>\n\n"
@@ -239,6 +252,14 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
                     callback_data="admin:wd:page:0",
                     style="success",
                     emoji_key="withdraw",
+                ),
+            ],
+            [
+                btn(
+                    f"Client Orders Hub ({pending_orders})",
+                    callback_data="admin:orders",
+                    style="success" if pending_orders > 0 else "primary",
+                    emoji_key="rocket",
                 ),
             ],
             [
@@ -6125,6 +6146,983 @@ async def cb_admin_af_user_action(callback: CallbackQuery, db: Database) -> None
         await callback.answer(f"User {uid} kept as duplicate.")
 
     await _render_flagged_accounts_page(callback.message, db, page=page)
+
+
+# ==================================================================
+# Phase O-1: Client Orders Hub & Confirm & Margin Edit
+# ==================================================================
+ORDER_ADDON_SETTINGS_META: dict[str, tuple[str, str, str]] = {
+    "order_organic_surcharge_pct": ("Organic Only Surcharge (%)", "pct", "e.g. <code>25</code>"),
+    "order_tg_ret_48h_pct": ("Telegram 48h Hold (%)", "pct", "e.g. <code>15</code>"),
+    "order_tg_ret_72h_pct": ("Telegram 72h Hold (%)", "pct", "e.g. <code>30</code>"),
+    "order_tg_ret_168h_pct": ("Telegram 7-Day Hold (%)", "pct", "e.g. <code>60</code>"),
+    "order_x_age_90d_pct": ("X 90+ Days Account Age (%)", "pct", "e.g. <code>20</code>"),
+    "order_x_age_180d_pct": ("X 180+ Days Account Age (%)", "pct", "e.g. <code>35</code>"),
+    "order_min_followers_50_pct": ("50+ Followers Filter (%)", "pct", "e.g. <code>20</code>"),
+    "order_min_followers_200_pct": ("200+ Followers Filter (%)", "pct", "e.g. <code>40</code>"),
+    "order_priority_push_fee_usdt": ("Priority Push Flat Fee (USDT)", "usdt", "e.g. <code>2.00</code>"),
+}
+
+ORDER_WALLET_SETTINGS_META: dict[str, tuple[str, str]] = {
+    "order_payment_bep20_address": (
+        "USDT BEP-20 Receiving Wallet",
+        "Send your <code>0x...</code> BEP-20 wallet address (or <code>clear</code> to empty).",
+    ),
+    "order_payment_binance_uid": (
+        "Binance Pay Receiving UID",
+        "Send your Binance Pay UID (or <code>clear</code> to empty).",
+    ),
+    "order_payment_note": (
+        "Client Payment Instructions Note",
+        "Send the short payment instruction shown to clients on checkout.",
+    ),
+}
+
+
+async def _build_orders_hub_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    stats = await db.get_order_marketplace_stats()
+    settings = await db.get_all_settings()
+    portal_on = settings.get("order_portal_enabled", "true").lower() == "true"
+
+    pending_n = int(stats.get("pending_review", 0))
+    live_n = int(stats.get("live", 0))
+    completed_n = int(stats.get("completed", 0))
+    awaiting_n = int(stats.get("awaiting_payment", 0))
+    revenue = Decimal(stats.get("total_revenue_usdt") or 0)
+
+    text = (
+        f"{e('rocket')} <b>Client Orders Hub (@{escape(config.order_bot_username)})</b>\n\n"
+        f"<blockquote>"
+        f"🔎 <b>Pending Review:</b> <code>{pending_n}</code>\n"
+        f"🟢 <b>Live Orders:</b> <code>{live_n}</code>\n"
+        f"✅ <b>Completed Orders:</b> <code>{completed_n}</code>\n"
+        f"⏳ <b>Awaiting Payment:</b> <code>{awaiting_n}</code>\n"
+        f"💰 <b>Total Client Revenue:</b> <code>${revenue:.2f} USDT</code>\n"
+        f"🌐 <b>Order Portal:</b> <code>{'ON' if portal_on else 'OFF'}</code>"
+        f"</blockquote>\n\n"
+        f"Manage incoming client orders, package 1K rates, surcharges, and receiving wallets:"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Pending Orders ({pending_n})",
+                    callback_data="admin:orders:list:pending:0",
+                    style="success" if pending_n > 0 else "primary",
+                    emoji_key="pending",
+                ),
+                btn(
+                    f"Live & Completed ({live_n + completed_n})",
+                    callback_data="admin:orders:list:live:0",
+                    style="primary",
+                    emoji_key="live",
+                ),
+            ],
+            [
+                btn(
+                    "Manage Packages & 1K Prices",
+                    callback_data="admin:orders:pkgs",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+            ],
+            [
+                btn(
+                    "Add-on Surcharges",
+                    callback_data="admin:orders:addons",
+                    style="primary",
+                    emoji_key="sparkles",
+                ),
+                btn(
+                    "Receiving Payment Wallets",
+                    callback_data="admin:orders:wallets",
+                    style="primary",
+                    emoji_key="wallet",
+                ),
+            ],
+            [
+                btn(
+                    f"Order Portal: {'ON' if portal_on else 'OFF'}",
+                    callback_data="admin:orders:toggle_portal",
+                    style="success" if portal_on else "danger",
+                    emoji_key="settings",
+                ),
+            ],
+            [
+                btn("Back to Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+def _build_order_confirm_view(order: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    from order_service import (
+        PLATFORM_LABELS,
+        format_order_status_badge,
+        format_payment_method_label,
+    )
+
+    order_id = int(order["id"])
+    order_code = escape(str(order.get("order_code") or f"ORD-{1000 + order_id}"))
+    status = str(order.get("status") or "pending_review").lower()
+    badge = format_order_status_badge(status)
+
+    client_uid = int(order["client_user_id"])
+    uname = (order.get("client_username") or "").strip().lstrip("@")
+    client_disp = f"@{escape(uname)}" if uname else escape(str(order.get("client_first_name") or f"User {client_uid}"))
+
+    plat_raw = str(order.get("platform") or "telegram").lower()
+    plat_label = PLATFORM_LABELS.get(plat_raw, plat_raw.title())
+    pkg_title = escape(str(order.get("package_title") or order.get("action_type") or "Service"))
+    title = escape(str(order.get("task_title") or ""))
+    target_url = escape(str(order.get("target_url") or ""))
+    qty = int(order.get("quantity") or 0)
+    quality = "Organic Only 🛡️" if str(order.get("quality_tier") or "organic").lower() == "organic" else "Standard 🌐"
+    client_ret = int(order.get("retention_hours") or 0)
+
+    extra = order.get("extra_options") or {}
+    filter_parts: list[str] = []
+    if int(extra.get("min_account_age_days") or 0) > 0:
+        filter_parts.append(f"{int(extra['min_account_age_days'])}d+ Age")
+    if int(extra.get("min_followers") or 0) > 0:
+        filter_parts.append(f"{int(extra['min_followers'])}+ Followers")
+    if extra.get("x_actions"):
+        filter_parts.append("Actions: " + ", ".join(str(a) for a in extra["x_actions"]))
+    filters_str = ", ".join(filter_parts) if filter_parts else "None"
+    priority_req = "Yes" if bool(extra.get("priority_push", False)) else "No"
+
+    # Payment block
+    method_label = format_payment_method_label(order.get("payment_method"))
+    final_price = Decimal(order.get("final_price_usdt") or 0)
+    ref_raw = str(order.get("payment_reference") or "").strip()
+    if ref_raw.lower().startswith("0x") and len(ref_raw) >= 20:
+        ref_html = f'<a href="https://bscscan.com/tx/{escape(ref_raw)}"><code>{escape(ref_raw[:24])}...</code></a>'
+    else:
+        ref_html = f"<code>{escape(ref_raw or 'N/A')}</code>"
+
+    # Admin publish settings & live profit calculator
+    worker_reward = Decimal(
+        order.get("admin_worker_reward") or order.get("package_default_reward") or Decimal("0.0050")
+    )
+    total_worker_cost = worker_reward * Decimal(qty)
+    net_profit = final_price - total_worker_cost
+    margin_pct = (net_profit / final_price * Decimal("100")) if final_price > 0 else Decimal("0")
+
+    allow_dup = bool(order.get("admin_allow_duplicates", False))
+    audience_str = "All Users 🌐" if allow_dup else "Organic Only 🛡️"
+    admin_ret = (
+        int(order["admin_retention_hours"])
+        if order.get("admin_retention_hours") is not None
+        else client_ret
+    )
+    send_push = bool(order.get("admin_send_push", False))
+
+    progress_block = ""
+    if status in ("live", "completed"):
+        done = int(order.get("completed_count") or 0)
+        max_slots = int(order.get("max_slots") or qty)
+        pct = int(min(100, (done * 100) / max_slots)) if max_slots > 0 else 0
+        progress_block = (
+            f"\n📊 <b>Live Fill Progress:</b> <code>{done:,} / {max_slots:,}</code> (<code>{pct}%</code>)"
+            f"\n🔗 <b>Published Task ID:</b> <code>#{order.get('published_task_id')}</code>"
+        )
+
+    text = (
+        f"{e('verified')} <b>Order {order_code} — {badge}</b>\n"
+        f"👤 <b>Client:</b> {client_disp} (<code>{client_uid}</code>)\n\n"
+        f"<b>🔒 Locked Client Order Specs:</b>\n"
+        f"<blockquote>"
+        f"🌐 <b>Service:</b> {escape(plat_label)} — {pkg_title}\n"
+        f"📌 <b>Title:</b> {title}\n"
+        f"🔗 <b>Target:</b> <code>{target_url}</code>\n"
+        f"🎯 <b>Quantity:</b> <code>{qty:,}</code> | <b>Quality:</b> {quality}\n"
+        f"⏱ <b>Client Hold:</b> <code>{client_ret}h</code> | <b>Priority Push:</b> <code>{priority_req}</code>\n"
+        f"🧪 <b>Extra Filters:</b> <code>{escape(filters_str)}</code>"
+        f"{progress_block}"
+        f"</blockquote>\n\n"
+        f"<b>💳 Payment Verification:</b>\n"
+        f"<blockquote>"
+        f"🏦 <b>Method:</b> {escape(method_label)}\n"
+        f"💰 <b>Amount Paid:</b> <code>${final_price:.4f} USDT</code>\n"
+        f"🧾 <b>TxHash / Ref:</b> {ref_html}"
+        f"</blockquote>\n\n"
+        f"<b>⚙️ Admin Publish Settings &amp; Profit Calculator:</b>\n"
+        f"<blockquote>"
+        f"💵 <b>Worker Reward:</b> <code>${worker_reward:.4f} / task</code> "
+        f"(Total Cost: <code>${total_worker_cost:.4f}</code>)\n"
+        f"📈 <b>Estimated Net Profit:</b> <b><code>${net_profit:.4f} USDT ({margin_pct:.1f}% Margin)</code></b>\n"
+        f"🛡 <b>Audience Mode:</b> <code>{audience_str}</code>\n"
+        f"⏳ <b>Hold / Retention:</b> <code>{admin_ret}h</code>\n"
+        f"📣 <b>Send Private Push Alert:</b> <code>{'ON' if send_push else 'OFF'}</code>"
+        f"</blockquote>"
+    )
+
+    rows = []
+    if status == "pending_review":
+        rows.append([
+            btn(
+                "Edit Worker Reward / Margin",
+                callback_data=f"admin:order:edit_reward:{order_id}",
+                style="primary",
+                emoji_key="usdt",
+            ),
+            btn(
+                f"Audience: {'All' if allow_dup else 'Organic'}",
+                callback_data=f"admin:order:toggle_audience:{order_id}",
+                style="primary",
+                emoji_key="shield",
+            ),
+        ])
+        rows.append([
+            btn(
+                f"Edit Hold ({admin_ret}h)",
+                callback_data=f"admin:order:edit_hold:{order_id}",
+                style="primary",
+                emoji_key="clock",
+            ),
+            btn(
+                f"Push Alert: {'ON' if send_push else 'OFF'}",
+                callback_data=f"admin:order:toggle_push:{order_id}",
+                style="success" if send_push else "danger",
+                emoji_key="bell",
+            ),
+        ])
+        rows.append([
+            btn(
+                "Confirm & Publish Live",
+                callback_data=f"admin:order:publish:{order_id}",
+                style="success",
+                emoji_key="done",
+            ),
+            btn(
+                "Reject Order",
+                callback_data=f"admin:order:reject:{order_id}",
+                style="danger",
+                emoji_key="error",
+            ),
+        ])
+    elif status == "live" and order.get("published_task_id"):
+        rows.append([
+            btn(
+                f"View Live Task #{order['published_task_id']}",
+                callback_data=f"admin:task:view:{order['published_task_id']}",
+                style="primary",
+                emoji_key="tasks",
+            )
+        ])
+
+    rows.append([
+        btn("Back to Orders Hub", callback_data="admin:orders", style="danger", emoji_key="back"),
+    ])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:orders")
+async def cb_admin_orders_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_orders_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:orders:toggle_portal")
+async def cb_admin_orders_toggle_portal(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("order_portal_enabled", "true")).lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting("order_portal_enabled", new_val)
+    if callback.message:
+        text, kb = await _build_orders_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Order Portal is now {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:orders:list:"))
+async def cb_admin_orders_list(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    bucket = parts[3] if len(parts) > 3 else "pending"
+    page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+    per_page = 8
+
+    statuses = ["pending_review"] if bucket == "pending" else ["live", "completed"]
+    orders = await db.list_client_orders_by_status(statuses, limit=per_page + 1, offset=page * per_page)
+    has_next = len(orders) > per_page
+    orders = orders[:per_page]
+
+    heading = "Pending Review Orders" if bucket == "pending" else "Live & Completed Orders"
+    lines = [f"{e('tasks')} <b>{heading} (Page {page + 1})</b>\n"]
+    rows = []
+
+    if not orders:
+        lines.append("<blockquote>No orders found in this section.</blockquote>")
+    else:
+        for o in orders:
+            oid = int(o["id"])
+            code = o.get("order_code") or f"ORD-{1000 + oid}"
+            paid = Decimal(o.get("final_price_usdt") or 0)
+            qty = int(o.get("quantity") or 0)
+            done = int(o.get("completed_count") or 0)
+            if bucket == "pending":
+                label = f"{code} • ${paid:.2f} • {qty:,} slots"
+            else:
+                icon = "✅" if o.get("status") == "completed" else "🟢"
+                label = f"{icon} {code} • {done:,}/{qty:,} • ${paid:.2f}"
+            rows.append([
+                btn(
+                    label,
+                    callback_data=f"admin:order:view:{oid}",
+                    style="success" if bucket == "pending" else "primary",
+                )
+            ])
+
+    nav = []
+    if page > 0:
+        nav.append(btn("Prev", callback_data=f"admin:orders:list:{bucket}:{page - 1}", style="primary", emoji_key="prev"))
+    if has_next:
+        nav.append(btn("Next", callback_data=f"admin:orders:list:{bucket}:{page + 1}", style="primary", emoji_key="next"))
+    if nav:
+        rows.append(nav)
+    rows.append([btn("Back to Orders Hub", callback_data="admin:orders", style="danger", emoji_key="back")])
+
+    await _safe_edit(callback.message, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:order:view:"))
+async def cb_admin_order_view(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if not callback.message:
+        return
+    raw_id = callback.data.split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid order ID.", show_alert=True)
+        return
+    order = await db.get_client_order(int(raw_id))
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    text, kb = _build_order_confirm_view(order)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:edit_reward:"))
+async def cb_admin_order_edit_reward(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    order = await db.get_client_order(order_id)
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+
+    qty = int(order.get("quantity") or 0)
+    paid = Decimal(order.get("final_price_usdt") or 0)
+    cur_rw = Decimal(order.get("admin_worker_reward") or Decimal("0.0050"))
+
+    text = (
+        f"{e('usdt')} <b>Edit Worker Reward — {escape(str(order['order_code']))}</b>\n\n"
+        f"<blockquote>"
+        f"💰 <b>Client Paid:</b> <code>${paid:.4f} USDT</code>\n"
+        f"🎯 <b>Locked Quantity:</b> <code>{qty:,}</code>\n"
+        f"💵 <b>Current Reward:</b> <code>${cur_rw:.4f} / task</code>"
+        f"</blockquote>\n\n"
+        f"Choose a preset worker reward or enter a custom USDT amount:"
+    )
+    presets = ["0.0030", "0.0050", "0.0070", "0.0100", "0.0150"]
+    preset_btns = [
+        btn(f"${p}", callback_data=f"admin:order:set_reward:{order_id}:{p}", style="primary")
+        for p in presets
+    ]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            preset_btns[:3],
+            preset_btns[3:],
+            [btn("Enter Custom $ Reward", callback_data=f"admin:order:custom_reward:{order_id}", style="success", emoji_key="edit")],
+            [btn("Back to Order", callback_data=f"admin:order:view:{order_id}", style="danger", emoji_key="back")],
+        ]
+    )
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:set_reward:"))
+async def cb_admin_order_set_reward(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    order_id = int(parts[3])
+    val = Decimal(parts[4])
+    order = await db.update_client_order_admin_settings(order_id, admin_worker_reward=val)
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    text, kb = _build_order_confirm_view(order)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Worker reward set to ${val:.4f}")
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:custom_reward:"))
+async def cb_admin_order_custom_reward(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    await state.set_state(AdminStates.order_worker_reward)
+    await state.update_data(edit_order_id=order_id)
+    await _safe_edit(
+        callback.message,
+        f"{e('usdt')} <b>Custom Worker Reward (USDT)</b>\n\n"
+        f"Send the worker payout per completion (e.g. <code>0.0065</code>):",
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Cancel", callback_data=f"admin:order:view:{order_id}", style="danger", emoji_key="back")]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_worker_reward)
+async def msg_admin_order_worker_reward(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    order_id = int(data.get("edit_order_id", 0))
+    raw = (message.text or "").strip().replace("$", "")
+    try:
+        val = Decimal(raw)
+        if val <= 0 or val > Decimal("10"):
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer("⚠️ Enter a valid positive USDT amount (e.g. <code>0.0050</code>).")
+        return
+
+    await state.clear()
+    order = await db.update_client_order_admin_settings(order_id, admin_worker_reward=val)
+    if not order:
+        await message.answer("Order not found.")
+        return
+    text, kb = _build_order_confirm_view(order)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:toggle_audience:"))
+async def cb_admin_order_toggle_audience(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    order = await db.get_client_order(order_id)
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    new_allow = not bool(order.get("admin_allow_duplicates", False))
+    updated = await db.update_client_order_admin_settings(order_id, admin_allow_duplicates=new_allow)
+    if updated:
+        text, kb = _build_order_confirm_view(updated)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Audience set to {'All Users' if new_allow else 'Organic Only'}")
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:edit_hold:"))
+async def cb_admin_order_edit_hold(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    order = await db.get_client_order(order_id)
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    text = (
+        f"{e('clock')} <b>Edit Hold / Retention Hours — {escape(str(order['order_code']))}</b>\n\n"
+        f"Select retention hours before worker reward is permanently safe:"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("0h (Instant)", callback_data=f"admin:order:set_hold:{order_id}:0", style="primary"),
+                btn("24h", callback_data=f"admin:order:set_hold:{order_id}:24", style="primary"),
+                btn("48h", callback_data=f"admin:order:set_hold:{order_id}:48", style="primary"),
+            ],
+            [
+                btn("72h", callback_data=f"admin:order:set_hold:{order_id}:72", style="primary"),
+                btn("168h (7d)", callback_data=f"admin:order:set_hold:{order_id}:168", style="primary"),
+                btn("Custom Hours", callback_data=f"admin:order:custom_hold:{order_id}", style="success"),
+            ],
+            [btn("Back to Order", callback_data=f"admin:order:view:{order_id}", style="danger", emoji_key="back")],
+        ]
+    )
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:set_hold:"))
+async def cb_admin_order_set_hold(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    order_id = int(parts[3])
+    hours = int(parts[4])
+    updated = await db.update_client_order_admin_settings(order_id, admin_retention_hours=hours)
+    if updated:
+        text, kb = _build_order_confirm_view(updated)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Hold set to {hours}h")
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:custom_hold:"))
+async def cb_admin_order_custom_hold(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    await state.set_state(AdminStates.order_hold_hours)
+    await state.update_data(edit_order_id=order_id)
+    await _safe_edit(
+        callback.message,
+        f"{e('clock')} <b>Custom Hold Hours</b>\n\nEnter integer hours (0 to 720):",
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Cancel", callback_data=f"admin:order:view:{order_id}", style="danger", emoji_key="back")]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_hold_hours)
+async def msg_admin_order_hold_hours(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    order_id = int(data.get("edit_order_id", 0))
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) > 720:
+        await message.answer("⚠️ Enter a valid integer between 0 and 720.")
+        return
+    await state.clear()
+    updated = await db.update_client_order_admin_settings(order_id, admin_retention_hours=int(raw))
+    if not updated:
+        await message.answer("Order not found.")
+        return
+    text, kb = _build_order_confirm_view(updated)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:toggle_push:"))
+async def cb_admin_order_toggle_push(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    order = await db.get_client_order(order_id)
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    new_push = not bool(order.get("admin_send_push", False))
+    updated = await db.update_client_order_admin_settings(order_id, admin_send_push=new_push)
+    if updated:
+        text, kb = _build_order_confirm_view(updated)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Private Push Alert: {'ON' if new_push else 'OFF'}")
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:publish:"))
+async def cb_admin_order_publish(
+    callback: CallbackQuery,
+    db: Database,
+    bot: Bot,
+    order_bot: Optional[Bot] = None,
+) -> None:
+    if not callback.message or not callback.from_user:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    from order_service import OrderServiceError, publish_approved_order
+
+    try:
+        res = await publish_approved_order(
+            db=db,
+            main_bot=bot,
+            order_bot=order_bot,
+            order_id=order_id,
+            admin_id=callback.from_user.id,
+        )
+    except OrderServiceError as exc:
+        await callback.answer(exc.message, show_alert=True)
+        return
+    except Exception as exc:
+        logger.exception("Failed to publish client order #%s: %s", order_id, exc)
+        await callback.answer("Unexpected error while publishing order.", show_alert=True)
+        return
+
+    updated_order = res["order"]
+    task = res["task"]
+    text, kb = _build_order_confirm_view(updated_order)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer(
+        f"Published live as Task #{task['id']}! Client notified.",
+        show_alert=True,
+    )
+
+
+@admin_router.callback_query(F.data.startswith("admin:order:reject:"))
+async def cb_admin_order_reject_prompt(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    if not callback.message:
+        return
+    order_id = int(callback.data.split(":")[-1])
+    order = await db.get_client_order(order_id)
+    if not order:
+        await callback.answer("Order not found.", show_alert=True)
+        return
+    await state.set_state(AdminStates.order_reject_reason)
+    await state.update_data(reject_order_id=order_id)
+    await _safe_edit(
+        callback.message,
+        f"{e('error')} <b>Reject Order {escape(str(order['order_code']))}</b>\n\n"
+        f"Send the rejection reason (this will be DM'd to the client via @{escape(config.order_bot_username)}):",
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Cancel", callback_data=f"admin:order:view:{order_id}", style="danger", emoji_key="back")]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_reject_reason)
+async def msg_admin_order_reject_reason(
+    message: Message,
+    db: Database,
+    state: FSMContext,
+    order_bot: Optional[Bot] = None,
+) -> None:
+    if not message.from_user:
+        return
+    data = await state.get_data()
+    order_id = int(data.get("reject_order_id", 0))
+    reason = (message.text or "").strip() or "Payment could not be verified."
+    await state.clear()
+
+    rejected = await db.reject_client_order(order_id, message.from_user.id, reason)
+    if not rejected:
+        await message.answer("⚠️ Order not found or already processed.")
+        return
+
+    from order_service import notify_client_order_rejected
+
+    await notify_client_order_rejected(order_bot, rejected, reason)
+    text, kb = _build_order_confirm_view(rejected)
+    await message.answer(
+        f"{e('error')} <b>Order rejected and client notified.</b>\n\n{text}",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+# ------------------------------------------------------------------
+# Manage Packages & 1K Prices
+# ------------------------------------------------------------------
+async def _build_order_packages_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    packages = await db.list_order_packages(active_only=False)
+    lines = [
+        f"{e('chart')} <b>Order Packages &amp; 1K Prices</b>\n",
+        "Tap any package below to edit 1K rate, default worker reward, min/max qty, or status:",
+    ]
+    rows = []
+    for p in packages:
+        pid = int(p["id"])
+        active = bool(p.get("is_active", True))
+        rate = Decimal(p.get("price_per_1k") or 0)
+        icon = "🟢" if active else "🔴"
+        rows.append([
+            btn(
+                f"{icon} {p['title']} — ${rate:.2f}/1K",
+                callback_data=f"admin:orders:pkg:{pid}",
+                style="primary" if active else "danger",
+            )
+        ])
+    rows.append([btn("Back to Orders Hub", callback_data="admin:orders", style="danger", emoji_key="back")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _build_single_package_view(pkg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    pid = int(pkg["id"])
+    active = bool(pkg.get("is_active", True))
+    rate = Decimal(pkg.get("price_per_1k") or 0)
+    rw = Decimal(pkg.get("default_worker_reward") or 0)
+    min_q = int(pkg.get("min_qty") or 50)
+    max_q = int(pkg.get("max_qty") or 50000)
+
+    text = (
+        f"{e('chart')} <b>Package: {escape(str(pkg['title']))}</b>\n\n"
+        f"<blockquote>"
+        f"🏷 <b>Slug:</b> <code>{escape(str(pkg['slug']))}</code>\n"
+        f"🌐 <b>Platform:</b> <code>{escape(str(pkg['platform']))}</code> | <b>Action:</b> <code>{escape(str(pkg['action_type']))}</code>\n"
+        f"💰 <b>Price per 1K:</b> <code>${rate:.4f} USDT</code>\n"
+        f"💵 <b>Default Worker Reward:</b> <code>${rw:.4f} USDT</code>\n"
+        f"📦 <b>Min / Max Qty:</b> <code>{min_q:,}</code> – <code>{max_q:,}</code>\n"
+        f"⚡ <b>Status:</b> <code>{'ACTIVE' if active else 'DISABLED'}</code>"
+        f"</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Edit Price / 1K", callback_data=f"admin:orders:pkgedit:{pid}:price_per_1k", style="primary", emoji_key="usdt"),
+                btn("Edit Default Reward", callback_data=f"admin:orders:pkgedit:{pid}:default_worker_reward", style="primary", emoji_key="edit"),
+            ],
+            [
+                btn("Edit Min Qty", callback_data=f"admin:orders:pkgedit:{pid}:min_qty", style="primary"),
+                btn("Edit Max Qty", callback_data=f"admin:orders:pkgedit:{pid}:max_qty", style="primary"),
+            ],
+            [
+                btn(
+                    f"Status: {'ON' if active else 'OFF'}",
+                    callback_data=f"admin:orders:pkgtoggle:{pid}",
+                    style="success" if active else "danger",
+                ),
+            ],
+            [btn("Back to Packages", callback_data="admin:orders:pkgs", style="danger", emoji_key="back")],
+        ]
+    )
+    return text, kb
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:orders:pkgs")
+async def cb_admin_order_pkgs(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_order_packages_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:orders:pkg:"))
+async def cb_admin_order_pkg_detail(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    if not callback.message:
+        return
+    pid = int(callback.data.split(":")[-1])
+    pkg = await db.get_order_package(pid)
+    if not pkg:
+        await callback.answer("Package not found.", show_alert=True)
+        return
+    text, kb = _build_single_package_view(pkg)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:orders:pkgtoggle:"))
+async def cb_admin_order_pkg_toggle(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    pid = int(callback.data.split(":")[-1])
+    new_state = await db.toggle_order_package(pid)
+    pkg = await db.get_order_package(pid)
+    if pkg:
+        text, kb = _build_single_package_view(pkg)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Package is now {'ACTIVE' if new_state else 'DISABLED'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:orders:pkgedit:"))
+async def cb_admin_order_pkg_edit(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    pid = int(parts[3])
+    field = parts[4]
+    await state.set_state(AdminStates.order_pkg_edit_value)
+    await state.update_data(pkg_id=pid, pkg_field=field)
+
+    prompts = {
+        "price_per_1k": "Enter new <b>Price per 1,000</b> in USDT (e.g. <code>18.50</code>):",
+        "default_worker_reward": "Enter new <b>Default Worker Reward</b> in USDT (e.g. <code>0.0060</code>):",
+        "min_qty": "Enter new <b>Minimum Quantity</b> integer (e.g. <code>50</code>):",
+        "max_qty": "Enter new <b>Maximum Quantity</b> integer (e.g. <code>50000</code>):",
+    }
+    await _safe_edit(
+        callback.message,
+        f"{e('edit')} <b>Edit Package Field</b>\n\n{prompts.get(field, 'Enter new value:')}",
+        InlineKeyboardMarkup(
+            inline_keyboard=[[btn("Cancel", callback_data=f"admin:orders:pkg:{pid}", style="danger", emoji_key="back")]]
+        ),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_pkg_edit_value)
+async def msg_admin_order_pkg_edit(message: Message, db: Database, state: FSMContext) -> None:
+    data = await state.get_data()
+    pid = int(data.get("pkg_id", 0))
+    field = str(data.get("pkg_field", ""))
+    raw = (message.text or "").strip().replace("$", "")
+
+    kwargs: dict[str, Any] = {}
+    try:
+        if field in ("price_per_1k", "default_worker_reward"):
+            val = Decimal(raw)
+            if val <= 0:
+                raise ValueError()
+            kwargs[field] = val
+        elif field in ("min_qty", "max_qty"):
+            val_int = int(raw)
+            if val_int < 1:
+                raise ValueError()
+            kwargs[field] = val_int
+        else:
+            await state.clear()
+            await message.answer("Unknown package field.")
+            return
+    except (InvalidOperation, ValueError):
+        await message.answer("⚠️ Invalid value. Please send a valid positive number.")
+        return
+
+    await state.clear()
+    pkg = await db.update_order_package(pid, **kwargs)
+    if not pkg:
+        await message.answer("Package not found.")
+        return
+    text, kb = _build_single_package_view(pkg)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# ------------------------------------------------------------------
+# Add-on Surcharges & Receiving Payment Wallets
+# ------------------------------------------------------------------
+async def _build_order_addons_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    lines = [f"{e('sparkles')} <b>Order Add-on Surcharges &amp; Fees</b>\n", "<blockquote>"]
+    rows = []
+    for key, (label, kind, _hint) in ORDER_ADDON_SETTINGS_META.items():
+        val = settings.get(key, "0")
+        disp = f"${val} USDT" if kind == "usdt" else f"+{val}%"
+        lines.append(f"• <b>{escape(label)}:</b> <code>{escape(disp)}</code>")
+        rows.append([
+            btn(f"{label}: {disp}", callback_data=f"admin:orders:setedit:{key}:addons", style="primary")
+        ])
+    lines.append("</blockquote>")
+    rows.append([btn("Back to Orders Hub", callback_data="admin:orders", style="danger", emoji_key="back")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _build_order_wallets_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    bep20 = settings.get("order_payment_bep20_address", "") or "Not set"
+    uid = settings.get("order_payment_binance_uid", "") or "Not set"
+    note = settings.get("order_payment_note", "") or "Not set"
+
+    text = (
+        f"{e('wallet')} <b>Receiving Payment Wallets (Client Checkout)</b>\n\n"
+        f"<blockquote>"
+        f"🌐 <b>USDT BEP-20 Wallet:</b>\n<code>{escape(bep20)}</code>\n\n"
+        f"🟡 <b>Binance Pay UID:</b> <code>{escape(uid)}</code>\n\n"
+        f"📝 <b>Checkout Note:</b>\n{escape(note)}"
+        f"</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Edit BEP-20 Wallet", callback_data="admin:orders:setedit:order_payment_bep20_address:wallets", style="primary", emoji_key="wallet")],
+            [btn("Edit Binance Pay UID", callback_data="admin:orders:setedit:order_payment_binance_uid:wallets", style="primary", emoji_key="usdt")],
+            [btn("Edit Payment Note", callback_data="admin:orders:setedit:order_payment_note:wallets", style="primary", emoji_key="edit")],
+            [btn("Back to Orders Hub", callback_data="admin:orders", style="danger", emoji_key="back")],
+        ]
+    )
+    return text, kb
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:orders:addons")
+async def cb_admin_order_addons(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_order_addons_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:orders:wallets")
+async def cb_admin_order_wallets(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_order_wallets_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:orders:setedit:"))
+async def cb_admin_order_setting_edit(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    key = parts[3]
+    back_section = parts[4] if len(parts) > 4 else "addons"
+
+    await state.set_state(AdminStates.order_setting_edit)
+    await state.update_data(order_set_key=key, order_set_back=back_section)
+
+    if key in ORDER_ADDON_SETTINGS_META:
+        label, _kind, hint = ORDER_ADDON_SETTINGS_META[key]
+        prompt = f"{e('edit')} <b>Edit {escape(label)}</b>\n\nSend a numeric value ({hint}):"
+    elif key in ORDER_WALLET_SETTINGS_META:
+        label, hint = ORDER_WALLET_SETTINGS_META[key]
+        prompt = f"{e('edit')} <b>Edit {escape(label)}</b>\n\n{hint}"
+    else:
+        await callback.answer("Unknown setting.", show_alert=True)
+        return
+
+    back_cb = "admin:orders:wallets" if back_section == "wallets" else "admin:orders:addons"
+    await _safe_edit(
+        callback.message,
+        prompt,
+        InlineKeyboardMarkup(
+            inline_keyboard=[[btn("Cancel", callback_data=back_cb, style="danger", emoji_key="back")]]
+        ),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_setting_edit)
+async def msg_admin_order_setting_edit(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    key = str(data.get("order_set_key", ""))
+    back_section = str(data.get("order_set_back", "addons"))
+    raw = (message.text or "").strip()
+
+    if key in ORDER_ADDON_SETTINGS_META:
+        cleaned = raw.replace("%", "").replace("$", "").strip()
+        try:
+            val = Decimal(cleaned)
+            if val < 0:
+                raise ValueError()
+        except (InvalidOperation, ValueError):
+            await message.answer("⚠️ Please send a valid non-negative number.")
+            return
+        await db.set_setting(key, f"{val:g}" if ORDER_ADDON_SETTINGS_META[key][1] == "pct" else f"{val:.2f}")
+    elif key in ORDER_WALLET_SETTINGS_META:
+        new_val = "" if raw.lower() == "clear" else raw
+        await db.set_setting(key, new_val)
+    else:
+        await state.clear()
+        await message.answer("Unknown setting.")
+        return
+
+    await state.clear()
+    if back_section == "wallets":
+        text, kb = await _build_order_wallets_view(db)
+    else:
+        text, kb = await _build_order_addons_view(db)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
 
 
 

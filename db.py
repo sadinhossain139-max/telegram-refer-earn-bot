@@ -95,6 +95,19 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "antifraud_vpn_check_enabled": "true",
     "antifraud_payout_history_lock": "true",
     "antifraud_default_allow_duplicates": "false",
+    "order_portal_enabled": "true",
+    "order_payment_bep20_address": "",
+    "order_payment_binance_uid": "",
+    "order_payment_note": "Send exact USDT amount via BEP-20 (BSC) or Binance Pay UID, then paste your TxHash or Order ID.",
+    "order_organic_surcharge_pct": "25",
+    "order_tg_ret_48h_pct": "15",
+    "order_tg_ret_72h_pct": "30",
+    "order_tg_ret_168h_pct": "60",
+    "order_x_age_90d_pct": "20",
+    "order_x_age_180d_pct": "35",
+    "order_min_followers_50_pct": "20",
+    "order_min_followers_200_pct": "40",
+    "order_priority_push_fee_usdt": "2.00",
 }
 
 
@@ -142,6 +155,7 @@ class Database:
         await self.run_phase_g1_migration()
         await self.run_phase_n1_migration()
         await self.run_phase_af1_migration()
+        await self.run_phase_o1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -535,6 +549,124 @@ class Database:
             logger.info("Phase AF-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase AF-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_o1_migration(self) -> None:
+        """Safely apply Phase O-1 Client Order Marketplace schema, starter packages, and settings."""
+        assert self.pool is not None
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS order_clients (
+                user_id         BIGINT PRIMARY KEY,
+                username        TEXT,
+                first_name      TEXT,
+                deposit_balance NUMERIC(14, 4) NOT NULL DEFAULT 0,
+                total_deposited NUMERIC(14, 4) NOT NULL DEFAULT 0,
+                total_spent     NUMERIC(14, 4) NOT NULL DEFAULT 0,
+                total_orders    INT NOT NULL DEFAULT 0,
+                is_banned       BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            "ALTER TABLE order_clients ADD COLUMN IF NOT EXISTS deposit_balance NUMERIC(14, 4) NOT NULL DEFAULT 0",
+            "ALTER TABLE order_clients ADD COLUMN IF NOT EXISTS total_deposited NUMERIC(14, 4) NOT NULL DEFAULT 0",
+            """
+            CREATE TABLE IF NOT EXISTS order_packages (
+                id                    SERIAL PRIMARY KEY,
+                slug                  TEXT UNIQUE NOT NULL,
+                platform              TEXT NOT NULL,
+                action_type           TEXT NOT NULL,
+                title                 TEXT NOT NULL,
+                description           TEXT DEFAULT '',
+                price_per_1k          NUMERIC(12, 4) NOT NULL,
+                default_worker_reward NUMERIC(12, 4) NOT NULL,
+                min_qty               INT NOT NULL DEFAULT 50,
+                max_qty               INT NOT NULL DEFAULT 50000,
+                presets_csv           TEXT NOT NULL DEFAULT '100,250,500,1000,2500,5000',
+                is_active             BOOLEAN NOT NULL DEFAULT TRUE,
+                sort_order            INT NOT NULL DEFAULT 0
+            )
+            """,
+            """
+            INSERT INTO order_packages (
+                slug, platform, action_type, title, description,
+                price_per_1k, default_worker_reward, min_qty, max_qty, presets_csv, is_active, sort_order
+            ) VALUES
+                ('tg_channel_join', 'telegram', 'channel_join', 'Telegram Channel Join', 'Real Telegram users join your public channel with retention monitoring.', 15.0000, 0.0050, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 1),
+                ('tg_group_join', 'telegram', 'group_join', 'Telegram Group Join', 'Real Telegram users join your public group with retention monitoring.', 15.0000, 0.0050, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 2),
+                ('x_follow', 'x', 'x_follow', 'X (Twitter) Followers', 'Verified X accounts follow your profile.', 18.0000, 0.0060, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 3),
+                ('x_like_rt', 'x', 'x_engage_combo', 'X Post Like + Retweet', 'Verified X users like and retweet your target post.', 20.0000, 0.0070, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 4),
+                ('x_full_combo', 'x', 'x_engage_combo', 'X Follow + Like + RT + Comment', 'Full X engagement package: follow, like, retweet, and reply.', 28.0000, 0.0100, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 5),
+                ('tiktok_follow', 'tiktok', 'tiktok_follow', 'TikTok Followers', 'Verified TikTok users follow your creator profile.', 18.0000, 0.0060, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 6),
+                ('tiktok_like_comment', 'tiktok', 'tiktok_engage', 'TikTok Video Like + Comment', 'Verified TikTok users like and comment on your video.', 20.0000, 0.0070, 50, 50000, '100,250,500,1000,2500,5000', TRUE, 7)
+            ON CONFLICT (slug) DO NOTHING
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS client_orders (
+                id                     BIGSERIAL PRIMARY KEY,
+                order_code             TEXT UNIQUE NOT NULL,
+                client_user_id         BIGINT NOT NULL REFERENCES order_clients(user_id) ON DELETE CASCADE,
+                package_id             INT REFERENCES order_packages(id),
+                platform               TEXT NOT NULL,
+                action_type            TEXT NOT NULL,
+                task_title             TEXT NOT NULL,
+                target_url             TEXT NOT NULL,
+                target_chat_id         TEXT,
+                target_username        TEXT,
+                instructions           TEXT,
+                quantity               INT NOT NULL,
+                quality_tier           TEXT NOT NULL DEFAULT 'organic',
+                retention_hours        INT NOT NULL DEFAULT 24,
+                extra_options          JSONB NOT NULL DEFAULT '{}'::jsonb,
+                base_price_usdt        NUMERIC(12, 4) NOT NULL,
+                addon_price_usdt       NUMERIC(12, 4) NOT NULL DEFAULT 0,
+                final_price_usdt       NUMERIC(12, 4) NOT NULL,
+                payment_method         TEXT,
+                payment_reference      TEXT,
+                paid_at                TIMESTAMPTZ,
+                status                 TEXT NOT NULL DEFAULT 'awaiting_payment',
+                admin_worker_reward    NUMERIC(12, 4),
+                admin_allow_duplicates BOOLEAN NOT NULL DEFAULT FALSE,
+                admin_retention_hours  INT,
+                admin_send_push        BOOLEAN NOT NULL DEFAULT FALSE,
+                admin_note             TEXT,
+                published_task_id      BIGINT,
+                reviewed_by            BIGINT,
+                reviewed_at            TIMESTAMPTZ,
+                created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_client_orders_client_created ON client_orders (client_user_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_client_orders_status_created ON client_orders (status, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_client_orders_published_task ON client_orders (published_task_id)",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS client_order_id BIGINT",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('order_portal_enabled', 'true'),
+                ('order_payment_bep20_address', ''),
+                ('order_payment_binance_uid', ''),
+                ('order_payment_note', 'Send exact USDT amount via BEP-20 (BSC) or Binance Pay UID, then paste your TxHash or Order ID.'),
+                ('order_organic_surcharge_pct', '25'),
+                ('order_tg_ret_48h_pct', '15'),
+                ('order_tg_ret_72h_pct', '30'),
+                ('order_tg_ret_168h_pct', '60'),
+                ('order_x_age_90d_pct', '20'),
+                ('order_x_age_180d_pct', '35'),
+                ('order_min_followers_50_pct', '20'),
+                ('order_min_followers_200_pct', '40'),
+                ('order_priority_push_fee_usdt', '2.00')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase O-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase O-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -964,7 +1096,7 @@ class Database:
                 task = await conn.fetchrow(
                     """
                     SELECT id, chat_id, title, reward, stay_hours, max_users, current_users,
-                           channel_message_id,
+                           channel_message_id, client_order_id,
                            COALESCE(platform, 'telegram') AS platform,
                            COALESCE(task_type, 'tg_join') AS task_type,
                            target_x_handle,
@@ -1043,6 +1175,7 @@ class Database:
                     "max_users": int(task["max_users"]),
                     "current_users": int(new_current),
                     "channel_message_id": task["channel_message_id"],
+                    "client_order_id": task["client_order_id"],
                     "expires_at": ut_row["expires_at"],
                     "new_balance": Decimal(new_balance),
                 }
@@ -1508,6 +1641,7 @@ class Database:
         min_likes: int = 0,
         min_videos: int = 0,
         allow_duplicates: Optional[bool] = None,
+        client_order_id: Optional[int] = None,
     ) -> dict[str, Any]:
         assert self.pool is not None
         if allow_duplicates is None:
@@ -1521,12 +1655,12 @@ class Database:
                 platform, task_type, target_x_handle, target_tweet_id,
                 min_followers, min_account_age_days,
                 target_tt_handle, target_tt_sec_uid, target_tt_video_id,
-                min_likes, min_videos, allow_duplicates
+                min_likes, min_videos, allow_duplicates, client_order_id
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, TRUE,
                 $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17, $18
+                $13, $14, $15, $16, $17, $18, $19
             )
             RETURNING *
             """,
@@ -1548,6 +1682,7 @@ class Database:
             int(min_likes),
             int(min_videos),
             bool(allow_duplicates),
+            int(client_order_id) if client_order_id is not None else None,
         )
         return dict(row)
 
@@ -3174,6 +3309,472 @@ class Database:
             bool(banned),
         )
         return res.endswith("1")
+
+    # ------------------------------------------------------------------
+    # Phase O-1: Client Order Marketplace (@TaskMineOrderBot)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_order_row(row: Any) -> dict[str, Any]:
+        data = dict(row)
+        raw_extra = data.get("extra_options")
+        if isinstance(raw_extra, str):
+            try:
+                data["extra_options"] = json.loads(raw_extra)
+            except Exception:
+                data["extra_options"] = {}
+        elif raw_extra is None:
+            data["extra_options"] = {}
+        return data
+
+    async def upsert_order_client(
+        self,
+        user_id: int,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO order_clients (user_id, username, first_name)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO UPDATE
+            SET username = COALESCE(EXCLUDED.username, order_clients.username),
+                first_name = COALESCE(EXCLUDED.first_name, order_clients.first_name),
+                updated_at = NOW()
+            RETURNING *
+            """,
+            int(user_id),
+            (username or "").strip().lstrip("@") or None,
+            (first_name or "").strip() or None,
+        )
+        return dict(row)
+
+    async def get_order_client(self, user_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM order_clients WHERE user_id = $1",
+            int(user_id),
+        )
+        return dict(row) if row else None
+
+    async def list_order_packages(self, active_only: bool = False) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        if active_only:
+            rows = await self.pool.fetch(
+                "SELECT * FROM order_packages WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC"
+            )
+        else:
+            rows = await self.pool.fetch(
+                "SELECT * FROM order_packages ORDER BY sort_order ASC, id ASC"
+            )
+        return [dict(r) for r in rows]
+
+    async def get_order_package(self, package_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM order_packages WHERE id = $1",
+            int(package_id),
+        )
+        return dict(row) if row else None
+
+    async def toggle_order_package(self, package_id: int) -> Optional[bool]:
+        assert self.pool is not None
+        return await self.pool.fetchval(
+            "UPDATE order_packages SET is_active = NOT is_active WHERE id = $1 RETURNING is_active",
+            int(package_id),
+        )
+
+    async def update_order_package(
+        self,
+        package_id: int,
+        price_per_1k: Optional[Decimal] = None,
+        default_worker_reward: Optional[Decimal] = None,
+        min_qty: Optional[int] = None,
+        max_qty: Optional[int] = None,
+        is_active: Optional[bool] = None,
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        sets: list[str] = []
+        args: list[Any] = []
+        idx = 1
+        if price_per_1k is not None:
+            sets.append(f"price_per_1k = ${idx}")
+            args.append(Decimal(price_per_1k))
+            idx += 1
+        if default_worker_reward is not None:
+            sets.append(f"default_worker_reward = ${idx}")
+            args.append(Decimal(default_worker_reward))
+            idx += 1
+        if min_qty is not None:
+            sets.append(f"min_qty = ${idx}")
+            args.append(int(min_qty))
+            idx += 1
+        if max_qty is not None:
+            sets.append(f"max_qty = ${idx}")
+            args.append(int(max_qty))
+            idx += 1
+        if is_active is not None:
+            sets.append(f"is_active = ${idx}")
+            args.append(bool(is_active))
+            idx += 1
+        if not sets:
+            return await self.get_order_package(package_id)
+        args.append(int(package_id))
+        row = await self.pool.fetchrow(
+            f"UPDATE order_packages SET {', '.join(sets)} WHERE id = ${idx} RETURNING *",
+            *args,
+        )
+        return dict(row) if row else None
+
+    async def create_client_order(
+        self,
+        client_user_id: int,
+        package_id: int,
+        platform: str,
+        action_type: str,
+        task_title: str,
+        target_url: str,
+        quantity: int,
+        quality_tier: str,
+        retention_hours: int,
+        extra_options: dict[str, Any],
+        base_price_usdt: Decimal,
+        addon_price_usdt: Decimal,
+        final_price_usdt: Decimal,
+        default_worker_reward: Decimal,
+        target_chat_id: Optional[str] = None,
+        target_username: Optional[str] = None,
+        instructions: Optional[str] = None,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        admin_allow_duplicates = quality_tier != "organic"
+        admin_send_push = bool((extra_options or {}).get("priority_push", False))
+        admin_retention_hours = int(retention_hours) if platform == "telegram" else 0
+        temp_code = f"ORD-TMP-{int(time.time() * 1000)}-{int(client_user_id)}"
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO client_orders (
+                        order_code, client_user_id, package_id, platform, action_type,
+                        task_title, target_url, target_chat_id, target_username, instructions,
+                        quantity, quality_tier, retention_hours, extra_options,
+                        base_price_usdt, addon_price_usdt, final_price_usdt,
+                        status, admin_worker_reward, admin_allow_duplicates,
+                        admin_retention_hours, admin_send_push
+                    )
+                    VALUES (
+                        $1, $2, $3, $4, $5,
+                        $6, $7, $8, $9, $10,
+                        $11, $12, $13, $14::jsonb,
+                        $15, $16, $17,
+                        'awaiting_payment', $18, $19,
+                        $20, $21
+                    )
+                    RETURNING *
+                    """,
+                    temp_code,
+                    int(client_user_id),
+                    int(package_id),
+                    platform,
+                    action_type,
+                    task_title,
+                    target_url,
+                    target_chat_id,
+                    target_username,
+                    instructions,
+                    int(quantity),
+                    quality_tier,
+                    int(retention_hours),
+                    json.dumps(extra_options or {}),
+                    Decimal(base_price_usdt),
+                    Decimal(addon_price_usdt),
+                    Decimal(final_price_usdt),
+                    Decimal(default_worker_reward),
+                    bool(admin_allow_duplicates),
+                    int(admin_retention_hours),
+                    bool(admin_send_push),
+                )
+                order_id = int(row["id"])
+                order_code = f"ORD-{1000 + order_id}"
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE client_orders
+                    SET order_code = $2, updated_at = NOW()
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    order_id,
+                    order_code,
+                )
+                return self._normalize_order_row(updated)
+
+    async def get_client_order(self, order_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT co.*,
+                   oc.username AS client_username,
+                   oc.first_name AS client_first_name,
+                   op.title AS package_title,
+                   op.slug AS package_slug,
+                   op.default_worker_reward AS package_default_reward,
+                   COALESCE(t.current_users, 0) AS completed_count,
+                   COALESCE(t.max_users, co.quantity) AS max_slots,
+                   t.is_active AS task_is_active
+            FROM client_orders co
+            LEFT JOIN order_clients oc ON oc.user_id = co.client_user_id
+            LEFT JOIN order_packages op ON op.id = co.package_id
+            LEFT JOIN tasks t ON t.id = co.published_task_id
+            WHERE co.id = $1
+            """,
+            int(order_id),
+        )
+        return self._normalize_order_row(row) if row else None
+
+    async def submit_client_order_payment(
+        self,
+        order_id: int,
+        client_user_id: int,
+        payment_method: str,
+        payment_reference: str,
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE client_orders
+            SET payment_method = $3,
+                payment_reference = $4,
+                paid_at = NOW(),
+                status = 'pending_review',
+                updated_at = NOW()
+            WHERE id = $1
+              AND client_user_id = $2
+              AND status = 'awaiting_payment'
+            RETURNING *
+            """,
+            int(order_id),
+            int(client_user_id),
+            payment_method,
+            payment_reference,
+        )
+        if not row:
+            return None
+        return await self.get_client_order(int(order_id))
+
+    async def update_client_order_admin_settings(
+        self,
+        order_id: int,
+        admin_worker_reward: Optional[Decimal] = None,
+        admin_allow_duplicates: Optional[bool] = None,
+        admin_retention_hours: Optional[int] = None,
+        admin_send_push: Optional[bool] = None,
+        admin_note: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        sets: list[str] = ["updated_at = NOW()"]
+        args: list[Any] = []
+        idx = 1
+        if admin_worker_reward is not None:
+            sets.append(f"admin_worker_reward = ${idx}")
+            args.append(Decimal(admin_worker_reward))
+            idx += 1
+        if admin_allow_duplicates is not None:
+            sets.append(f"admin_allow_duplicates = ${idx}")
+            args.append(bool(admin_allow_duplicates))
+            idx += 1
+        if admin_retention_hours is not None:
+            sets.append(f"admin_retention_hours = ${idx}")
+            args.append(int(admin_retention_hours))
+            idx += 1
+        if admin_send_push is not None:
+            sets.append(f"admin_send_push = ${idx}")
+            args.append(bool(admin_send_push))
+            idx += 1
+        if admin_note is not None:
+            sets.append(f"admin_note = ${idx}")
+            args.append(admin_note)
+            idx += 1
+        args.append(int(order_id))
+        res = await self.pool.execute(
+            f"UPDATE client_orders SET {', '.join(sets)} WHERE id = ${idx}",
+            *args,
+        )
+        if not res.endswith("1"):
+            return None
+        return await self.get_client_order(int(order_id))
+
+    async def list_client_orders_by_client(
+        self, client_user_id: int, limit: int = 25
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT co.*,
+                   op.title AS package_title,
+                   COALESCE(t.current_users, 0) AS completed_count,
+                   COALESCE(t.max_users, co.quantity) AS max_slots,
+                   t.is_active AS task_is_active
+            FROM client_orders co
+            LEFT JOIN order_packages op ON op.id = co.package_id
+            LEFT JOIN tasks t ON t.id = co.published_task_id
+            WHERE co.client_user_id = $1
+            ORDER BY co.created_at DESC
+            LIMIT $2
+            """,
+            int(client_user_id),
+            int(limit),
+        )
+        return [self._normalize_order_row(r) for r in rows]
+
+    async def count_client_orders_by_client(self, client_user_id: int) -> int:
+        assert self.pool is not None
+        val = await self.pool.fetchval(
+            "SELECT COUNT(*)::INT FROM client_orders WHERE client_user_id = $1",
+            int(client_user_id),
+        )
+        return int(val or 0)
+
+    async def list_client_orders_by_status(
+        self, statuses: list[str], limit: int = 20, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT co.*,
+                   oc.username AS client_username,
+                   oc.first_name AS client_first_name,
+                   op.title AS package_title,
+                   COALESCE(t.current_users, 0) AS completed_count,
+                   COALESCE(t.max_users, co.quantity) AS max_slots
+            FROM client_orders co
+            LEFT JOIN order_clients oc ON oc.user_id = co.client_user_id
+            LEFT JOIN order_packages op ON op.id = co.package_id
+            LEFT JOIN tasks t ON t.id = co.published_task_id
+            WHERE co.status = ANY($1::TEXT[])
+            ORDER BY co.created_at DESC
+            LIMIT $2 OFFSET $3
+            """,
+            statuses,
+            int(limit),
+            int(offset),
+        )
+        return [self._normalize_order_row(r) for r in rows]
+
+    async def get_order_marketplace_stats(self) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE status = 'awaiting_payment')::INT AS awaiting_payment,
+                COUNT(*) FILTER (WHERE status = 'pending_review')::INT AS pending_review,
+                COUNT(*) FILTER (WHERE status = 'live')::INT AS live,
+                COUNT(*) FILTER (WHERE status = 'completed')::INT AS completed,
+                COUNT(*) FILTER (WHERE status = 'rejected')::INT AS rejected,
+                COALESCE(SUM(final_price_usdt) FILTER (WHERE status IN ('live', 'completed')), 0) AS total_revenue_usdt
+            FROM client_orders
+            """
+        )
+        if not row:
+            return {
+                "awaiting_payment": 0,
+                "pending_review": 0,
+                "live": 0,
+                "completed": 0,
+                "rejected": 0,
+                "total_revenue_usdt": Decimal("0"),
+            }
+        return {
+            "awaiting_payment": int(row["awaiting_payment"] or 0),
+            "pending_review": int(row["pending_review"] or 0),
+            "live": int(row["live"] or 0),
+            "completed": int(row["completed"] or 0),
+            "rejected": int(row["rejected"] or 0),
+            "total_revenue_usdt": Decimal(row["total_revenue_usdt"] or 0),
+        }
+
+    async def mark_client_order_live(
+        self, order_id: int, published_task_id: int, admin_id: int
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    UPDATE client_orders
+                    SET status = 'live',
+                        published_task_id = $2,
+                        reviewed_by = $3,
+                        reviewed_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1
+                      AND status = 'pending_review'
+                      AND published_task_id IS NULL
+                    RETURNING *
+                    """,
+                    int(order_id),
+                    int(published_task_id),
+                    int(admin_id),
+                )
+                if not row:
+                    return None
+                await conn.execute(
+                    """
+                    UPDATE order_clients
+                    SET total_spent = total_spent + $2,
+                        total_orders = total_orders + 1,
+                        updated_at = NOW()
+                    WHERE user_id = $1
+                    """,
+                    int(row["client_user_id"]),
+                    Decimal(row["final_price_usdt"]),
+                )
+        return await self.get_client_order(int(order_id))
+
+    async def reject_client_order(
+        self, order_id: int, admin_id: int, reason: str
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE client_orders
+            SET status = 'rejected',
+                admin_note = $3,
+                reviewed_by = $2,
+                reviewed_at = NOW(),
+                updated_at = NOW()
+            WHERE id = $1
+              AND status IN ('pending_review', 'awaiting_payment')
+            RETURNING *
+            """,
+            int(order_id),
+            int(admin_id),
+            reason,
+        )
+        if not row:
+            return None
+        return await self.get_client_order(int(order_id))
+
+    async def mark_client_order_completed_by_task(
+        self, task_id: int
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE client_orders
+            SET status = 'completed',
+                updated_at = NOW()
+            WHERE published_task_id = $1
+              AND status = 'live'
+            RETURNING id
+            """,
+            int(task_id),
+        )
+        if not row:
+            return None
+        return await self.get_client_order(int(row["id"]))
+
 
 
 
