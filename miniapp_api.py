@@ -12,10 +12,20 @@ from urllib.parse import parse_qsl
 
 from aiogram import Bot
 from aiogram.enums import ChatMemberStatus
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from antifraud_service import (
+    CONFLICT_IDENTITY_ERROR,
+    DEVICE_COOKIE_MAX_AGE,
+    DEVICE_COOKIE_NAME,
+    check_and_lock_identity,
+    check_task_antifraud_eligibility,
+    evaluate_user_session,
+    resolve_or_issue_device_id,
+    verify_device_id,
+)
 from channels import close_task_channel_post, mask_display_name, parse_chat_id, resolve_channel_url
 from config import config
 from db import Database
@@ -445,11 +455,34 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
             raise BannedUserError()
         return user
 
+    def _set_device_cookie(response: Response, request: Request, device_id: str) -> None:
+        forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        is_https = (request.url.scheme == "https") or (forwarded_proto == "https")
+        response.set_cookie(
+            key=DEVICE_COOKIE_NAME,
+            value=device_id,
+            max_age=DEVICE_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+
+    def _resolve_request_device_id(request: Request, user: dict[str, Any]) -> Optional[str]:
+        valid_cookie = verify_device_id(request.cookies.get(DEVICE_COOKIE_NAME))
+        if valid_cookie:
+            return valid_cookie
+        valid_header = verify_device_id(request.headers.get("x-device-id"))
+        if valid_header:
+            return valid_header
+        primary = user.get("primary_device_id")
+        return str(primary).strip() if primary else None
+
     # --------------------------------------------------------------
     # POST /api/app/auth
     # --------------------------------------------------------------
     @api_router.post("/auth")
-    async def api_auth(body: AuthRequest, request: Request) -> dict[str, Any]:
+    async def api_auth(body: AuthRequest, request: Request, response: Response) -> dict[str, Any]:
         validated = validate_telegram_init_data(body.initData.strip(), config.bot_token)
         user_id: int = validated["user_id"]
         tg_u: dict[str, Any] = validated["user"]
@@ -478,10 +511,31 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         if user["is_banned"]:
             raise BannedUserError()
 
+        client_ip = extract_client_ip(request)
+        cookie_did = request.cookies.get(DEVICE_COOKIE_NAME)
+        header_did = request.headers.get("x-device-id")
+        hardware_hash = request.headers.get("x-hardware-hash")
+        user_agent = request.headers.get("user-agent")
+
+        # Multi-Layer Anti-Fraud: resolve/issue persistent signed device_id & evaluate session
+        device_id, _needs_cookie = await resolve_or_issue_device_id(db, cookie_did, header_did)
+        _set_device_cookie(response, request, device_id)
+        try:
+            await evaluate_user_session(
+                db=db,
+                user_id=user_id,
+                device_id=device_id,
+                hardware_hash=hardware_hash,
+                ip_address=client_ip,
+                user_agent=user_agent,
+            )
+            user = await db.get_user(user_id) or user
+        except Exception as exc:
+            logger.debug("evaluate_user_session failed on auth for %s: %s", user_id, exc)
+
         # Automatic IP verification (duplicate IP blocks referral credit ONLY, never tasks)
         ip_verify_enabled = (await db.get_setting("ip_verify_enabled", "true")).lower() == "true"
         if ip_verify_enabled and not user.get("ip_verified"):
-            client_ip = extract_client_ip(request)
             is_duplicate = await db.is_ip_duplicate_for_user(user_id, client_ip)
             await db.mark_ip_verified(user_id, client_ip, is_duplicate)
             if is_duplicate:
@@ -515,6 +569,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
 
         return {
             "token": token,
+            "device_id": device_id,
             "user": _serialize_user(user),
             "settings": public_settings,
             "force_join_status": force_join_status,
@@ -527,9 +582,32 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
     # --------------------------------------------------------------
     @api_router.get("/bootstrap")
     async def api_bootstrap(
+        request: Request,
+        response: Response,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
+
+        client_ip = extract_client_ip(request)
+        cookie_did = request.cookies.get(DEVICE_COOKIE_NAME)
+        header_did = request.headers.get("x-device-id")
+        hardware_hash = request.headers.get("x-hardware-hash")
+        user_agent = request.headers.get("user-agent")
+
+        device_id, _needs_cookie = await resolve_or_issue_device_id(db, cookie_did, header_did)
+        _set_device_cookie(response, request, device_id)
+        try:
+            await evaluate_user_session(
+                db=db,
+                user_id=user_id,
+                device_id=device_id,
+                hardware_hash=hardware_hash,
+                ip_address=client_ip,
+                user_agent=user_agent,
+            )
+            user = await db.get_user(user_id) or user
+        except Exception as exc:
+            logger.debug("evaluate_user_session failed on bootstrap for %s: %s", user_id, exc)
 
         async def _safe_get_x_account() -> Optional[dict[str, Any]]:
             try:
@@ -687,6 +765,7 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         }
 
         return {
+            "device_id": device_id,
             "user": _serialize_user(user),
             "balance": float(Decimal(user["balance"])),
             "tm_balance": float(Decimal(user.get("tm_balance") or 0)),
@@ -760,9 +839,11 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
     # --------------------------------------------------------------
     @api_router.get("/tasks")
     async def api_get_tasks(
+        request: Request,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         user_id = int(user["user_id"])
+        device_id = _resolve_request_device_id(request, user)
         x_enabled = (await db.get_setting("x_tasks_enabled", "true")).lower() == "true"
         tt_enabled = (await db.get_setting("tt_tasks_enabled", "true")).lower() == "true"
 
@@ -780,7 +861,10 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
 
         available, monitoring, history, x_account, tt_account = await asyncio.gather(
             db.get_available_tasks_for_user(
-                user_id, include_x=x_enabled, include_tiktok=tt_enabled
+                user_id,
+                include_x=x_enabled,
+                include_tiktok=tt_enabled,
+                device_id=device_id,
             ),
             db.get_active_monitored_tasks(user_id),
             db.get_user_task_history(user_id, limit=50),
@@ -812,9 +896,12 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
     @api_router.post("/tasks/{task_id}/verify")
     async def api_verify_task(
         task_id: int,
+        request: Request,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
         user_id = int(user["user_id"])
+        device_id = _resolve_request_device_id(request, user)
+        client_ip = extract_client_ip(request)
         lock_key = f"lock:task:{user_id}:{task_id}"
         rl_key = f"rl:task:{user_id}"
 
@@ -855,6 +942,17 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                 return JSONResponse(
                     status_code=400,
                     content={"joined": False, "message": "This task has reached its maximum participants."},
+                )
+
+            # 2b. Multi-Layer Anti-Fraud organic filter & 1-claim-per-device guard
+            af_ok, af_err = await check_task_antifraud_eligibility(db, user, task, device_id)
+            if not af_ok:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "joined": False,
+                        "message": af_err or "This task is restricted to verified organic accounts.",
+                    },
                 )
 
             platform = (task.get("platform") or "telegram").lower()
@@ -987,6 +1085,18 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     content={"joined": True, "message": "Task already completed or no longer available."},
                 )
 
+            # 4b. Record persistent device claim lock for this task
+            if device_id:
+                try:
+                    await db.record_task_device_claim(
+                        task_id=task_id,
+                        device_id=device_id,
+                        user_id=user_id,
+                        ip_address=client_ip,
+                    )
+                except Exception as exc:
+                    logger.debug("record_task_device_claim failed for task %s: %s", task_id, exc)
+
             # 5. Auto-close Task Channel post if max_users reached
             if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
                 await close_task_channel_post(bot, db, result)
@@ -1068,6 +1178,13 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
         valid, err_msg = validate_destination(method, destination)
         if not valid:
             raise HTTPException(status_code=400, detail=err_msg)
+
+        id_type = "binance_uid" if method == "binance_uid" else "bep20_wallet"
+        lock_ok, _conflict_owner = await check_and_lock_identity(
+            db, int(user["user_id"]), id_type, destination
+        )
+        if not lock_ok:
+            raise HTTPException(status_code=409, detail=CONFLICT_IDENTITY_ERROR)
 
         await db.set_user_payout_destination(int(user["user_id"]), method, destination)
         return {
@@ -1152,6 +1269,14 @@ def create_miniapp_router(bot: Bot, db: Database) -> APIRouter:
                     else "Please save a valid BEP-20 wallet address first."
                 )
                 raise HTTPException(status_code=400, detail=missing_hint if not destination else dest_err)
+
+            # 2b. Permanent Payout History Lock verification
+            id_type = "binance_uid" if method == "binance_uid" else "bep20_wallet"
+            lock_ok, _conflict_owner = await check_and_lock_identity(
+                db, user_id, id_type, destination
+            )
+            if not lock_ok:
+                raise HTTPException(status_code=409, detail=CONFLICT_IDENTITY_ERROR)
 
             # 3. Amount & fee breakdown validation
             try:

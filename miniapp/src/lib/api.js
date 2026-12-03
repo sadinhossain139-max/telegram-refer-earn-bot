@@ -1,3 +1,5 @@
+import { getDeviceHeaders, saveDeviceId } from "./deviceIdentity";
+
 const API_BASE = "/api/app";
 
 let _authToken = null;
@@ -37,6 +39,11 @@ async function request(path, options = {}) {
     headers.Authorization = `Bearer ${_authToken}`;
   }
 
+  if (options.includeDeviceHeaders) {
+    const devHeaders = await getDeviceHeaders();
+    Object.assign(headers, devHeaders);
+  }
+
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs || 12000;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -45,6 +52,7 @@ async function request(path, options = {}) {
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...options,
+      credentials: "include",
       headers,
       signal: controller.signal,
     });
@@ -58,6 +66,10 @@ async function request(path, options = {}) {
   }
 
   const data = await res.json().catch(() => ({}));
+
+  if (data?.device_id && typeof data.device_id === "string") {
+    saveDeviceId(data.device_id).catch(() => {});
+  }
 
   if (res.status === 403 && data?.error === "banned") {
     throw new BannedError();
@@ -77,12 +89,16 @@ export const api = {
     return request("/auth", {
       method: "POST",
       skipAuth: true,
+      includeDeviceHeaders: true,
       body: JSON.stringify({ initData, startParam }),
     });
   },
 
   bootstrap() {
-    return request("/bootstrap", { method: "GET" });
+    return request("/bootstrap", {
+      method: "GET",
+      includeDeviceHeaders: true,
+    });
   },
 
   verifyForceJoin() {
@@ -94,11 +110,17 @@ export const api = {
   },
 
   getTasks() {
-    return request("/tasks", { method: "GET" });
+    return request("/tasks", {
+      method: "GET",
+      includeDeviceHeaders: true,
+    });
   },
 
   verifyTask(taskId) {
-    return request(`/tasks/${taskId}/verify`, { method: "POST" });
+    return request(`/tasks/${taskId}/verify`, {
+      method: "POST",
+      includeDeviceHeaders: true,
+    });
   },
 
   saveWallet(methodOrAddress, maybeAddress) {

@@ -199,6 +199,15 @@ async def verify_x_connect(
                 status_code=400,
             )
 
+        # Layer 3: Permanent Payout & Social Account History Lock
+        from antifraud_service import CONFLICT_IDENTITY_ERROR, check_and_lock_identity
+
+        lock_ok, _conflict_owner = await check_and_lock_identity(
+            db, user_id, "x_account", profile.username
+        )
+        if not lock_ok:
+            raise XServiceError(CONFLICT_IDENTITY_ERROR, status_code=409)
+
         saved_row = await db.upsert_user_x_account(
             user_id=user_id,
             x_user_id=profile.x_user_id,

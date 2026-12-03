@@ -534,6 +534,8 @@ function TaskMineApp({ preferences, setPreferences }) {
           // Toast is shown by the dedicated `commission_received` event with friend details
           refreshRewards();
         }
+      } else if (type === "tasks_updated") {
+        refreshTasks();
       } else if (type === "task_updated") {
         refreshTasks();
         if (payload.action === "created") {

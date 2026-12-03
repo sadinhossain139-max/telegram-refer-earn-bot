@@ -138,6 +138,8 @@ class AdminStates(StatesGroup):
     streak_edit_rewards = State()
     streak_edit_req_count = State()
     streak_edit_time_tz = State()
+    # Phase AF-1: Per-Task Audience Confirmation step
+    task_audience_confirm = State()
 
 
 # ------------------------------------------------------------------
@@ -249,14 +251,17 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             ],
             [
                 btn("Daily Streak & TM", callback_data="admin:streak", style="success", emoji_key="sparkles"),
+                btn("Anti-Fraud & Device Lock", callback_data="admin:af", style="danger", emoji_key="shield"),
+            ],
+            [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
-            ],
-            [
                 btn("User Manager", callback_data="admin:users", style="primary", emoji_key="users"),
-                btn("Broadcast", callback_data="admin:broadcast", style="primary", emoji_key="megaphone"),
             ],
             [
+                btn("Broadcast", callback_data="admin:broadcast", style="primary", emoji_key="megaphone"),
                 btn("Refresh Stats", callback_data="menu:admin", style="primary", emoji_key="refresh"),
+            ],
+            [
                 btn("Back to User Menu", callback_data="menu:dashboard", style="danger", emoji_key="back"),
             ],
         ]
@@ -954,18 +959,18 @@ async def cb_admin_tasks(callback: CallbackQuery, db: Database, state: FSMContex
     await callback.answer()
 
 
-@admin_router.callback_query(F.data.startswith("admin:task:view:"))
-async def cb_admin_task_view(callback: CallbackQuery, db: Database) -> None:
-    if not callback.message:
-        return
-    task_id = int(callback.data.split(":")[-1])
+async def _render_task_detail_view(
+    message: Message, db: Database, task_id: int
+) -> bool:
     t = await db.get_task_by_id(task_id)
     if not t:
-        await callback.answer("Task not found.", show_alert=True)
-        await _render_tasks_admin(callback.message, db)
-        return
+        return False
 
     cap = "Unlimited" if t["max_users"] == 0 else str(t["max_users"])
+    allow_dup = bool(t.get("allow_duplicates", False))
+    aud_badge = "All Users 🌐" if allow_dup else "Organic Only 🛡️"
+    aud_btn_label = "Audience: All Users" if allow_dup else "Audience: Organic Only"
+
     text = (
         f"{e('tasks')} <b>Task #{t['id']}</b>\n\n"
         f"<blockquote>"
@@ -975,6 +980,7 @@ async def cb_admin_task_view(callback: CallbackQuery, db: Database) -> None:
         f"{e('usdt')} <b>Reward:</b> <code>${Decimal(t['reward']):.4f} USDT</code>\n"
         f"{e('clock')} <b>Stay Duration:</b> <b>{t['stay_hours']} Hours</b>\n"
         f"{e('users')} <b>Participants:</b> <b>{t['current_users']} / {cap}</b>\n"
+        f"{e('shield')} <b>Audience:</b> <b>{aud_badge}</b>\n"
         f"<b>Status:</b> <b>{'Active' if t['is_active'] else 'Inactive'}</b>"
         f"</blockquote>"
     )
@@ -993,6 +999,16 @@ async def cb_admin_task_view(callback: CallbackQuery, db: Database) -> None:
     kb_rows.append(
         [
             btn(
+                aud_btn_label,
+                callback_data=f"admin:task:aud:{task_id}",
+                style="primary" if allow_dup else "success",
+                emoji_key="shield",
+            )
+        ]
+    )
+    kb_rows.append(
+        [
+            btn(
                 "Disable" if t["is_active"] else "Enable",
                 callback_data=f"admin:task:toggle:{task_id}",
                 style="primary" if t["is_active"] else "success",
@@ -1003,8 +1019,47 @@ async def cb_admin_task_view(callback: CallbackQuery, db: Database) -> None:
     )
     kb_rows.append([btn("Back to Tasks", callback_data="admin:tasks", style="danger", emoji_key="back")])
     markup = InlineKeyboardMarkup(inline_keyboard=kb_rows)
-    await _safe_edit(callback.message, text, markup)
+    await _safe_edit(message, text, markup)
+    return True
+
+
+@admin_router.callback_query(F.data.startswith("admin:task:view:"))
+async def cb_admin_task_view(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    task_id = int(callback.data.split(":")[-1])
+    found = await _render_task_detail_view(callback.message, db, task_id)
+    if not found:
+        await callback.answer("Task not found.", show_alert=True)
+        await _render_tasks_admin(callback.message, db)
+        return
     await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:task:aud:"))
+async def cb_admin_task_toggle_audience(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    task_id = int(callback.data.split(":")[-1])
+    new_allow_dup = await db.toggle_task_allow_duplicates(task_id)
+    if new_allow_dup is None:
+        await callback.answer("Task not found.", show_alert=True)
+        await _render_tasks_admin(callback.message, db)
+        return
+
+    try:
+        await publish_global_event("tasks_updated", {"task_id": task_id, "allow_duplicates": bool(new_allow_dup)})
+        await publish_global_event(
+            "task_updated",
+            {"action": "updated", "task_id": task_id, "allow_duplicates": bool(new_allow_dup)},
+        )
+    except Exception as exc:
+        logger.debug("Could not publish tasks_updated audience toggle event: %s", exc)
+
+    await _render_task_detail_view(callback.message, db, task_id)
+    await callback.answer(
+        "Audience set to All Users 🌐" if new_allow_dup else "Audience set to Organic Only 🛡️"
+    )
 
 
 @admin_router.callback_query(F.data.startswith("admin:task:toggle:"))
@@ -1420,70 +1475,8 @@ async def msg_x_task_max_users(
         )
         return
 
-    data = await state.get_data()
-    task_type = data.get("x_task_type", "x_follow")
-    target_handle = data.get("x_target_handle")
-    target_tweet_id = data.get("x_target_tweet_id")
-    synthetic_chat_id = f"x:{target_handle or target_tweet_id or 'task'}"
-
-    task = await db.add_task(
-        chat_id=synthetic_chat_id,
-        title=data["x_title"],
-        invite_link=data["x_invite_link"],
-        reward=Decimal(data["x_reward"]),
-        stay_hours=int(data.get("x_stay_hours", 0)),
-        max_users=int(raw),
-        platform="twitter",
-        task_type=task_type,
-        target_x_handle=target_handle,
-        target_tweet_id=target_tweet_id,
-        min_followers=int(data.get("x_min_followers", 0)),
-        min_account_age_days=int(data.get("x_min_age", 0)),
-    )
-    await state.clear()
-
-    posted_msg_id = await post_new_task_to_channel(bot, db, task)
-    try:
-        await publish_global_event(
-            "task_updated",
-            {
-                "action": "created",
-                "task_id": task["id"],
-                "platform": "twitter",
-                "task_type": task_type,
-                "title": task["title"],
-                "reward": float(Decimal(task["reward"])),
-                "stay_hours": int(task["stay_hours"]),
-                "max_users": int(task["max_users"]),
-                "is_active": bool(task["is_active"]),
-            },
-        )
-    except Exception as exc:
-        logger.debug("Could not publish X task_updated create event: %s", exc)
-
-    ch_note = f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!" if posted_msg_id else ""
-    cap = "Unlimited" if task["max_users"] == 0 else str(task["max_users"])
-    stay_label = "Instant Safe" if int(task["stay_hours"]) <= 0 else f"{task['stay_hours']}h"
-
-    await message.answer(
-        f"{e('success')} <b>X Task #{task['id']} Created!</b>\n\n"
-        f"<blockquote>"
-        f"{e('link')} <b>Platform:</b> <b>X (Twitter) — {X_TASK_TYPE_LABELS.get(task_type, task_type)}</b>\n"
-        f"<b>Title:</b> {escape(task['title'])}\n"
-        f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
-        f"{e('shield')} <b>Min Followers:</b> <b>{task['min_followers']}</b> | <b>Min Age:</b> <b>{task['min_account_age_days']}d</b>\n"
-        f"{e('clock')} <b>Hold:</b> <b>{stay_label}</b> | <b>Cap:</b> <b>{cap}</b>"
-        f"{ch_note}"
-        f"</blockquote>",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    btn("Manage Tasks", callback_data="admin:tasks", style="primary", emoji_key="tasks"),
-                    btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-                ]
-            ]
-        ),
-    )
+    await state.update_data(pending_task_platform="twitter", pending_max_users=int(raw))
+    await _prompt_task_audience_step(message, db, state)
 
 
 # ------------------------------------------------------------------
@@ -1881,74 +1874,8 @@ async def msg_tt_task_max_users(
         )
         return
 
-    data = await state.get_data()
-    task_type = data.get("tt_task_type", "tt_follow")
-    target_handle = data.get("tt_target_handle")
-    target_sec_uid = data.get("tt_target_sec_uid")
-    target_video_id = data.get("tt_target_video_id")
-    synthetic_chat_id = f"tt:{target_handle or target_video_id or 'task'}"
-
-    task = await db.add_task(
-        chat_id=synthetic_chat_id,
-        title=data["tt_title"],
-        invite_link=data["tt_invite_link"],
-        reward=Decimal(data["tt_reward"]),
-        stay_hours=int(data.get("tt_stay_hours", 0)),
-        max_users=int(raw),
-        platform="tiktok",
-        task_type=task_type,
-        min_followers=int(data.get("tt_min_followers", 0)),
-        target_tt_handle=target_handle,
-        target_tt_sec_uid=target_sec_uid,
-        target_tt_video_id=target_video_id,
-        min_likes=int(data.get("tt_min_likes", 0)),
-        min_videos=int(data.get("tt_min_videos", 0)),
-    )
-    await state.clear()
-
-    posted_msg_id = await post_new_task_to_channel(bot, db, task)
-    try:
-        await publish_global_event(
-            "task_updated",
-            {
-                "action": "created",
-                "task_id": task["id"],
-                "platform": "tiktok",
-                "task_type": task_type,
-                "title": task["title"],
-                "reward": float(Decimal(task["reward"])),
-                "stay_hours": int(task["stay_hours"]),
-                "max_users": int(task["max_users"]),
-                "is_active": bool(task["is_active"]),
-            },
-        )
-    except Exception as exc:
-        logger.debug("Could not publish TikTok task_updated create event: %s", exc)
-
-    ch_note = f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!" if posted_msg_id else ""
-    cap = "Unlimited" if task["max_users"] == 0 else str(task["max_users"])
-    stay_label = "Instant Safe" if int(task["stay_hours"]) <= 0 else f"{task['stay_hours']}h"
-
-    await message.answer(
-        f"{e('success')} <b>TikTok Task #{task['id']} Created!</b>\n\n"
-        f"<blockquote>"
-        f"{e('fire')} <b>Platform:</b> <b>TikTok — {TT_TASK_TYPE_LABELS.get(task_type, task_type)}</b>\n"
-        f"<b>Title:</b> {escape(task['title'])}\n"
-        f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
-        f"{e('shield')} <b>Min Followers:</b> <b>{task['min_followers']}</b> | "
-        f"<b>Min Likes:</b> <b>{task['min_likes']}</b> | <b>Min Videos:</b> <b>{task['min_videos']}</b>\n"
-        f"{e('clock')} <b>Hold:</b> <b>{stay_label}</b> | <b>Cap:</b> <b>{cap}</b>"
-        f"{ch_note}"
-        f"</blockquote>",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    btn("Manage Tasks", callback_data="admin:tasks", style="primary", emoji_key="tasks"),
-                    btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-                ]
-            ]
-        ),
-    )
+    await state.update_data(pending_task_platform="tiktok", pending_max_users=int(raw))
+    await _prompt_task_audience_step(message, db, state)
 
 
 @admin_router.message(AdminStates.task_chat_id)
@@ -2070,50 +1997,187 @@ async def msg_task_max_users(
         await message.answer("Please enter a non-negative integer (<code>0</code> for unlimited).", reply_markup=_cancel_kb("admin:tasks"))
         return
 
-    data = await state.get_data()
-    task = await db.add_task(
-        chat_id=data["task_chat_id"],
-        title=data["task_title"],
-        invite_link=data["task_invite_link"],
-        reward=Decimal(data["task_reward"]),
-        stay_hours=int(data["task_stay_hours"]),
-        max_users=int(raw),
+    await state.update_data(pending_task_platform="telegram", pending_max_users=int(raw))
+    await _prompt_task_audience_step(message, db, state)
+
+
+async def _prompt_task_audience_step(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    default_allow = (await db.get_setting("antifraud_default_allow_duplicates", "false")).lower() == "true"
+    default_label = "All Users (Include Duplicates) 🌐" if default_allow else "Organic Only (Block Duplicates) 🛡️"
+    await state.set_state(AdminStates.task_audience_confirm)
+    await message.answer(
+        f"{e('shield')} <b>Final Step — Task Audience Filter</b>\n\n"
+        f"<blockquote>"
+        f"<b>Who can see and complete this task?</b>\n"
+        f"Default Mode: <code>{default_label}</code>"
+        f"</blockquote>\n\n"
+        f"Choose the audience below to publish this task:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    btn(
+                        "Organic Only (Block Duplicates)",
+                        callback_data="admin:task:create_aud:organic",
+                        style="success",
+                        emoji_key="shield",
+                    )
+                ],
+                [
+                    btn(
+                        "All Users (Include Duplicates)",
+                        callback_data="admin:task:create_aud:all",
+                        style="primary",
+                        emoji_key="users",
+                    )
+                ],
+                [
+                    btn("Cancel", callback_data="admin_cancel", style="danger", emoji_key="back"),
+                ],
+            ]
+        ),
     )
+
+
+@admin_router.callback_query(
+    AdminStates.task_audience_confirm,
+    F.data.in_({"admin:task:create_aud:organic", "admin:task:create_aud:all"}),
+)
+async def cb_admin_task_create_audience(
+    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    if not callback.message:
+        return
+    allow_duplicates = callback.data.endswith(":all")
+    data = await state.get_data()
+    platform = (data.get("pending_task_platform") or "telegram").lower()
+    max_users = int(data.get("pending_max_users", 0))
+    aud_badge = "All Users 🌐" if allow_duplicates else "Organic Only 🛡️"
+
+    if platform == "twitter":
+        task_type = data.get("x_task_type", "x_follow")
+        target_handle = data.get("x_target_handle")
+        target_tweet_id = data.get("x_target_tweet_id")
+        synthetic_chat_id = f"x:{target_handle or target_tweet_id or 'task'}"
+        task = await db.add_task(
+            chat_id=synthetic_chat_id,
+            title=data["x_title"],
+            invite_link=data["x_invite_link"],
+            reward=Decimal(data["x_reward"]),
+            stay_hours=int(data.get("x_stay_hours", 0)),
+            max_users=max_users,
+            platform="twitter",
+            task_type=task_type,
+            target_x_handle=target_handle,
+            target_tweet_id=target_tweet_id,
+            min_followers=int(data.get("x_min_followers", 0)),
+            min_account_age_days=int(data.get("x_min_age", 0)),
+            allow_duplicates=allow_duplicates,
+        )
+    elif platform == "tiktok":
+        task_type = data.get("tt_task_type", "tt_follow")
+        target_handle = data.get("tt_target_handle")
+        target_sec_uid = data.get("tt_target_sec_uid")
+        target_video_id = data.get("tt_target_video_id")
+        synthetic_chat_id = f"tt:{target_handle or target_video_id or 'task'}"
+        task = await db.add_task(
+            chat_id=synthetic_chat_id,
+            title=data["tt_title"],
+            invite_link=data["tt_invite_link"],
+            reward=Decimal(data["tt_reward"]),
+            stay_hours=int(data.get("tt_stay_hours", 0)),
+            max_users=max_users,
+            platform="tiktok",
+            task_type=task_type,
+            min_followers=int(data.get("tt_min_followers", 0)),
+            target_tt_handle=target_handle,
+            target_tt_sec_uid=target_sec_uid,
+            target_tt_video_id=target_video_id,
+            min_likes=int(data.get("tt_min_likes", 0)),
+            min_videos=int(data.get("tt_min_videos", 0)),
+            allow_duplicates=allow_duplicates,
+        )
+    else:
+        task_type = "tg_join"
+        task = await db.add_task(
+            chat_id=data["task_chat_id"],
+            title=data["task_title"],
+            invite_link=data["task_invite_link"],
+            reward=Decimal(data["task_reward"]),
+            stay_hours=int(data["task_stay_hours"]),
+            max_users=max_users,
+            allow_duplicates=allow_duplicates,
+        )
+
     await state.clear()
 
-    # Auto-post New Task Live alert to Task Channel if configured & enabled
     posted_msg_id = await post_new_task_to_channel(bot, db, task)
     try:
-        await publish_global_event(
-            "task_updated",
-            {
-                "action": "created",
-                "task_id": task["id"],
-                "title": task["title"],
-                "reward": float(Decimal(task["reward"])),
-                "stay_hours": int(task["stay_hours"]),
-                "max_users": int(task["max_users"]),
-                "is_active": bool(task["is_active"]),
-            },
-        )
+        payload = {
+            "action": "created",
+            "task_id": task["id"],
+            "platform": platform,
+            "task_type": task_type,
+            "title": task["title"],
+            "reward": float(Decimal(task["reward"])),
+            "stay_hours": int(task["stay_hours"]),
+            "max_users": int(task["max_users"]),
+            "is_active": bool(task["is_active"]),
+            "allow_duplicates": bool(task.get("allow_duplicates", False)),
+        }
+        await publish_global_event("task_updated", payload)
+        await publish_global_event("tasks_updated", {"task_id": task["id"]})
     except Exception as exc:
         logger.debug("Could not publish task_updated create event: %s", exc)
-    ch_note = (
-        f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!"
-        if posted_msg_id
-        else ""
-    )
 
+    ch_note = f"\n{e('bell')} <b>Task Channel:</b> Live alert posted!" if posted_msg_id else ""
     cap = "Unlimited" if task["max_users"] == 0 else str(task["max_users"])
-    await message.answer(
-        f"{e('success')} <b>Task #{task['id']} Created!</b>\n\n"
-        f"<blockquote>"
-        f"<b>Title:</b> {escape(task['title'])}\n"
-        f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
-        f"{e('clock')} <b>Stay:</b> <b>{task['stay_hours']}h</b> | <b>Cap:</b> <b>{cap}</b>"
-        f"{ch_note}"
-        f"</blockquote>",
-        reply_markup=InlineKeyboardMarkup(
+    stay_label = "Instant Safe" if int(task["stay_hours"]) <= 0 else f"{task['stay_hours']}h"
+
+    if platform == "twitter":
+        text = (
+            f"{e('success')} <b>X Task #{task['id']} Created!</b>\n\n"
+            f"<blockquote>"
+            f"{e('link')} <b>Platform:</b> <b>X (Twitter) — {X_TASK_TYPE_LABELS.get(task_type, task_type)}</b>\n"
+            f"<b>Title:</b> {escape(task['title'])}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
+            f"{e('shield')} <b>Audience:</b> <b>{aud_badge}</b>\n"
+            f"{e('shield')} <b>Min Followers:</b> <b>{task['min_followers']}</b> | <b>Min Age:</b> <b>{task['min_account_age_days']}d</b>\n"
+            f"{e('clock')} <b>Hold:</b> <b>{stay_label}</b> | <b>Cap:</b> <b>{cap}</b>"
+            f"{ch_note}"
+            f"</blockquote>"
+        )
+    elif platform == "tiktok":
+        text = (
+            f"{e('success')} <b>TikTok Task #{task['id']} Created!</b>\n\n"
+            f"<blockquote>"
+            f"{e('fire')} <b>Platform:</b> <b>TikTok — {TT_TASK_TYPE_LABELS.get(task_type, task_type)}</b>\n"
+            f"<b>Title:</b> {escape(task['title'])}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
+            f"{e('shield')} <b>Audience:</b> <b>{aud_badge}</b>\n"
+            f"{e('shield')} <b>Min Followers:</b> <b>{task['min_followers']}</b> | "
+            f"<b>Min Likes:</b> <b>{task['min_likes']}</b> | <b>Min Videos:</b> <b>{task['min_videos']}</b>\n"
+            f"{e('clock')} <b>Hold:</b> <b>{stay_label}</b> | <b>Cap:</b> <b>{cap}</b>"
+            f"{ch_note}"
+            f"</blockquote>"
+        )
+    else:
+        text = (
+            f"{e('success')} <b>Task #{task['id']} Created!</b>\n\n"
+            f"<blockquote>"
+            f"<b>Title:</b> {escape(task['title'])}\n"
+            f"{e('usdt')} <b>Reward:</b> <code>${Decimal(task['reward']):.4f} USDT</code>\n"
+            f"{e('shield')} <b>Audience:</b> <b>{aud_badge}</b>\n"
+            f"{e('clock')} <b>Stay:</b> <b>{task['stay_hours']}h</b> | <b>Cap:</b> <b>{cap}</b>"
+            f"{ch_note}"
+            f"</blockquote>"
+        )
+
+    await _safe_edit(
+        callback.message,
+        text,
+        InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     btn("Task Manager", callback_data="admin:tasks", style="primary", emoji_key="tasks"),
@@ -2122,6 +2186,7 @@ async def msg_task_max_users(
             ]
         ),
     )
+    await callback.answer("Task published!")
 
 
 # ------------------------------------------------------------------
@@ -5758,5 +5823,308 @@ async def cb_admin_task_alert_send(
             status_message_id=callback.message.message_id,
         )
     )
+
+
+# ------------------------------------------------------------------
+# Phase AF-1: Anti-Fraud & Device Lock Hub
+# ------------------------------------------------------------------
+AF_TOGGLE_SETTINGS: list[tuple[str, str]] = [
+    ("antifraud_enabled", "Master Anti-Fraud"),
+    ("antifraud_block_dup_referrals", "Block Dup Referrals"),
+    ("antifraud_one_claim_per_device", "1 Claim / Device"),
+    ("antifraud_ip_duplicate_detection", "IP Dup Check"),
+    ("antifraud_vpn_check_enabled", "VPN Check"),
+    ("antifraud_payout_history_lock", "Payout History Lock"),
+]
+
+
+async def _render_antifraud_hub(message: Message, db: Database) -> None:
+    from antifraud_service import get_blocked_device_claims_today
+
+    stats = await db.get_antifraud_admin_stats()
+    blocked_today = await get_blocked_device_claims_today(db)
+    s = await db.get_all_settings()
+
+    def _is_on(k: str, default: str = "true") -> bool:
+        return s.get(k, default).lower() == "true"
+
+    def _badge(val: bool) -> str:
+        return "ON ✅" if val else "OFF ❌"
+
+    default_all = _is_on("antifraud_default_allow_duplicates", "false")
+    default_mode_label = "All Users 🌐" if default_all else "Organic Only 🛡️"
+
+    text = (
+        f"{e('shield')} <b>Anti-Fraud & Device Lock Hub</b>\n\n"
+        f"<blockquote>"
+        f"🟢 <b>Organic Users:</b> <code>{stats['organic_users']}</code>\n"
+        f"🔴 <b>Flagged Duplicates:</b> <code>{stats['duplicate_users']}</code>\n"
+        f"🛡️ <b>Whitelisted Users:</b> <code>{stats['whitelisted_users']}</code>\n"
+        f"📵 <b>Blocked Device Claims Today:</b> <code>{blocked_today}</code>\n"
+        f"🔐 <b>Locked Payout Identities:</b> <code>{stats['locked_payout_identities']}</code>"
+        f"</blockquote>\n\n"
+        f"<blockquote>"
+        f"• <b>Master Anti-Fraud:</b> <code>{_badge(_is_on('antifraud_enabled'))}</code>\n"
+        f"• <b>Block Dup Referrals:</b> <code>{_badge(_is_on('antifraud_block_dup_referrals'))}</code>\n"
+        f"• <b>1 Claim / Device:</b> <code>{_badge(_is_on('antifraud_one_claim_per_device'))}</code>\n"
+        f"• <b>IP Dup Check:</b> <code>{_badge(_is_on('antifraud_ip_duplicate_detection'))}</code>\n"
+        f"• <b>VPN Check:</b> <code>{_badge(_is_on('antifraud_vpn_check_enabled'))}</code>\n"
+        f"• <b>Payout History Lock:</b> <code>{_badge(_is_on('antifraud_payout_history_lock'))}</code>\n"
+        f"• <b>Default New Task Mode:</b> <code>{default_mode_label}</code>"
+        f"</blockquote>"
+    )
+
+    rows: list[list[Any]] = []
+    # Pair the 6 boolean toggles in 2-column rows
+    for idx in range(0, len(AF_TOGGLE_SETTINGS), 2):
+        row_btns = []
+        for key, label in AF_TOGGLE_SETTINGS[idx : idx + 2]:
+            on = _is_on(key)
+            row_btns.append(
+                btn(
+                    f"{label}: {'ON' if on else 'OFF'}",
+                    callback_data=f"admin:af:toggle:{key}",
+                    style="success" if on else "danger",
+                )
+            )
+        rows.append(row_btns)
+
+    rows.append(
+        [
+            btn(
+                f"Default Task: {'All Users' if default_all else 'Organic Only'}",
+                callback_data="admin:af:toggle:antifraud_default_allow_duplicates",
+                style="primary" if default_all else "success",
+                emoji_key="shield",
+            )
+        ]
+    )
+    rows.append(
+        [
+            btn(
+                f"Inspect Flagged Accounts ({stats['duplicate_users']})",
+                callback_data="admin:af:flagged:0",
+                style="primary",
+                emoji_key="users",
+            )
+        ]
+    )
+    rows.append(
+        [
+            btn("Refresh", callback_data="admin:af", style="primary", emoji_key="refresh"),
+            btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+        ]
+    )
+
+    await _safe_edit(message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:af")
+async def cb_admin_antifraud_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        await _render_antifraud_hub(callback.message, db)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:af:toggle:"))
+async def cb_admin_antifraud_toggle(callback: CallbackQuery, db: Database) -> None:
+    key = callback.data.split(":")[-1]
+    allowed_keys = {k for k, _ in AF_TOGGLE_SETTINGS} | {"antifraud_default_allow_duplicates"}
+    if key not in allowed_keys:
+        await callback.answer("Unknown anti-fraud setting.", show_alert=True)
+        return
+
+    default_val = "false" if key == "antifraud_default_allow_duplicates" else "true"
+    curr = (await db.get_setting(key, default_val)).lower() == "true"
+    new_val = "false" if curr else "true"
+    await db.set_setting(key, new_val)
+
+    if key in ("antifraud_enabled", "antifraud_one_claim_per_device"):
+        try:
+            await publish_global_event("tasks_updated", {"reason": key})
+        except Exception:
+            pass
+
+    if callback.message:
+        await _render_antifraud_hub(callback.message, db)
+    await callback.answer(f"Updated {key} -> {new_val.upper()}")
+
+
+async def _render_flagged_accounts_page(
+    message: Message, db: Database, page: int = 0
+) -> None:
+    per_page = 6
+    page = max(0, page)
+    users, total = await db.get_flagged_duplicate_users(limit=per_page, offset=page * per_page)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    if page >= total_pages:
+        page = total_pages - 1
+        users, total = await db.get_flagged_duplicate_users(limit=per_page, offset=page * per_page)
+
+    if not users:
+        text = (
+            f"{e('shield')} <b>Inspect Flagged Duplicate Accounts</b>\n\n"
+            f"<blockquote>✅ No duplicate-flagged accounts found!</blockquote>"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Back to Anti-Fraud Hub", callback_data="admin:af", style="danger", emoji_key="back")]
+            ]
+        )
+        await _safe_edit(message, text, kb)
+        return
+
+    lines = [
+        f"{e('shield')} <b>Flagged Duplicate Accounts</b> (Page {page + 1}/{total_pages} — Total: <code>{total}</code>)\n",
+        "<blockquote>",
+    ]
+    rows: list[list[Any]] = []
+    for u in users:
+        uid = int(u["user_id"])
+        uname = f"@{u['username']}" if u.get("username") else "no_username"
+        reason = u.get("duplicate_reason") or "duplicate"
+        risk = int(u.get("risk_score") or 0)
+        primary_uid = u.get("primary_user_id") or "—"
+        cluster = int(u.get("device_cluster_count") or 0)
+        banned_tag = " [BANNED]" if u.get("is_banned") else ""
+        lines.append(
+            f"• <code>{uid}</code> ({escape(uname)}){banned_tag}\n"
+            f"  Reason: <code>{escape(str(reason))}</code> | Risk: <code>{risk}/100</code> | "
+            f"Primary: <code>{primary_uid}</code> | Device Cluster: <code>{cluster}</code>"
+        )
+        rows.append(
+            [
+                btn(
+                    f"Inspect {uid} ({uname}) • Risk {risk}",
+                    callback_data=f"admin:af:user:{uid}:{page}",
+                    style="primary",
+                )
+            ]
+        )
+    lines.append("</blockquote>")
+
+    nav: list[Any] = []
+    if page > 0:
+        nav.append(btn("Prev", callback_data=f"admin:af:flagged:{page - 1}", style="primary"))
+    if page + 1 < total_pages:
+        nav.append(btn("Next", callback_data=f"admin:af:flagged:{page + 1}", style="primary"))
+    if nav:
+        rows.append(nav)
+    rows.append([btn("Back to Anti-Fraud Hub", callback_data="admin:af", style="danger", emoji_key="back")])
+
+    await _safe_edit(message, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@admin_router.callback_query(F.data.startswith("admin:af:flagged:"))
+async def cb_admin_af_flagged_list(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    raw_page = callback.data.split(":")[-1]
+    page = int(raw_page) if raw_page.isdigit() else 0
+    await _render_flagged_accounts_page(callback.message, db, page=page)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:af:user:"))
+async def cb_admin_af_user_detail(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    uid = int(parts[3])
+    page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+
+    u = await db.get_flagged_user_detail(uid)
+    if not u:
+        await callback.answer("User not found.", show_alert=True)
+        await _render_flagged_accounts_page(callback.message, db, page=page)
+        return
+
+    uname = f"@{escape(u['username'])}" if u.get("username") else "None"
+    trust = str(u.get("trust_status") or "organic")
+    reason = str(u.get("duplicate_reason") or "—")
+    risk = int(u.get("risk_score") or 0)
+    primary_uid = u.get("primary_user_id") or "—"
+    cluster = int(u.get("device_cluster_count") or 0)
+    vpn_str = "YES ⚠️" if u.get("is_vpn_flagged") else "No"
+    ban_str = "BANNED 🚫" if u.get("is_banned") else "Active"
+    did_short = (str(u.get("primary_device_id") or "—"))[:22]
+
+    text = (
+        f"{e('shield')} <b>Flagged User Inspection</b>\n\n"
+        f"<blockquote>"
+        f"<b>User ID:</b> <code>{uid}</code>\n"
+        f"<b>Username:</b> {uname}\n"
+        f"<b>Trust Status:</b> <code>{escape(trust)}</code> ({ban_str})\n"
+        f"<b>Reason:</b> <code>{escape(reason)}</code>\n"
+        f"<b>Risk Score:</b> <code>{risk}/100</code> | <b>VPN:</b> <code>{vpn_str}</code>\n"
+        f"<b>Primary User ID:</b> <code>{primary_uid}</code>\n"
+        f"<b>Device Token:</b> <code>{escape(did_short)}</code>\n"
+        f"<b>Accounts on Device:</b> <code>{cluster}</code>\n"
+        f"<b>Balance:</b> <code>${Decimal(u.get('balance') or 0):.4f} USDT</code>"
+        f"</blockquote>\n\n"
+        f"Choose an action below:"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    "Whitelist (Mark Organic)",
+                    callback_data=f"admin:af:act:whitelist:{uid}:{page}",
+                    style="success",
+                    emoji_key="success",
+                )
+            ],
+            [
+                btn(
+                    "Keep Duplicate",
+                    callback_data=f"admin:af:act:keep:{uid}:{page}",
+                    style="primary",
+                    emoji_key="shield",
+                ),
+                btn(
+                    "Ban Account",
+                    callback_data=f"admin:af:act:ban:{uid}:{page}",
+                    style="danger",
+                    emoji_key="banned",
+                ),
+            ],
+            [
+                btn("Back to Flagged List", callback_data=f"admin:af:flagged:{page}", style="danger", emoji_key="back")
+            ],
+        ]
+    )
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:af:act:"))
+async def cb_admin_af_user_action(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    parts = callback.data.split(":")
+    action = parts[3]
+    uid = int(parts[4])
+    page = int(parts[5]) if len(parts) > 5 and parts[5].isdigit() else 0
+
+    if action == "whitelist":
+        await db.set_user_trust_status(uid, "whitelisted")
+        try:
+            await publish_user_event(uid, "tasks_updated", {"trust_status": "whitelisted"})
+        except Exception:
+            pass
+        await callback.answer(f"User {uid} whitelisted (marked organic)!", show_alert=True)
+    elif action == "ban":
+        await db.set_user_banned(uid, True)
+        await callback.answer(f"User {uid} has been banned.", show_alert=True)
+    else:
+        await db.set_user_trust_status(uid, "duplicate")
+        await callback.answer(f"User {uid} kept as duplicate.")
+
+    await _render_flagged_accounts_page(callback.message, db, page=page)
+
 
 

@@ -1160,6 +1160,15 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
             await _render_tasks_screen(callback, db, bot, page=0)
             return
 
+        from antifraud_service import check_task_antifraud_eligibility
+
+        af_ok, af_err = await check_task_antifraud_eligibility(
+            db, user, task, user.get("primary_device_id")
+        )
+        if not af_ok:
+            await callback.answer((af_err or "Task unavailable for this account.")[:195], show_alert=True)
+            return
+
         platform = (task.get("platform") or "telegram").lower()
 
         if platform == "twitter":
@@ -1238,6 +1247,17 @@ async def cb_task_verify(callback: CallbackQuery, db: Database, bot: Bot) -> Non
             await callback.answer("Task already completed or no longer available.", show_alert=True)
             await _render_tasks_screen(callback, db, bot, page=0)
             return
+
+        if user.get("primary_device_id"):
+            try:
+                await db.record_task_device_claim(
+                    task_id=task_id,
+                    device_id=user.get("primary_device_id"),
+                    user_id=user_id,
+                    ip_address=user.get("ip_address"),
+                )
+            except Exception as exc:
+                logger.debug("record_task_device_claim failed in bot handler: %s", exc)
 
         # Auto-close Task Channel post if this completion filled the last slot
         if result["max_users"] > 0 and result["current_users"] >= result["max_users"]:
@@ -1460,6 +1480,22 @@ async def msg_wallet_set(message: Message, db: Database, state: FSMContext) -> N
             f"<blockquote>{escape(err_msg)}</blockquote>",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[[btn("Cancel", callback_data="menu:wallet", style="danger", emoji_key="back")]]
+            ),
+        )
+        return
+
+    from antifraud_service import CONFLICT_IDENTITY_ERROR, check_and_lock_identity
+
+    id_type = "binance_uid" if method == "binance_uid" else "bep20_wallet"
+    lock_ok, _conflict_owner = await check_and_lock_identity(
+        db, message.from_user.id, id_type, destination
+    )
+    if not lock_ok:
+        await message.answer(
+            f"{e('error')} <b>Payout Destination Locked</b>\n\n"
+            f"<blockquote>{escape(CONFLICT_IDENTITY_ERROR)}</blockquote>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Back to Wallet", callback_data="menu:wallet", style="danger", emoji_key="back")]]
             ),
         )
         return
@@ -1720,6 +1756,17 @@ async def cb_wallet_confirm(
     except ValueError as exc:
         await state.clear()
         await callback.answer(str(exc), show_alert=True)
+        return
+
+    from antifraud_service import CONFLICT_IDENTITY_ERROR, check_and_lock_identity
+
+    id_type = "binance_uid" if method == "binance_uid" else "bep20_wallet"
+    lock_ok, _conflict_owner = await check_and_lock_identity(
+        db, user_id, id_type, destination
+    )
+    if not lock_ok:
+        await state.clear()
+        await callback.answer(CONFLICT_IDENTITY_ERROR[:195], show_alert=True)
         return
 
     wd = await db.create_withdrawal_atomic(

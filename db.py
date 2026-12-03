@@ -88,6 +88,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "streak_reminder_enabled": "true",
     "streak_reminder_time": "19:30",
     "streak_timezone": "Asia/Dhaka",
+    "antifraud_enabled": "true",
+    "antifraud_block_dup_referrals": "true",
+    "antifraud_one_claim_per_device": "true",
+    "antifraud_ip_duplicate_detection": "true",
+    "antifraud_vpn_check_enabled": "true",
+    "antifraud_payout_history_lock": "true",
+    "antifraud_default_allow_duplicates": "false",
 }
 
 
@@ -134,6 +141,7 @@ class Database:
         await self.run_phase_a1_migration()
         await self.run_phase_g1_migration()
         await self.run_phase_n1_migration()
+        await self.run_phase_af1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -425,6 +433,109 @@ class Database:
         except Exception as exc:
             logger.warning("Phase N-1 auto-migration skipped/failed: %s", exc)
 
+    async def run_phase_af1_migration(self) -> None:
+        """Safely apply Phase AF-1 Multi-Layer Anti-Fraud, Device Lock & Per-Task Organic Filter migration."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS trust_status TEXT DEFAULT 'organic'",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS duplicate_reason TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS primary_user_id BIGINT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS primary_device_id TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS hardware_hash TEXT",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS risk_score INT DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_vpn_flagged BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS allow_duplicates BOOLEAN DEFAULT FALSE",
+            """
+            CREATE TABLE IF NOT EXISTS user_devices (
+                id            BIGSERIAL PRIMARY KEY,
+                user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                device_id     TEXT NOT NULL,
+                hardware_hash TEXT,
+                ip_address    TEXT,
+                user_agent    TEXT,
+                first_seen_at TIMESTAMPTZ DEFAULT NOW(),
+                last_seen_at  TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (user_id, device_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_user_devices_device_first ON user_devices (device_id, first_seen_at ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_user_devices_hw_hash ON user_devices (hardware_hash)",
+            "CREATE INDEX IF NOT EXISTS idx_user_devices_ip ON user_devices (ip_address)",
+            """
+            CREATE TABLE IF NOT EXISTS task_device_claims (
+                id         BIGSERIAL PRIMARY KEY,
+                task_id    BIGINT NOT NULL,
+                device_id  TEXT NOT NULL,
+                user_id    BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                ip_address TEXT,
+                created_at TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (task_id, device_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_task_device_claims_created ON task_device_claims (created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS payout_identity_locks (
+                id             BIGSERIAL PRIMARY KEY,
+                identity_type  TEXT NOT NULL,
+                identity_value TEXT NOT NULL,
+                owner_user_id  BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                created_at     TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (identity_type, identity_value)
+            )
+            """,
+            """
+            INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+            SELECT 'bep20_wallet', LOWER(TRIM(wallet_bep20)), user_id
+            FROM users
+            WHERE wallet_bep20 IS NOT NULL AND TRIM(wallet_bep20) <> ''
+            ORDER BY created_at ASC
+            ON CONFLICT (identity_type, identity_value) DO NOTHING
+            """,
+            """
+            INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+            SELECT 'binance_uid', LOWER(TRIM(binance_uid)), user_id
+            FROM users
+            WHERE binance_uid IS NOT NULL AND TRIM(binance_uid) <> ''
+            ORDER BY created_at ASC
+            ON CONFLICT (identity_type, identity_value) DO NOTHING
+            """,
+            """
+            INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+            SELECT 'x_account', LOWER(TRIM(LTRIM(x_username, '@'))), user_id
+            FROM user_x_accounts
+            WHERE x_username IS NOT NULL AND TRIM(x_username) <> ''
+            ORDER BY verified_at ASC
+            ON CONFLICT (identity_type, identity_value) DO NOTHING
+            """,
+            """
+            INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+            SELECT 'tiktok_account', LOWER(TRIM(LTRIM(tt_username, '@'))), user_id
+            FROM user_tiktok_accounts
+            WHERE tt_username IS NOT NULL AND TRIM(tt_username) <> ''
+            ORDER BY verified_at ASC
+            ON CONFLICT (identity_type, identity_value) DO NOTHING
+            """,
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('antifraud_enabled', 'true'),
+                ('antifraud_block_dup_referrals', 'true'),
+                ('antifraud_one_claim_per_device', 'true'),
+                ('antifraud_ip_duplicate_detection', 'true'),
+                ('antifraud_vpn_check_enabled', 'true'),
+                ('antifraud_payout_history_lock', 'true'),
+                ('antifraud_default_allow_duplicates', 'false')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase AF-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase AF-1 auto-migration skipped/failed: %s", exc)
+
     async def close(self) -> None:
         set_realtime_redis(None)
         if self.pool:
@@ -636,9 +747,38 @@ class Database:
             return False
 
         # Strict IP Verification guard: block referral reward if unverified or duplicate IP
+        # (whitelisted accounts override prior duplicate IP flag)
+        trust_status = (user.get("trust_status") or "organic").lower()
         if settings.get("ip_verify_enabled", "true").lower() == "true":
-            if not user.get("ip_verified") or user.get("ip_is_duplicate"):
+            if not user.get("ip_verified") or (user.get("ip_is_duplicate") and trust_status != "whitelisted"):
                 return False
+
+        # Multi-Layer Anti-Fraud duplicate & self-referral guard
+        try:
+            from antifraud_service import should_block_referral_bonus
+
+            blocked, block_reason = await should_block_referral_bonus(
+                self, user_id, int(user["referrer_id"])
+            )
+            if blocked:
+                await self.pool.execute(
+                    """
+                    UPDATE users
+                    SET referral_blocked_reason = COALESCE(referral_blocked_reason, $2)
+                    WHERE user_id = $1
+                    """,
+                    user_id,
+                    block_reason or "antifraud_duplicate",
+                )
+                logger.info(
+                    "Blocked simple referral credit for referee=%s (referrer=%s): %s",
+                    user_id,
+                    user["referrer_id"],
+                    block_reason,
+                )
+                return False
+        except Exception as exc:
+            logger.debug("Anti-fraud referral check skipped for %s: %s", user_id, exc)
 
         condition = settings.get("ref_condition", "BOTH").upper()
         reward = Decimal(settings.get("ref_reward", "0.05"))
@@ -725,13 +865,37 @@ class Database:
     # Tasks & User Tasks (Phase 2)
     # ------------------------------------------------------------------
     async def get_available_tasks_for_user(
-        self, user_id: int, include_x: bool = True, include_tiktok: bool = True
+        self,
+        user_id: int,
+        include_x: bool = True,
+        include_tiktok: bool = True,
+        device_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         assert self.pool is not None
+        settings = await self.get_all_settings()
+        af_enabled = settings.get("antifraud_enabled", "true").lower() == "true"
+        one_claim_per_device = (
+            af_enabled
+            and settings.get("antifraud_one_claim_per_device", "true").lower() == "true"
+        )
+
+        is_duplicate_user = False
+        eff_device_id = (device_id or "").strip() or None
+        if af_enabled:
+            u_row = await self.pool.fetchrow(
+                "SELECT COALESCE(trust_status, 'organic') AS trust_status, primary_device_id FROM users WHERE user_id = $1",
+                int(user_id),
+            )
+            if u_row:
+                is_duplicate_user = (u_row["trust_status"] or "organic").lower() == "duplicate"
+                if not eff_device_id and u_row["primary_device_id"]:
+                    eff_device_id = str(u_row["primary_device_id"]).strip() or None
+
         rows = await self.pool.fetch(
             """
             SELECT t.id, t.chat_id, t.title, t.invite_link, t.reward,
                    t.stay_hours, t.max_users, t.current_users, t.is_active,
+                   COALESCE(t.allow_duplicates, FALSE) AS allow_duplicates,
                    COALESCE(t.platform, 'telegram') AS platform,
                    COALESCE(t.task_type, 'tg_join') AS task_type,
                    t.target_x_handle,
@@ -751,6 +915,20 @@ class Database:
                   OR ($3::BOOLEAN AND COALESCE(t.platform, 'telegram') = 'tiktok')
               )
               AND (t.max_users = 0 OR t.current_users < t.max_users)
+              AND (
+                  NOT $4::BOOLEAN
+                  OR COALESCE(t.allow_duplicates, FALSE) = TRUE
+              )
+              AND (
+                  NOT $5::BOOLEAN
+                  OR $6::TEXT IS NULL
+                  OR COALESCE(t.allow_duplicates, FALSE) = TRUE
+                  OR NOT EXISTS (
+                      SELECT 1 FROM task_device_claims tdc
+                      WHERE tdc.task_id = t.id
+                        AND tdc.device_id = $6::TEXT
+                  )
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM user_tasks ut
                   WHERE ut.user_id = $1 AND ut.task_id = t.id
@@ -760,6 +938,9 @@ class Database:
             user_id,
             include_x,
             include_tiktok,
+            is_duplicate_user,
+            one_claim_per_device,
+            eff_device_id,
         )
         return [dict(r) for r in rows]
 
@@ -1326,8 +1507,13 @@ class Database:
         target_tt_video_id: Optional[str] = None,
         min_likes: int = 0,
         min_videos: int = 0,
+        allow_duplicates: Optional[bool] = None,
     ) -> dict[str, Any]:
         assert self.pool is not None
+        if allow_duplicates is None:
+            default_allow = await self.get_setting("antifraud_default_allow_duplicates", "false")
+            allow_duplicates = default_allow.lower() == "true"
+
         row = await self.pool.fetchrow(
             """
             INSERT INTO tasks (
@@ -1335,12 +1521,12 @@ class Database:
                 platform, task_type, target_x_handle, target_tweet_id,
                 min_followers, min_account_age_days,
                 target_tt_handle, target_tt_sec_uid, target_tt_video_id,
-                min_likes, min_videos
+                min_likes, min_videos, allow_duplicates
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, TRUE,
                 $7, $8, $9, $10, $11, $12,
-                $13, $14, $15, $16, $17
+                $13, $14, $15, $16, $17, $18
             )
             RETURNING *
             """,
@@ -1361,6 +1547,7 @@ class Database:
             target_tt_video_id,
             int(min_likes),
             int(min_videos),
+            bool(allow_duplicates),
         )
         return dict(row)
 
@@ -1369,6 +1556,13 @@ class Database:
         return await self.pool.fetchval(
             "UPDATE tasks SET is_active = NOT is_active WHERE id = $1 RETURNING is_active",
             task_id,
+        )
+
+    async def toggle_task_allow_duplicates(self, task_id: int) -> Optional[bool]:
+        assert self.pool is not None
+        return await self.pool.fetchval(
+            "UPDATE tasks SET allow_duplicates = NOT COALESCE(allow_duplicates, FALSE) WHERE id = $1 RETURNING allow_duplicates",
+            int(task_id),
         )
 
     async def delete_task(self, task_id: int) -> bool:
@@ -2321,13 +2515,24 @@ class Database:
         """
         Query eligible non-banned users with notify_tasks = TRUE who have NOT yet
         completed/submitted `task_id`, filtered by `audience_filter`.
+        Automatically excludes `'duplicate'` users when task has `allow_duplicates = FALSE`.
         """
         assert self.pool is not None
         filt = (audience_filter or "all").strip().lower()
 
+        af_enabled = (await self.get_setting("antifraud_enabled", "true")).lower() == "true"
+        task_row = await self.pool.fetchrow(
+            "SELECT COALESCE(allow_duplicates, FALSE) AS allow_duplicates FROM tasks WHERE id = $1",
+            int(task_id),
+        )
+        exclude_duplicates = af_enabled and (not bool(task_row["allow_duplicates"]) if task_row else True)
+
         extra_clause = ""
+        if exclude_duplicates:
+            extra_clause += "\n              AND COALESCE(u.trust_status, 'organic') <> 'duplicate'\n"
+
         if filt == "active_7d":
-            extra_clause = """
+            extra_clause += """
               AND (
                   COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '7 days'
                   OR u.last_checkin_date >= CURRENT_DATE - 7
@@ -2338,7 +2543,7 @@ class Database:
               )
             """
         elif filt == "active_30d":
-            extra_clause = """
+            extra_clause += """
               AND (
                   COALESCE(u.last_active_at, u.created_at) >= NOW() - INTERVAL '30 days'
                   OR u.last_checkin_date >= CURRENT_DATE - 30
@@ -2349,13 +2554,13 @@ class Database:
               )
             """
         elif filt == "x_verified":
-            extra_clause = """
+            extra_clause += """
               AND EXISTS (
                   SELECT 1 FROM user_x_accounts ux WHERE ux.user_id = u.user_id
               )
             """
         elif filt == "tiktok_verified":
-            extra_clause = """
+            extra_clause += """
               AND EXISTS (
                   SELECT 1 FROM user_tiktok_accounts utt WHERE utt.user_id = u.user_id
               )
@@ -2381,6 +2586,13 @@ class Database:
     async def get_task_alert_audience_counts(self, task_id: int) -> dict[str, int]:
         """Return live eligible recipient counts for each task alert audience filter."""
         assert self.pool is not None
+        af_enabled = (await self.get_setting("antifraud_enabled", "true")).lower() == "true"
+        task_row = await self.pool.fetchrow(
+            "SELECT COALESCE(allow_duplicates, FALSE) AS allow_duplicates FROM tasks WHERE id = $1",
+            int(task_id),
+        )
+        exclude_duplicates = af_enabled and (not bool(task_row["allow_duplicates"]) if task_row else True)
+
         row = await self.pool.fetchrow(
             """
             WITH eligible AS (
@@ -2391,6 +2603,7 @@ class Database:
                 FROM users u
                 WHERE u.is_banned = FALSE
                   AND COALESCE(u.notify_tasks, TRUE) = TRUE
+                  AND (NOT $2::BOOLEAN OR COALESCE(u.trust_status, 'organic') <> 'duplicate')
                   AND NOT EXISTS (
                       SELECT 1 FROM user_tasks ut
                       WHERE ut.user_id = u.user_id AND ut.task_id = $1
@@ -2429,6 +2642,7 @@ class Database:
             FROM eligible
             """,
             int(task_id),
+            exclude_duplicates,
         )
         if not row:
             return {
@@ -2556,6 +2770,411 @@ class Database:
             "longest_active_streak": int(row["longest_active_streak"] or 0),
             "all_time_best_streak": int(row["all_time_best_streak"] or 0),
         }
+
+    # ------------------------------------------------------------------
+    # Phase AF-1: Multi-Layer Anti-Fraud, Persistent Device Lock & Payout Locks
+    # ------------------------------------------------------------------
+    async def get_earliest_registered_device_id(
+        self, device_ids: list[str]
+    ) -> Optional[str]:
+        assert self.pool is not None
+        cleaned = [d.strip() for d in device_ids if d and d.strip()]
+        if not cleaned:
+            return None
+        row = await self.pool.fetchrow(
+            """
+            SELECT device_id
+            FROM user_devices
+            WHERE device_id = ANY($1::TEXT[])
+            ORDER BY first_seen_at ASC
+            LIMIT 1
+            """,
+            cleaned,
+        )
+        return str(row["device_id"]) if row else None
+
+    async def upsert_user_device(
+        self,
+        user_id: int,
+        device_id: str,
+        hardware_hash: Optional[str] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> None:
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_devices (
+                    user_id, device_id, hardware_hash, ip_address, user_agent, first_seen_at, last_seen_at
+                )
+                VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
+                ON CONFLICT (user_id, device_id) DO UPDATE SET
+                    hardware_hash = COALESCE(EXCLUDED.hardware_hash, user_devices.hardware_hash),
+                    ip_address    = COALESCE(EXCLUDED.ip_address, user_devices.ip_address),
+                    user_agent    = COALESCE(EXCLUDED.user_agent, user_devices.user_agent),
+                    last_seen_at  = NOW()
+                """,
+                int(user_id),
+                device_id,
+                hardware_hash,
+                ip_address,
+                user_agent,
+            )
+            await conn.execute(
+                """
+                UPDATE users
+                SET primary_device_id = COALESCE(primary_device_id, $2),
+                    hardware_hash = COALESCE($3, hardware_hash)
+                WHERE user_id = $1
+                """,
+                int(user_id),
+                device_id,
+                hardware_hash,
+            )
+
+    async def get_users_for_device(self, device_id: str) -> list[int]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT user_id
+            FROM user_devices
+            WHERE device_id = $1
+            ORDER BY first_seen_at ASC, id ASC
+            """,
+            device_id,
+        )
+        return [int(r["user_id"]) for r in rows]
+
+    async def get_recent_ip_device_peers(
+        self,
+        ip_address: str,
+        exclude_user_id: int,
+        hours: int = 24,
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT DISTINCT ON (ud.user_id)
+                   ud.user_id,
+                   ud.hardware_hash,
+                   ud.first_seen_at,
+                   u.referrer_id
+            FROM user_devices ud
+            JOIN users u ON u.user_id = ud.user_id
+            WHERE ud.ip_address = $1
+              AND ud.user_id <> $2
+              AND ud.last_seen_at >= NOW() - ($3 * INTERVAL '1 hour')
+            ORDER BY ud.user_id, ud.first_seen_at ASC
+            """,
+            ip_address,
+            int(exclude_user_id),
+            int(hours),
+        )
+        result = [dict(r) for r in rows]
+        result.sort(key=lambda r: r.get("first_seen_at") or datetime.min)
+        return result
+
+    async def user_has_hardware_hash(self, user_id: int, hardware_hash: str) -> bool:
+        assert self.pool is not None
+        val = await self.pool.fetchval(
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM users WHERE user_id = $1 AND LOWER(hardware_hash) = LOWER($2)
+                UNION ALL
+                SELECT 1 FROM user_devices WHERE user_id = $1 AND LOWER(hardware_hash) = LOWER($2)
+            )
+            """,
+            int(user_id),
+            hardware_hash,
+        )
+        return bool(val)
+
+    async def update_user_antifraud_state(
+        self,
+        user_id: int,
+        trust_status: Optional[str] = None,
+        duplicate_reason: Optional[str] = None,
+        primary_user_id: Optional[int] = None,
+        min_risk_score: int = 0,
+        is_vpn_flagged: bool = False,
+    ) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            UPDATE users
+            SET trust_status = CASE
+                    WHEN COALESCE(trust_status, 'organic') = 'whitelisted' THEN 'whitelisted'
+                    WHEN $2::TEXT IS NOT NULL THEN $2::TEXT
+                    ELSE COALESCE(trust_status, 'organic')
+                END,
+                duplicate_reason = CASE
+                    WHEN COALESCE(trust_status, 'organic') = 'whitelisted' THEN duplicate_reason
+                    ELSE COALESCE(duplicate_reason, $3::TEXT)
+                END,
+                primary_user_id = CASE
+                    WHEN COALESCE(trust_status, 'organic') = 'whitelisted' THEN primary_user_id
+                    ELSE COALESCE(primary_user_id, $4::BIGINT)
+                END,
+                risk_score = LEAST(100, GREATEST(COALESCE(risk_score, 0), $5::INT)),
+                is_vpn_flagged = COALESCE(is_vpn_flagged, FALSE) OR $6::BOOLEAN
+            WHERE user_id = $1
+            """,
+            int(user_id),
+            trust_status,
+            duplicate_reason,
+            int(primary_user_id) if primary_user_id is not None else None,
+            int(min_risk_score),
+            bool(is_vpn_flagged),
+        )
+
+    async def claim_or_get_payout_identity_lock(
+        self,
+        identity_type: str,
+        identity_value: str,
+        user_id: int,
+    ) -> Optional[int]:
+        """
+        Atomically insert a permanent lock row if unused, and return the authoritative owner_user_id.
+        """
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (identity_type, identity_value) DO NOTHING
+                """,
+                identity_type,
+                identity_value,
+                int(user_id),
+            )
+            owner_id = await conn.fetchval(
+                """
+                SELECT owner_user_id
+                FROM payout_identity_locks
+                WHERE identity_type = $1 AND identity_value = $2
+                """,
+                identity_type,
+                identity_value,
+            )
+            return int(owner_id) if owner_id is not None else None
+
+    async def flag_shared_payout_conflict(
+        self, user_id: int, conflict_owner_id: int
+    ) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            UPDATE users
+            SET risk_score = LEAST(100, COALESCE(risk_score, 0) + 40),
+                trust_status = CASE
+                    WHEN COALESCE(trust_status, 'organic') = 'whitelisted' THEN 'whitelisted'
+                    ELSE 'duplicate'
+                END,
+                duplicate_reason = CASE
+                    WHEN COALESCE(trust_status, 'organic') = 'whitelisted' THEN duplicate_reason
+                    ELSE COALESCE(duplicate_reason, 'shared_payout')
+                END,
+                primary_user_id = CASE
+                    WHEN COALESCE(trust_status, 'organic') = 'whitelisted' THEN primary_user_id
+                    ELSE COALESCE(primary_user_id, $2)
+                END
+            WHERE user_id = $1
+            """,
+            int(user_id),
+            int(conflict_owner_id),
+        )
+
+    async def users_share_device(self, user_a: int, user_b: int) -> bool:
+        assert self.pool is not None
+        val = await self.pool.fetchval(
+            """
+            SELECT EXISTS(
+                SELECT 1
+                FROM user_devices a
+                JOIN user_devices b ON a.device_id = b.device_id
+                WHERE a.user_id = $1 AND b.user_id = $2
+            )
+            """,
+            int(user_a),
+            int(user_b),
+        )
+        return bool(val)
+
+    async def users_share_hardware_and_ip(self, user_a: int, user_b: int) -> bool:
+        assert self.pool is not None
+        val = await self.pool.fetchval(
+            """
+            SELECT EXISTS(
+                SELECT 1
+                FROM user_devices a
+                JOIN user_devices b
+                  ON a.hardware_hash IS NOT NULL
+                 AND LOWER(a.hardware_hash) = LOWER(b.hardware_hash)
+                 AND (
+                     (a.ip_address IS NOT NULL AND a.ip_address = b.ip_address)
+                     OR (a.last_seen_at >= NOW() - INTERVAL '7 days' AND b.last_seen_at >= NOW() - INTERVAL '7 days')
+                 )
+                WHERE a.user_id = $1 AND b.user_id = $2
+            )
+            """,
+            int(user_a),
+            int(user_b),
+        )
+        return bool(val)
+
+    async def get_task_device_claim_owner(
+        self, task_id: int, device_id: str
+    ) -> Optional[int]:
+        assert self.pool is not None
+        owner = await self.pool.fetchval(
+            """
+            SELECT user_id
+            FROM task_device_claims
+            WHERE task_id = $1 AND device_id = $2
+            """,
+            int(task_id),
+            device_id,
+        )
+        return int(owner) if owner is not None else None
+
+    async def record_task_device_claim(
+        self,
+        task_id: int,
+        device_id: Optional[str],
+        user_id: int,
+        ip_address: Optional[str] = None,
+    ) -> None:
+        if not device_id:
+            return
+        assert self.pool is not None
+        await self.pool.execute(
+            """
+            INSERT INTO task_device_claims (task_id, device_id, user_id, ip_address)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (task_id, device_id) DO NOTHING
+            """,
+            int(task_id),
+            device_id,
+            int(user_id),
+            ip_address,
+        )
+
+    async def get_antifraud_admin_stats(self) -> dict[str, int]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                (SELECT COUNT(*)::INT FROM users WHERE COALESCE(trust_status, 'organic') = 'organic') AS organic_users,
+                (SELECT COUNT(*)::INT FROM users WHERE COALESCE(trust_status, 'organic') = 'duplicate') AS duplicate_users,
+                (SELECT COUNT(*)::INT FROM users WHERE COALESCE(trust_status, 'organic') = 'whitelisted') AS whitelisted_users,
+                (SELECT COUNT(*)::INT FROM payout_identity_locks) AS locked_payout_identities
+            """
+        )
+        if not row:
+            return {
+                "organic_users": 0,
+                "duplicate_users": 0,
+                "whitelisted_users": 0,
+                "locked_payout_identities": 0,
+            }
+        return {
+            "organic_users": int(row["organic_users"] or 0),
+            "duplicate_users": int(row["duplicate_users"] or 0),
+            "whitelisted_users": int(row["whitelisted_users"] or 0),
+            "locked_payout_identities": int(row["locked_payout_identities"] or 0),
+        }
+
+    async def get_flagged_duplicate_users(
+        self, limit: int = 8, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int]:
+        assert self.pool is not None
+        total = await self.pool.fetchval(
+            "SELECT COUNT(*)::INT FROM users WHERE COALESCE(trust_status, 'organic') = 'duplicate'"
+        )
+        rows = await self.pool.fetch(
+            """
+            SELECT u.user_id,
+                   u.username,
+                   u.full_name,
+                   u.duplicate_reason,
+                   COALESCE(u.risk_score, 0) AS risk_score,
+                   u.primary_user_id,
+                   u.primary_device_id,
+                   COALESCE(u.is_vpn_flagged, FALSE) AS is_vpn_flagged,
+                   u.is_banned,
+                   u.created_at,
+                   (
+                       SELECT COUNT(DISTINCT ud2.user_id)::INT
+                       FROM user_devices ud2
+                       WHERE ud2.device_id = u.primary_device_id
+                   ) AS device_cluster_count
+            FROM users u
+            WHERE COALESCE(u.trust_status, 'organic') = 'duplicate'
+            ORDER BY COALESCE(u.risk_score, 0) DESC, u.created_at DESC
+            LIMIT $1 OFFSET $2
+            """,
+            int(limit),
+            int(offset),
+        )
+        return [dict(r) for r in rows], int(total or 0)
+
+    async def get_flagged_user_detail(self, user_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT u.*,
+                   (
+                       SELECT COUNT(DISTINCT ud2.user_id)::INT
+                       FROM user_devices ud2
+                       WHERE ud2.device_id = u.primary_device_id
+                   ) AS device_cluster_count
+            FROM users u
+            WHERE u.user_id = $1
+            """,
+            int(user_id),
+        )
+        return dict(row) if row else None
+
+    async def set_user_trust_status(
+        self, user_id: int, trust_status: str
+    ) -> bool:
+        assert self.pool is not None
+        status_norm = trust_status.strip().lower()
+        if status_norm not in ("organic", "duplicate", "whitelisted"):
+            return False
+        if status_norm == "whitelisted":
+            res = await self.pool.execute(
+                """
+                UPDATE users
+                SET trust_status = 'whitelisted',
+                    ip_is_duplicate = FALSE
+                WHERE user_id = $1
+                """,
+                int(user_id),
+            )
+        else:
+            res = await self.pool.execute(
+                """
+                UPDATE users
+                SET trust_status = $2
+                WHERE user_id = $1
+                """,
+                int(user_id),
+                status_norm,
+            )
+        return res.endswith("1")
+
+    async def set_user_banned(self, user_id: int, banned: bool = True) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            "UPDATE users SET is_banned = $2 WHERE user_id = $1",
+            int(user_id),
+            bool(banned),
+        )
+        return res.endswith("1")
+
 
 
 

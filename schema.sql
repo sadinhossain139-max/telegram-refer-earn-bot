@@ -359,4 +359,94 @@ INSERT INTO settings (key, value) VALUES
     ('streak_timezone', 'Asia/Dhaka')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase AF-1 Migration: Multi-Layer Anti-Fraud, Device Lock & Per-Task Organic Filter
+-- ------------------------------------------------------------------
+ALTER TABLE users ADD COLUMN IF NOT EXISTS trust_status TEXT DEFAULT 'organic';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS duplicate_reason TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS primary_user_id BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS primary_device_id TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS hardware_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS risk_score INT DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_vpn_flagged BOOLEAN DEFAULT FALSE;
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS allow_duplicates BOOLEAN DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS user_devices (
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    device_id     TEXT NOT NULL,
+    hardware_hash TEXT,
+    ip_address    TEXT,
+    user_agent    TEXT,
+    first_seen_at TIMESTAMPTZ DEFAULT NOW(),
+    last_seen_at  TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (user_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_devices_device_first ON user_devices (device_id, first_seen_at ASC);
+CREATE INDEX IF NOT EXISTS idx_user_devices_hw_hash ON user_devices (hardware_hash);
+CREATE INDEX IF NOT EXISTS idx_user_devices_ip ON user_devices (ip_address);
+
+CREATE TABLE IF NOT EXISTS task_device_claims (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL,
+    device_id  TEXT NOT NULL,
+    user_id    BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    ip_address TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (task_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_device_claims_created ON task_device_claims (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS payout_identity_locks (
+    id             BIGSERIAL PRIMARY KEY,
+    identity_type  TEXT NOT NULL,
+    identity_value TEXT NOT NULL,
+    owner_user_id  BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at     TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (identity_type, identity_value)
+);
+
+-- Backfill existing wallets, Binance UIDs, and verified X/TikTok handles into payout_identity_locks
+INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+SELECT 'bep20_wallet', LOWER(TRIM(wallet_bep20)), user_id
+FROM users
+WHERE wallet_bep20 IS NOT NULL AND TRIM(wallet_bep20) <> ''
+ORDER BY created_at ASC
+ON CONFLICT (identity_type, identity_value) DO NOTHING;
+
+INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+SELECT 'binance_uid', LOWER(TRIM(binance_uid)), user_id
+FROM users
+WHERE binance_uid IS NOT NULL AND TRIM(binance_uid) <> ''
+ORDER BY created_at ASC
+ON CONFLICT (identity_type, identity_value) DO NOTHING;
+
+INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+SELECT 'x_account', LOWER(TRIM(LTRIM(x_username, '@'))), user_id
+FROM user_x_accounts
+WHERE x_username IS NOT NULL AND TRIM(x_username) <> ''
+ORDER BY verified_at ASC
+ON CONFLICT (identity_type, identity_value) DO NOTHING;
+
+INSERT INTO payout_identity_locks (identity_type, identity_value, owner_user_id)
+SELECT 'tiktok_account', LOWER(TRIM(LTRIM(tt_username, '@'))), user_id
+FROM user_tiktok_accounts
+WHERE tt_username IS NOT NULL AND TRIM(tt_username) <> ''
+ORDER BY verified_at ASC
+ON CONFLICT (identity_type, identity_value) DO NOTHING;
+
+INSERT INTO settings (key, value) VALUES
+    ('antifraud_enabled', 'true'),
+    ('antifraud_block_dup_referrals', 'true'),
+    ('antifraud_one_claim_per_device', 'true'),
+    ('antifraud_ip_duplicate_detection', 'true'),
+    ('antifraud_vpn_check_enabled', 'true'),
+    ('antifraud_payout_history_lock', 'true'),
+    ('antifraud_default_allow_duplicates', 'false')
+ON CONFLICT (key) DO NOTHING;
+
+
 
