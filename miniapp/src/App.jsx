@@ -634,16 +634,20 @@ function TaskMineApp({ preferences, setPreferences }) {
         );
         refreshWithdrawals();
 
-        if (payload.status === "approved") {
+        if (payload.status === "approved" || payload.status === "paid") {
+          const isXr = String(payload.payment_method || "").toLowerCase() === "xrocket";
           haptic("success");
           pushToast({
             type: "success",
-            title: `Payout #${payload.id} Paid!`,
-            message: "Your USDT (BEP-20) withdrawal has been sent.",
-            actionLabel: payload.tx_hash ? "View on BscScan" : undefined,
-            onAction: payload.tx_hash
-              ? () => openExternalLink(`https://bscscan.com/tx/${payload.tx_hash}`)
-              : undefined,
+            title: isXr ? `Instant Payout #${payload.id} Paid! ⚡` : `Payout #${payload.id} Paid!`,
+            message: isXr
+              ? "Your USDT payout has been sent to your Telegram @xRocket wallet."
+              : "Your USDT withdrawal has been sent.",
+            actionLabel: !isXr && payload.tx_hash ? "View on BscScan" : undefined,
+            onAction:
+              !isXr && payload.tx_hash
+                ? () => openExternalLink(`https://bscscan.com/tx/${payload.tx_hash}`)
+                : undefined,
           });
         } else if (payload.status === "rejected") {
           haptic("warning");

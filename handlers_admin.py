@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import secrets
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape
@@ -56,6 +57,13 @@ from x_service import (
     XServiceError,
     extract_tweet_id,
     extract_x_handle,
+)
+from xrocket_service import (
+    DEFAULT_XROCKET_BASE_URL,
+    check_xrocket_connection,
+    execute_xrocket_payout,
+    get_xrocket_settings,
+    mask_secret_tail,
 )
 from tiktok_provider import TikTokProviderError, get_tiktok_provider
 from tiktok_service import (
@@ -146,6 +154,12 @@ class AdminStates(StatesGroup):
     order_reject_reason = State()
     order_pkg_edit_value = State()
     order_setting_edit = State()
+    # Phase XR-1: xRocket Pay API Auto-Payout Hub FSM states
+    xr_api_key = State()
+    xr_min_withdraw = State()
+    xr_max_auto_amount = State()
+    xr_webhook_secret = State()
+    xr_api_base_url = State()
 
 
 # ------------------------------------------------------------------
@@ -252,6 +266,12 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
                     callback_data="admin:wd:page:0",
                     style="success",
                     emoji_key="withdraw",
+                ),
+                btn(
+                    "xRocket Auto-Payout",
+                    callback_data="admin:xrocket",
+                    style="primary",
+                    emoji_key="rocket",
                 ),
             ],
             [
@@ -639,9 +659,12 @@ async def cb_admin_wd_queue(
         markup = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
+                    btn("xRocket Auto-Payout", callback_data="admin:xrocket", style="success", emoji_key="rocket"),
+                ],
+                [
                     btn("Refresh", callback_data="admin:wd:page:0", style="primary", emoji_key="refresh"),
                     btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
-                ]
+                ],
             ]
         )
         await _safe_edit(callback.message, text, markup)
@@ -654,18 +677,27 @@ async def cb_admin_wd_queue(
     uname = f"@{wd['username']}" if wd.get("username") else "N/A"
     method = normalize_payment_method(wd.get("payment_method") or "bep20")
     is_uid = method == "binance_uid"
+    is_xrocket = method == "xrocket"
     gross = Decimal(wd["amount"])
     fee = Decimal(wd.get("fee_amount") or 0)
     net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
     method_title = format_method_title(method, fee)
-    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
-    copy_label = "Copy Binance UID" if is_uid else "Copy BEP-20 Address"
+    dest_label = "Telegram ID" if is_xrocket else ("Binance UID" if is_uid else "BEP-20 Address")
+    copy_label = "Copy Telegram ID" if is_xrocket else ("Copy Binance UID" if is_uid else "Copy BEP-20 Address")
+    trust_line = ""
+    err_line = ""
+    if is_xrocket:
+        trust = str(wd.get("trust_status") or "organic")
+        trust_line = f"{e('shield')} <b>Trust Status:</b> <code>{escape(trust)}</code>\n"
+        if wd.get("provider_error"):
+            err_line = f"\n{e('warning')} <b>Last xRocket Note:</b> <code>{escape(str(wd['provider_error'])[:180])}</code>"
 
     text = (
         f"{e('withdraw')} <b>Pending Withdrawal #{wd['id']}</b>\n\n"
         f"<blockquote>"
         f"{e('user')} <b>User:</b> {escape(wd.get('full_name') or 'User')} ({escape(uname)})\n"
         f"<b>User ID:</b> <code>{wd['user_id']}</code>\n"
+        f"{trust_line}"
         f"<b>Balance:</b> <code>${Decimal(wd['balance']):.4f}</code> | "
         f"<b>Earned:</b> <code>${Decimal(wd['total_earned']):.4f}</code>\n"
         f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
@@ -673,13 +705,31 @@ async def cb_admin_wd_queue(
         f"{e('usdt')} <b>Gross:</b> <code>${gross:.4f}</code> | <b>Fee:</b> <code>${fee:.4f}</code>\n"
         f"{e('money_bag')} <b>Net to Send:</b> <code>${net:.4f} USDT</code>\n"
         f"<b>{dest_label}:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
+        f"{err_line}"
         f"</blockquote>"
     )
 
     rows = [
         [btn(copy_label, copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
     ]
-    if is_uid:
+    if is_xrocket:
+        rows.append(
+            [
+                btn(
+                    "Pay Now via xRocket ⚡",
+                    callback_data=f"wd_xrocket_pay:{wd['id']}",
+                    style="success",
+                    emoji_key="rocket",
+                )
+            ]
+        )
+        rows.append(
+            [
+                btn("Manual Paid", callback_data=f"wd_approve_notx:{wd['id']}", style="primary", emoji_key="success"),
+                btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
+            ]
+        )
+    elif is_uid:
         rows.append(
             [
                 btn("1-Tap Instant Approve", callback_data=f"wd_approve_notx:{wd['id']}", style="success", emoji_key="success"),
@@ -702,7 +752,12 @@ async def cb_admin_wd_queue(
                 btn("Next", callback_data=f"admin:wd:page:{(idx + 1) % len(pending)}", style="primary", emoji_key="next"),
             ]
         )
-    rows.append([btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back")])
+    rows.append(
+        [
+            btn("xRocket Hub", callback_data="admin:xrocket", style="primary", emoji_key="rocket"),
+            btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+        ]
+    )
 
     await _safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=rows))
     await callback.answer()
@@ -7122,6 +7177,576 @@ async def msg_admin_order_setting_edit(
     else:
         text, kb = await _build_order_addons_view(db)
     await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# ==================================================================
+# Phase XR-1: xRocket Pay API Auto-Payout Hub & 1-Tap Payout Handler
+# ==================================================================
+def _xrocket_cancel_kb(back_cb: str = "admin:xrocket") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Cancel", callback_data=back_cb, style="danger", emoji_key="back")]
+        ]
+    )
+
+
+async def _build_xrocket_hub(
+    db: Database,
+    extra_banner: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    cfg = await get_xrocket_settings(db)
+    enabled = cfg["enabled"] == "true"
+    mode = cfg["payout_mode"]
+    require_organic = cfg["require_organic"] == "true"
+    api_key_masked = mask_secret_tail(cfg["api_key"])
+    webhook_secret_label = "Custom Set" if cfg["webhook_secret"] else "Using API Key HMAC"
+    base_host = (config.webhook_url or "").strip().rstrip("/") or "https://your-domain.onrender.com"
+    webhook_url = f"{base_host}/webhook/xrocket"
+
+    try:
+        min_wd = Decimal(cfg["min_withdraw"])
+    except Exception:
+        min_wd = Decimal("0.10")
+    try:
+        max_cap = Decimal(cfg["max_auto_amount"])
+    except Exception:
+        max_cap = Decimal("2.00")
+    try:
+        fee_pct = Decimal(cfg["fee_pct"])
+    except Exception:
+        fee_pct = Decimal("0")
+
+    mode_display = (
+        f"Instant Auto (Organic ≤ ${max_cap:.2f})"
+        if mode == "auto_guarded"
+        else "1-Tap Admin Approve"
+    )
+    status_display = "ON 🟢" if enabled else "OFF 🔴"
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+
+    text = (
+        f"{e('rocket')} <b>xRocket Auto-Payout Hub</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"<b>Status:</b> <b>{status_display}</b>\n"
+        f"<b>API Key:</b> <code>{escape(api_key_masked)}</code>\n"
+        f"<b>Payout Mode:</b> <b>{escape(mode_display)}</b>\n"
+        f"<b>Min Withdraw:</b> <code>${min_wd:.2f}</code> | "
+        f"<b>Auto-Payout Max Cap:</b> <code>${max_cap:.2f}</code> | "
+        f"<b>Fee:</b> <code>{fee_pct:g}%</code>\n"
+        f"<b>Organic-Only Auto Guard:</b> <b>{'ON' if require_organic else 'OFF'}</b>\n"
+        f"<b>API Base URL:</b> <code>{escape(cfg['api_base_url'])}</code>\n"
+        f"<b>Webhook URL:</b> <code>{escape(webhook_url)}</code>\n"
+        f"<b>Webhook Secret:</b> <b>{webhook_secret_label}</b>"
+        f"</blockquote>"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"xRocket: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:xr:toggle_enabled",
+                    style="success" if enabled else "danger",
+                    emoji_key="live" if enabled else "error",
+                ),
+                btn(
+                    f"Mode: {'Auto' if mode == 'auto_guarded' else 'Manual'}",
+                    callback_data="admin:xr:toggle_mode",
+                    style="primary",
+                    emoji_key="refresh",
+                ),
+            ],
+            [
+                btn(
+                    "Set API Key",
+                    callback_data="admin:xr:set_api_key",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+                btn(
+                    "Test API & Balance",
+                    callback_data="admin:xr:test_api",
+                    style="success",
+                    emoji_key="money_bag",
+                ),
+            ],
+            [
+                btn(
+                    "Set Min Withdraw",
+                    callback_data="admin:xr:set_min",
+                    style="primary",
+                    emoji_key="usdt",
+                ),
+                btn(
+                    "Set Max Auto Cap",
+                    callback_data="admin:xr:set_cap",
+                    style="primary",
+                    emoji_key="withdraw",
+                ),
+            ],
+            [
+                btn(
+                    f"Organic Auto Guard: {'ON' if require_organic else 'OFF'}",
+                    callback_data="admin:xr:toggle_organic",
+                    style="success" if require_organic else "danger",
+                    emoji_key="shield",
+                ),
+                btn(
+                    "Set / Generate Webhook Secret",
+                    callback_data="admin:xr:webhook_secret",
+                    style="primary",
+                    emoji_key="tx_hash",
+                ),
+            ],
+            [
+                btn(
+                    "Edit API Base URL",
+                    callback_data="admin:xr:set_base_url",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+                btn(
+                    "Back to Admin",
+                    callback_data="menu:admin",
+                    style="danger",
+                    emoji_key="back",
+                ),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:xrocket")
+async def cb_admin_xrocket_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_xrocket_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:xr:toggle_enabled")
+async def cb_admin_xr_toggle_enabled(callback: CallbackQuery, db: Database) -> None:
+    cfg = await get_xrocket_settings(db)
+    cur = cfg["enabled"] == "true"
+    if not cur and not cfg["api_key"]:
+        await callback.answer("Please set the xRocket API Key first before turning ON!", show_alert=True)
+        return
+    nxt = "false" if cur else "true"
+    await db.set_setting("xrocket_enabled", nxt)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "payments"})
+    if callback.message:
+        text, kb = await _build_xrocket_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"xRocket Auto-Payout turned {'ON' if nxt == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data == "admin:xr:toggle_mode")
+async def cb_admin_xr_toggle_mode(callback: CallbackQuery, db: Database) -> None:
+    cfg = await get_xrocket_settings(db)
+    nxt = "manual_approve" if cfg["payout_mode"] == "auto_guarded" else "auto_guarded"
+    await db.set_setting("xrocket_payout_mode", nxt)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "payments"})
+    if callback.message:
+        text, kb = await _build_xrocket_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(
+        "Mode switched to Instant Auto (Guarded)." if nxt == "auto_guarded" else "Mode switched to 1-Tap Admin Approve."
+    )
+
+
+@admin_router.callback_query(F.data == "admin:xr:toggle_organic")
+async def cb_admin_xr_toggle_organic(callback: CallbackQuery, db: Database) -> None:
+    cfg = await get_xrocket_settings(db)
+    cur = cfg["require_organic"] == "true"
+    nxt = "false" if cur else "true"
+    await db.set_setting("xrocket_require_organic", nxt)
+    await db.invalidate_settings_cache()
+    if callback.message:
+        text, kb = await _build_xrocket_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Organic Auto Guard turned {'ON' if nxt == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data == "admin:xr:test_api")
+async def cb_admin_xr_test_api(callback: CallbackQuery, db: Database) -> None:
+    await callback.answer("Checking xRocket Pay API & live wallet balance...")
+    res = await check_xrocket_connection(db)
+    if res.get("ok"):
+        balances = res.get("balances") or {}
+        usdt_bal = balances.get("USDT", 0.0)
+        other_parts = [
+            f"{k}: <code>{v:.4f}</code>"
+            for k, v in balances.items()
+            if k != "USDT" and v > 0
+        ][:5]
+        other_line = f"\n<b>Other Assets:</b> {' | '.join(other_parts)}" if other_parts else ""
+        banner = (
+            f"{e('success')} <b>xRocket API Connected!</b>\n"
+            f"<blockquote>"
+            f"<b>App:</b> <b>{escape(str(res.get('app_name') or 'xRocket'))}</b>\n"
+            f"{e('usdt')} <b>Available USDT Balance:</b> <code>${usdt_bal:.4f} USDT</code>"
+            f"{other_line}"
+            f"</blockquote>"
+        )
+    else:
+        banner = (
+            f"{e('error')} <b>xRocket API Check Failed</b>\n"
+            f"<blockquote><code>{escape(str(res.get('error') or 'Unknown error'))}</code></blockquote>"
+        )
+    if callback.message:
+        text, kb = await _build_xrocket_hub(db, extra_banner=banner)
+        await _safe_edit(callback.message, text, kb)
+
+
+@admin_router.callback_query(F.data == "admin:xr:set_api_key")
+async def cb_admin_xr_set_api_key(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.set_state(AdminStates.xr_api_key)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"{e('settings')} <b>Set xRocket Pay API Key</b>\n\n"
+                f"<blockquote>Paste your <b>Rocket-Pay-Key</b> from @xRocket Pay.\n"
+                f"Your message will be <b>immediately deleted</b> from chat for security.\n"
+                f"Send <code>clear</code> to remove the stored key.</blockquote>"
+            ),
+            _xrocket_cancel_kb("admin:xrocket"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_api_key)
+async def msg_admin_xr_api_key(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    # Immediately delete the message containing the API key for security
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    if not raw:
+        await message.answer(
+            f"{e('warning')} Please send a valid API key or tap Cancel.",
+            reply_markup=_xrocket_cancel_kb("admin:xrocket"),
+        )
+        return
+
+    if raw.lower() == "clear":
+        await db.set_setting("xrocket_api_key", "")
+        await db.set_setting("xrocket_enabled", "false")
+        banner = f"{e('warning')} <b>API Key cleared</b> and xRocket Auto-Payout switched OFF."
+    else:
+        await db.set_setting("xrocket_api_key", raw)
+        banner = f"{e('success')} <b>API Key saved securely</b> (<code>{escape(mask_secret_tail(raw))}</code>)."
+
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "payments"})
+    await state.clear()
+    text, kb = await _build_xrocket_hub(db, extra_banner=banner)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data == "admin:xr:set_min")
+async def cb_admin_xr_set_min(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.xr_min_withdraw)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"{e('usdt')} <b>Set xRocket Minimum Withdrawal</b>\n\n"
+                f"<blockquote>Enter the minimum USDT amount (e.g. <code>0.10</code>):</blockquote>"
+            ),
+            _xrocket_cancel_kb("admin:xrocket"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_min_withdraw)
+async def msg_admin_xr_min_withdraw(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").replace("$", "").strip()
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < Decimal("0.01"):
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer(
+            f"{e('warning')} Please enter a valid amount ≥ 0.01 (e.g. <code>0.10</code>).",
+            reply_markup=_xrocket_cancel_kb("admin:xrocket"),
+        )
+        return
+
+    await db.set_setting("xrocket_min_withdraw", f"{val:.2f}")
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "payments"})
+    await state.clear()
+    text, kb = await _build_xrocket_hub(
+        db, extra_banner=f"{e('success')} xRocket Min Withdraw updated to <code>${val:.2f}</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data == "admin:xr:set_cap")
+async def cb_admin_xr_set_cap(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.xr_max_auto_amount)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"{e('withdraw')} <b>Set xRocket Auto-Payout Max Cap</b>\n\n"
+                f"<blockquote>Withdrawals above this USDT cap will ALWAYS route to pending for 1-tap Admin approval.\n"
+                f"Enter max auto-payout cap (e.g. <code>2.00</code>):</blockquote>"
+            ),
+            _xrocket_cancel_kb("admin:xrocket"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_max_auto_amount)
+async def msg_admin_xr_max_cap(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").replace("$", "").strip()
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < Decimal("0"):
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer(
+            f"{e('warning')} Please enter a valid non-negative amount (e.g. <code>2.00</code>).",
+            reply_markup=_xrocket_cancel_kb("admin:xrocket"),
+        )
+        return
+
+    await db.set_setting("xrocket_max_auto_amount", f"{val:.2f}")
+    await db.invalidate_settings_cache()
+    await state.clear()
+    text, kb = await _build_xrocket_hub(
+        db, extra_banner=f"{e('success')} Auto-Payout Max Cap updated to <code>${val:.2f}</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data == "admin:xr:webhook_secret")
+async def cb_admin_xr_webhook_secret_menu(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    cfg = await get_xrocket_settings(db)
+    has_custom = bool(cfg["webhook_secret"])
+    text = (
+        f"{e('tx_hash')} <b>xRocket Webhook Secret</b>\n\n"
+        f"<blockquote>"
+        f"<b>Current Mode:</b> <b>{'Custom Secret Set' if has_custom else 'Using API Key HMAC (xRocket Default)'}</b>\n\n"
+        f"xRocket Pay signs webhooks using <code>HMAC-SHA256(body, SHA256(api_key))</code> by default. "
+        f"You can optionally set or auto-generate a custom secret as an additional accepted signing key."
+        f"</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    "Auto-Generate Secret",
+                    callback_data="admin:xr:ws_autogen",
+                    style="success",
+                    emoji_key="sparkles",
+                ),
+                btn(
+                    "Enter Custom Secret",
+                    callback_data="admin:xr:ws_custom",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+            ],
+            [
+                btn(
+                    "Clear Custom Secret",
+                    callback_data="admin:xr:ws_clear",
+                    style="danger",
+                    emoji_key="error",
+                ),
+                btn("Back to xRocket Hub", callback_data="admin:xrocket", style="primary", emoji_key="back"),
+            ],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:xr:ws_autogen")
+async def cb_admin_xr_ws_autogen(callback: CallbackQuery, db: Database) -> None:
+    new_secret = secrets.token_hex(24)
+    await db.set_setting("xrocket_webhook_secret", new_secret)
+    await db.invalidate_settings_cache()
+    banner = (
+        f"{e('success')} <b>Generated Custom Webhook Secret:</b>\n"
+        f"<blockquote><code>{escape(new_secret)}</code></blockquote>"
+    )
+    if callback.message:
+        text, kb = await _build_xrocket_hub(db, extra_banner=banner)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer("New webhook secret generated!")
+
+
+@admin_router.callback_query(F.data == "admin:xr:ws_clear")
+async def cb_admin_xr_ws_clear(callback: CallbackQuery, db: Database) -> None:
+    await db.set_setting("xrocket_webhook_secret", "")
+    await db.invalidate_settings_cache()
+    if callback.message:
+        text, kb = await _build_xrocket_hub(
+            db, extra_banner=f"{e('success')} Custom webhook secret cleared (using API Key HMAC)."
+        )
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer("Custom secret cleared.")
+
+
+@admin_router.callback_query(F.data == "admin:xr:ws_custom")
+async def cb_admin_xr_ws_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.xr_webhook_secret)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"{e('tx_hash')} <b>Enter Custom Webhook Secret</b>\n\n"
+                f"<blockquote>Send your custom webhook secret string.\n"
+                f"Your message will be immediately deleted from chat for security.</blockquote>"
+            ),
+            _xrocket_cancel_kb("admin:xrocket"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_webhook_secret)
+async def msg_admin_xr_webhook_secret(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not raw:
+        await message.answer(
+            f"{e('warning')} Please send a non-empty secret or tap Cancel.",
+            reply_markup=_xrocket_cancel_kb("admin:xrocket"),
+        )
+        return
+    await db.set_setting("xrocket_webhook_secret", raw)
+    await db.invalidate_settings_cache()
+    await state.clear()
+    text, kb = await _build_xrocket_hub(
+        db, extra_banner=f"{e('success')} Custom Webhook Secret saved securely."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data == "admin:xr:set_base_url")
+async def cb_admin_xr_set_base_url(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.xr_api_base_url)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"{e('settings')} <b>Edit xRocket API Base URL</b>\n\n"
+                f"<blockquote>Send the base URL (default: <code>{escape(DEFAULT_XROCKET_BASE_URL)}</code>).\n"
+                f"Send <code>reset</code> to restore default.</blockquote>"
+            ),
+            _xrocket_cancel_kb("admin:xrocket"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_api_base_url)
+async def msg_admin_xr_base_url(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() == "reset":
+        url = DEFAULT_XROCKET_BASE_URL
+    else:
+        url = raw.rstrip("/")
+        if not (url.startswith("https://") or url.startswith("http://")):
+            await message.answer(
+                f"{e('warning')} URL must start with <code>https://</code> (or send <code>reset</code>).",
+                reply_markup=_xrocket_cancel_kb("admin:xrocket"),
+            )
+            return
+
+    await db.set_setting("xrocket_api_base_url", url)
+    await db.invalidate_settings_cache()
+    await state.clear()
+    text, kb = await _build_xrocket_hub(
+        db, extra_banner=f"{e('success')} API Base URL updated to <code>{escape(url)}</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data.startswith("wd_xrocket_pay:"))
+async def cb_wd_xrocket_pay(
+    callback: CallbackQuery, bot: Bot, db: Database
+) -> None:
+    raw_id = callback.data.split(":", 1)[1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid withdrawal ID.", show_alert=True)
+        return
+    wd_id = int(raw_id)
+    await callback.answer("Sending payout via xRocket Pay API...")
+
+    res = await execute_xrocket_payout(db, bot, wd_id, force_admin=True)
+    status = res.get("status")
+    if res.get("ok") and status in ("paid", "approved"):
+        ext_id = res.get("external_payout_id") or res.get("client_payout_id") or "N/A"
+        text = (
+            f"{e('success')} <b>Withdrawal #{wd_id} Paid via xRocket!</b>\n\n"
+            f"<blockquote>"
+            f"<b>Status:</b> <b>Paid Successfully</b>\n"
+            f"<b>Reference:</b> <code>{escape(str(ext_id))}</code>"
+            f"</blockquote>"
+        )
+    elif res.get("ok") and status == "processing":
+        ext_id = res.get("external_payout_id") or res.get("client_payout_id") or "N/A"
+        text = (
+            f"{e('clock')} <b>Withdrawal #{wd_id} Processing on xRocket</b>\n\n"
+            f"<blockquote>"
+            f"<b>Status:</b> <b>Processing</b> (awaiting webhook confirmation)\n"
+            f"<b>Reference:</b> <code>{escape(str(ext_id))}</code>"
+            f"</blockquote>"
+        )
+    else:
+        err = str(res.get("error") or "Unknown error")
+        text = (
+            f"{e('error')} <b>xRocket Payout #{wd_id} Failed</b>\n\n"
+            f"<blockquote>"
+            f"<b>Status:</b> Kept <b>pending</b> (no funds lost)\n"
+            f"<b>Error:</b> <code>{escape(err)}</code>"
+            f"</blockquote>"
+        )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
+                btn("xRocket Hub", callback_data="admin:xrocket", style="success", emoji_key="rocket"),
+            ],
+            [btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, kb)
+
 
 
 

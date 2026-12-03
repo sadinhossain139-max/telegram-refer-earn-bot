@@ -69,6 +69,16 @@ from x_service import (
     verify_x_connect,
     verify_x_task_action,
 )
+from xrocket_service import (
+    FAILED_STATUSES as XROCKET_FAILED_STATUSES,
+    SUCCESS_STATUSES as XROCKET_SUCCESS_STATUSES,
+    execute_xrocket_payout,
+    get_xrocket_settings,
+    notify_user_xrocket_paid,
+    notify_user_xrocket_refunded,
+    should_auto_payout_xrocket,
+    verify_xrocket_webhook_signature,
+)
 from ads_service import (
     get_user_ads_status,
     log_interstitial_impression,
@@ -255,15 +265,20 @@ def _serialize_withdrawal(w: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": int(w["id"]),
         "payment_method": (w.get("payment_method") or "bep20").lower(),
+        "provider": (w.get("provider") or "manual").lower(),
+        "external_payout_id": w.get("external_payout_id"),
+        "client_payout_id": w.get("client_payout_id"),
+        "provider_status": w.get("provider_status"),
         "amount": float(gross),
         "fee_amount": float(fee),
         "net_amount": float(net),
         "wallet_address": dest,
         "wallet_bep20": dest,
         "status": w["status"],
-        "tx_hash": w.get("tx_hash"),
+        "tx_hash": w.get("tx_hash") or w.get("external_payout_id"),
         "created_at": _iso_utc(w.get("created_at")),
         "processed_at": _iso_utc(w.get("processed_at")),
+        "paid_at": _iso_utc(w.get("paid_at")),
     }
 
 
@@ -352,6 +367,8 @@ def create_miniapp_router(
             tt_sync_days = max(1, int(settings.get("tt_sync_interval_days", "7")))
         except (TypeError, ValueError):
             tt_sync_days = 7
+        pm_cfg = get_payment_methods_config(settings)
+        xr_cfg = pm_cfg["xrocket"]
         return {
             "ref_reward": float(Decimal(settings.get("ref_reward", "0.05"))),
             "ref_condition": settings.get("ref_condition", "BOTH").upper(),
@@ -365,7 +382,11 @@ def create_miniapp_router(
             "task_channel_url": task_ch_url,
             "payout_channel_url": payout_ch_url,
             "bot_username": bot_username,
-            "payment_methods": get_payment_methods_config(settings),
+            "payment_methods": pm_cfg,
+            "xrocket_enabled": bool(xr_cfg["enabled"]),
+            "xrocket_min_withdraw": float(xr_cfg["min_withdraw"]),
+            "xrocket_fee_pct": float(xr_cfg["fee_value"]),
+            "xrocket_payout_mode": str(xr_cfg.get("payout_mode") or "auto_guarded"),
             "miniapp_force_join_enabled": settings.get("miniapp_force_join_enabled", "true").lower() == "true",
         }
 
@@ -1316,9 +1337,10 @@ def create_miniapp_router(
         }
 
     # --------------------------------------------------------------
-    # POST /api/app/withdrawals
+    # POST /api/app/withdrawals (and alias POST /api/app/withdraw)
     # --------------------------------------------------------------
     @api_router.post("/withdrawals")
+    @api_router.post("/withdraw")
     async def api_create_withdrawal(
         body: WithdrawRequest,
         user: dict[str, Any] = Depends(get_current_user),
@@ -1354,11 +1376,13 @@ def create_miniapp_router(
                     detail=f"{pm_config[method]['label']} withdrawals are currently disabled.",
                 )
 
-            destination = (
-                (user.get("binance_uid") or "").strip()
-                if method == "binance_uid"
-                else (user.get("wallet_bep20") or "").strip()
-            )
+            if method == "xrocket":
+                destination = str(user_id)
+            elif method == "binance_uid":
+                destination = (user.get("binance_uid") or "").strip()
+            else:
+                destination = (user.get("wallet_bep20") or "").strip()
+
             valid_dest, dest_err = validate_destination(method, destination)
             if not valid_dest:
                 missing_hint = (
@@ -1368,13 +1392,14 @@ def create_miniapp_router(
                 )
                 raise HTTPException(status_code=400, detail=missing_hint if not destination else dest_err)
 
-            # 2b. Permanent Payout History Lock verification
-            id_type = "binance_uid" if method == "binance_uid" else "bep20_wallet"
-            lock_ok, _conflict_owner = await check_and_lock_identity(
-                db, user_id, id_type, destination
-            )
-            if not lock_ok:
-                raise HTTPException(status_code=409, detail=CONFLICT_IDENTITY_ERROR)
+            # 2b. Permanent Payout History Lock verification (for external wallets / Binance UID)
+            if method in ("binance_uid", "bep20"):
+                id_type = "binance_uid" if method == "binance_uid" else "bep20_wallet"
+                lock_ok, _conflict_owner = await check_and_lock_identity(
+                    db, user_id, id_type, destination
+                )
+                if not lock_ok:
+                    raise HTTPException(status_code=409, detail=CONFLICT_IDENTITY_ERROR)
 
             # 3. Amount & fee breakdown validation
             try:
@@ -1405,6 +1430,7 @@ def create_miniapp_router(
                 payment_method=method,
                 fee_amount=breakdown["fee_amount"],
                 net_amount=breakdown["net_amount"],
+                provider="xrocket" if method == "xrocket" else "manual",
             )
             if not wd:
                 raise HTTPException(
@@ -1412,25 +1438,49 @@ def create_miniapp_router(
                     detail="Insufficient balance or account restricted.",
                 )
 
-            # 5. Dispatch upgraded Admin Payout Ticket to all ADMIN_IDS
-            await send_admin_payout_ticket(bot, wd)
+            new_balance_val = Decimal(wd["new_balance"])
+            xrocket_auto_result: Optional[dict[str, Any]] = None
+
+            # 5. Route xRocket payouts vs manual payout ticket
+            if method == "xrocket":
+                eligible_auto, _skip_reason = should_auto_payout_xrocket(
+                    user, breakdown["gross_amount"], all_settings
+                )
+                if eligible_auto:
+                    xrocket_auto_result = await execute_xrocket_payout(
+                        db, bot, int(wd["id"]), force_admin=False
+                    )
+                    refreshed = await db.get_withdrawal_by_id(int(wd["id"]))
+                    if refreshed:
+                        wd = {**wd, **refreshed, "new_balance": new_balance_val}
+                else:
+                    await send_admin_payout_ticket(bot, wd)
+            else:
+                await send_admin_payout_ticket(bot, wd)
 
             # 6. Publish real-time balance update
             await publish_user_event(
                 user_id,
                 "balance_updated",
                 {
-                    "balance": float(wd["new_balance"]),
-                    "reason": "withdrawal_pending",
+                    "balance": float(new_balance_val),
+                    "reason": (
+                        "withdrawal_paid"
+                        if str(wd.get("status") or "").lower() == "paid"
+                        else "withdrawal_pending"
+                    ),
                     "amount": float(-breakdown["gross_amount"]),
                 },
             )
 
-            return {
+            resp_payload: dict[str, Any] = {
                 "ok": True,
                 "withdrawal": _serialize_withdrawal(wd),
-                "balance": float(wd["new_balance"]),
+                "balance": float(new_balance_val),
             }
+            if xrocket_auto_result is not None:
+                resp_payload["auto_payout_status"] = xrocket_auto_result.get("status")
+            return resp_payload
         finally:
             await db.release_lock(lock_key)
 
@@ -1769,6 +1819,106 @@ def create_miniapp_router(
     )
     async def adsgram_s2s_task_webhook(request: Request) -> JSONResponse:
         return await _handle_adsgram_s2s(request, forced_ad_type="task")
+
+    # --------------------------------------------------------------
+    # xRocket Pay Webhook (POST /webhook/xrocket & POST /api/webhooks/xrocket)
+    # --------------------------------------------------------------
+    async def _handle_xrocket_webhook(request: Request) -> JSONResponse:
+        raw_body = await request.body()
+        xr_cfg = await get_xrocket_settings(db)
+        if not verify_xrocket_webhook_signature(
+            raw_body=raw_body,
+            headers=request.headers,
+            api_key=xr_cfg["api_key"],
+            custom_secret=xr_cfg["webhook_secret"],
+        ):
+            logger.warning("xRocket webhook rejected: invalid HMAC signature.")
+            raise HTTPException(status_code=401, detail="Invalid xRocket webhook signature")
+
+        try:
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:
+            return JSONResponse(status_code=200, content={"ok": True, "ignored": "invalid_json"})
+
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=200, content={"ok": True, "ignored": "non_object"})
+
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        client_payout_id = str(
+            data.get("clientPayoutId")
+            or data.get("client_payout_id")
+            or body.get("clientPayoutId")
+            or ""
+        ).strip() or None
+        external_payout_id = str(
+            data.get("payoutId")
+            or data.get("payout_id")
+            or data.get("id")
+            or body.get("payoutId")
+            or ""
+        ).strip() or None
+        raw_status = str(
+            data.get("status")
+            or body.get("status")
+            or ""
+        ).strip().lower()
+
+        wd = await db.get_withdrawal_by_payout_ref(
+            client_payout_id=client_payout_id,
+            external_payout_id=external_payout_id,
+        )
+        if not wd:
+            logger.info(
+                "xRocket webhook: no matching withdrawal for clientPayoutId=%s externalId=%s",
+                client_payout_id,
+                external_payout_id,
+            )
+            return JSONResponse(status_code=200, content={"ok": True})
+
+        wd_id = int(wd["id"])
+        lock_key = f"xrocket_wd:{wd_id}"
+        acquired = await db.acquire_lock(lock_key, ttl=20)
+        try:
+            # Re-fetch under lock for strict idempotency
+            fresh_wd = await db.get_withdrawal_by_id(wd_id) or wd
+            cur_status = str(fresh_wd.get("status") or "").lower()
+
+            if raw_status in XROCKET_SUCCESS_STATUSES:
+                if cur_status not in ("paid", "approved"):
+                    updated = await db.mark_withdrawal_paid_atomic(
+                        wd_id=wd_id,
+                        provider="xrocket",
+                        external_payout_id=external_payout_id,
+                        client_payout_id=client_payout_id,
+                        provider_status=raw_status,
+                    )
+                    if updated:
+                        await notify_user_xrocket_paid(db, bot, updated)
+            elif raw_status in XROCKET_FAILED_STATUSES:
+                if cur_status != "rejected":
+                    err_reason = str(
+                        data.get("error") or data.get("message") or f"xRocket status: {raw_status}"
+                    ).strip()
+                    refunded = await db.reject_withdrawal_and_refund_atomic(
+                        wd_id=wd_id,
+                        provider_status=raw_status,
+                        provider_error=err_reason,
+                    )
+                    if refunded:
+                        await notify_user_xrocket_refunded(bot, refunded, reason=err_reason)
+        finally:
+            if acquired:
+                await db.release_lock(lock_key)
+
+        return JSONResponse(status_code=200, content={"ok": True})
+
+    @root_router.post("/webhook/xrocket", tags=["xrocket"])
+    async def xrocket_webhook_primary(request: Request) -> JSONResponse:
+        return await _handle_xrocket_webhook(request)
+
+    @root_router.post("/api/webhooks/xrocket", tags=["xrocket"])
+    async def xrocket_webhook_alias(request: Request) -> JSONResponse:
+        return await _handle_xrocket_webhook(request)
 
     # --------------------------------------------------------------
     # WS /ws/app?token=<jwt>

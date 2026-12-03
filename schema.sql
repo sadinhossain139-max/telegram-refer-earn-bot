@@ -550,6 +550,43 @@ INSERT INTO settings (key, value) VALUES
     ('order_priority_push_fee_usdt', '2.00')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase XR-1 Migration: xRocket Pay API Automatic Payout & Webhook System
+-- ------------------------------------------------------------------
+ALTER TABLE withdrawals DROP CONSTRAINT IF EXISTS withdrawals_status_check;
+ALTER TABLE withdrawals ADD CONSTRAINT withdrawals_status_check
+    CHECK (status IN ('pending', 'processing', 'approved', 'paid', 'rejected'));
+
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS provider TEXT DEFAULT 'manual';
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS external_payout_id TEXT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS client_payout_id TEXT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS provider_status TEXT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS provider_error TEXT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+
+UPDATE withdrawals SET provider = 'manual' WHERE provider IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_withdrawals_client_payout_id
+    ON withdrawals (client_payout_id)
+    WHERE client_payout_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_withdrawals_external_payout_id
+    ON withdrawals (external_payout_id)
+    WHERE external_payout_id IS NOT NULL;
+
+INSERT INTO settings (key, value) VALUES
+    ('xrocket_enabled', 'false'),
+    ('xrocket_api_key', ''),
+    ('xrocket_api_base_url', 'https://pay.api.xrocket.exchange'),
+    ('xrocket_webhook_secret', ''),
+    ('xrocket_payout_mode', 'auto_guarded'),
+    ('xrocket_asset', 'USDT'),
+    ('xrocket_min_withdraw', '0.10'),
+    ('xrocket_max_auto_amount', '2.00'),
+    ('xrocket_fee_pct', '0'),
+    ('xrocket_require_organic', 'true')
+ON CONFLICT (key) DO NOTHING;
+
 
 
 

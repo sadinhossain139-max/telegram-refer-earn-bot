@@ -35,6 +35,16 @@ const BEP20_RE = /^0x[a-fA-F0-9]{40}$/;
 const BINANCE_UID_RE = /^\d{6,15}$/;
 
 const DEFAULT_PAYMENT_METHODS = {
+  xrocket: {
+    method: "xrocket",
+    enabled: false,
+    min_withdraw: 0.1,
+    fee_type: "percent",
+    fee_value: 0,
+    payout_mode: "auto_guarded",
+    label: "xRocket Wallet",
+    network_badge: "xRocket",
+  },
   binance_uid: {
     method: "binance_uid",
     enabled: true,
@@ -96,7 +106,32 @@ export function PayoutPage({
 }) {
   const pmConfig = useMemo(() => {
     const src = paymentMethods || settings?.payment_methods || DEFAULT_PAYMENT_METHODS;
+    const xrSrc = src?.xrocket || {};
+    const xrEnabled =
+      settings?.xrocket_enabled !== undefined
+        ? Boolean(settings.xrocket_enabled)
+        : Boolean(xrSrc.enabled);
+    const xrMin =
+      settings?.xrocket_min_withdraw !== undefined
+        ? Number(settings.xrocket_min_withdraw)
+        : Number(xrSrc.min_withdraw ?? DEFAULT_PAYMENT_METHODS.xrocket.min_withdraw);
+    const xrFee =
+      settings?.xrocket_fee_pct !== undefined
+        ? Number(settings.xrocket_fee_pct)
+        : Number(xrSrc.fee_value ?? 0);
+    const xrMode =
+      settings?.xrocket_payout_mode || xrSrc.payout_mode || "auto_guarded";
+
     return {
+      xrocket: {
+        ...DEFAULT_PAYMENT_METHODS.xrocket,
+        ...xrSrc,
+        enabled: xrEnabled,
+        min_withdraw: Number.isFinite(xrMin) ? xrMin : 0.1,
+        fee_type: "percent",
+        fee_value: Number.isFinite(xrFee) ? xrFee : 0,
+        payout_mode: xrMode,
+      },
       binance_uid: { ...DEFAULT_PAYMENT_METHODS.binance_uid, ...(src?.binance_uid || {}) },
       bep20: { ...DEFAULT_PAYMENT_METHODS.bep20, ...(src?.bep20 || {}) },
     };
@@ -104,13 +139,18 @@ export function PayoutPage({
 
   const enabledMethods = useMemo(() => {
     const list = [];
+    if (pmConfig.xrocket.enabled) list.push("xrocket");
     if (pmConfig.binance_uid.enabled) list.push("binance_uid");
     if (pmConfig.bep20.enabled) list.push("bep20");
     return list;
   }, [pmConfig]);
 
   const [selectedMethod, setSelectedMethod] = useState(() =>
-    pmConfig.binance_uid.enabled ? "binance_uid" : "bep20"
+    pmConfig.xrocket.enabled
+      ? "xrocket"
+      : pmConfig.binance_uid.enabled
+      ? "binance_uid"
+      : "bep20"
   );
 
   // Auto-switch if currently selected method becomes disabled
@@ -121,14 +161,18 @@ export function PayoutPage({
   }, [enabledMethods, selectedMethod]);
 
   const activeCfg = pmConfig[selectedMethod] || pmConfig.bep20;
+  const isXrocket = selectedMethod === "xrocket";
   const isUid = selectedMethod === "binance_uid";
 
-  const savedDestination = isUid
+  const tgUserIdStr = String(user?.user_id || user?.id || "");
+  const savedDestination = isXrocket
+    ? tgUserIdStr
+    : isUid
     ? user?.binance_uid || ""
     : user?.wallet_bep20 || "";
 
   const [destInput, setDestInput] = useState(savedDestination);
-  const [editingDest, setEditingDest] = useState(!savedDestination);
+  const [editingDest, setEditingDest] = useState(!isXrocket && !savedDestination);
   const [savingDest, setSavingDest] = useState(false);
   const [copiedDest, setCopiedDest] = useState(false);
   const [copiedRefId, setCopiedRefId] = useState(null);
@@ -140,39 +184,43 @@ export function PayoutPage({
   // Sync destination input when switching payment method or after saving
   useEffect(() => {
     setDestInput(savedDestination);
-    setEditingDest(!savedDestination);
-  }, [selectedMethod, savedDestination]);
+    setEditingDest(!isXrocket && !savedDestination);
+  }, [selectedMethod, savedDestination, isXrocket]);
 
   // Telegram BackButton closes confirmation drawer or destination edit form
   useEffect(() => {
     if (confirmOpen) {
       return setupBackButton(true, () => setConfirmOpen(false));
     }
-    if (editingDest && savedDestination) {
+    if (!isXrocket && editingDest && savedDestination) {
       return setupBackButton(true, () => {
         setDestInput(savedDestination);
         setEditingDest(false);
       });
     }
     return undefined;
-  }, [confirmOpen, editingDest, savedDestination]);
+  }, [confirmOpen, editingDest, savedDestination, isXrocket]);
 
   const balance = Number(user?.balance || 0);
-  const minWithdraw = Number(activeCfg?.min_withdraw || (isUid ? 0.5 : 1.0));
+  const minWithdraw = Number(
+    activeCfg?.min_withdraw || (isXrocket ? 0.1 : isUid ? 0.5 : 1.0)
+  );
 
   const pendingTotal = useMemo(
     () =>
       withdrawals
-        .filter((w) => w.status === "pending")
+        .filter((w) => w.status === "pending" || w.status === "processing")
         .reduce((acc, w) => acc + Number(w.amount || 0), 0),
     [withdrawals]
   );
 
   const trimmedDest = destInput.trim();
-  const isDestValid = isUid
+  const isDestValid = isXrocket
+    ? Boolean(tgUserIdStr)
+    : isUid
     ? BINANCE_UID_RE.test(trimmedDest)
     : BEP20_RE.test(trimmedDest);
-  const showDestValidation = trimmedDest.length > 0;
+  const showDestValidation = !isXrocket && trimmedDest.length > 0;
 
   const numericAmount = Number(amountInput);
   const hasAmountInput = amountInput.trim().length > 0;
@@ -323,12 +371,13 @@ export function PayoutPage({
     setSubmittingWd(true);
     try {
       const res = await api.requestWithdrawal(numericAmount, selectedMethod);
+      const wdStatus = String(res?.withdrawal?.status || "pending").toLowerCase();
       haptic("success");
       if (animationsEnabled) {
         try {
           confetti({
-            particleCount: 55,
-            spread: 65,
+            particleCount: wdStatus === "paid" ? 90 : 55,
+            spread: wdStatus === "paid" ? 80 : 65,
             origin: { y: 0.72 },
             colors: ["#26A17B", "#34D399", "#F3BA2F", "#FFFFFF"],
             disableForReducedMotion: true,
@@ -340,11 +389,25 @@ export function PayoutPage({
       setConfirmOpen(false);
       setAmountInput("");
       onWithdrawalCreated?.(res);
-      onToast?.({
-        type: "success",
-        title: "Withdrawal Submitted!",
-        message: `$${safeFixed(liveNet, 4)} USDT (${activeCfg.network_badge}) queued for approval.`,
-      });
+      if (wdStatus === "paid" || wdStatus === "approved") {
+        onToast?.({
+          type: "success",
+          title: "Instant Payout Sent! ⚡",
+          message: `$${safeFixed(liveNet, 4)} USDT sent directly to your Telegram @xRocket wallet.`,
+        });
+      } else if (wdStatus === "processing") {
+        onToast?.({
+          type: "success",
+          title: "xRocket Payout Processing",
+          message: `$${safeFixed(liveNet, 4)} USDT is being delivered to your @xRocket wallet.`,
+        });
+      } else {
+        onToast?.({
+          type: "success",
+          title: "Withdrawal Submitted!",
+          message: `$${safeFixed(liveNet, 4)} USDT (${activeCfg.network_badge}) submitted for review.`,
+        });
+      }
     } catch (err) {
       haptic("error");
       onToast?.({
@@ -392,6 +455,11 @@ export function PayoutPage({
                 <span className="text-xs font-extrabold text-mint">USDT</span>
               </div>
               <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                {pmConfig.xrocket.enabled && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#0B1215]/70 border border-mint/45 text-[9px] font-bold text-mint">
+                    xRocket ⚡
+                  </span>
+                )}
                 {pmConfig.binance_uid.enabled && (
                   <span className="px-2 py-0.5 rounded-full bg-[#0B1215]/70 border border-gold/30 text-[9px] font-bold text-gold">
                     Binance UID
@@ -434,15 +502,65 @@ export function PayoutPage({
                 Select Payout Method
               </h2>
               <span className="text-[10px] font-semibold text-mint">
-                {enabledMethods.length === 2 ? "2 Methods Active" : "1 Method Active"}
+                {enabledMethods.length === 1
+                  ? "1 Method Active"
+                  : `${enabledMethods.length} Methods Active`}
               </span>
             </div>
 
             <div
               className={`grid gap-2.5 ${
-                enabledMethods.length === 2 ? "grid-cols-2" : "grid-cols-1"
+                enabledMethods.length >= 2 ? "grid-cols-2" : "grid-cols-1"
               }`}
             >
+              {pmConfig.xrocket.enabled && (() => {
+                const active = selectedMethod === "xrocket";
+                const feeZero = Number(pmConfig.xrocket.fee_value || 0) <= 0;
+                const spanFull = enabledMethods.length === 3;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!active) {
+                        haptic("light");
+                        setSelectedMethod("xrocket");
+                      }
+                    }}
+                    className={`tm-glass-card p-3.5 text-left transition-all active:scale-[0.98] relative overflow-hidden ${
+                      spanFull ? "col-span-2" : ""
+                    } ${
+                      active
+                        ? "border-mint/80 ring-1 ring-mint/45 shadow-[0_0_26px_rgba(52,211,153,0.28)]"
+                        : "hover:border-white/25"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Icon3D
+                          name="telegram-3d"
+                          alt="xRocket Wallet"
+                          glow="none"
+                          className="w-8 h-8 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-white truncate">
+                            xRocket Wallet
+                          </p>
+                          <p className="text-[10px] text-slate-400 mt-0.5 truncate">
+                            Instant &bull; Min ${safeFixed(pmConfig.xrocket.min_withdraw, 2)}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-wide bg-mint/20 border border-mint/50 text-mint shadow-[0_0_12px_rgba(52,211,153,0.25)]">
+                          {feeZero ? "INSTANT • 0 FEE" : `INSTANT • ${formatMethodFeePill(pmConfig.xrocket)}`}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })()}
+
               {pmConfig.binance_uid.enabled && (() => {
                 const active = selectedMethod === "binance_uid";
                 const feeZero = Number(pmConfig.binance_uid.fee_value || 0) <= 0;
@@ -533,6 +651,43 @@ export function PayoutPage({
           </section>
 
           {/* 3. Dynamic Destination Account Card */}
+          {isXrocket ? (
+            <section className="tm-glass-card p-4 space-y-2.5 border-mint/35">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Icon3D
+                    name="verified-shield"
+                    alt="xRocket Direct Wallet"
+                    glow="none"
+                    className="w-6 h-6 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-white leading-tight">
+                      Telegram @xRocket Wallet
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Sent directly to your Telegram @xRocket wallet
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-mint/15 border border-mint/40 text-[9px] font-extrabold text-mint shrink-0">
+                  AUTO-LINKED
+                </span>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-[#0B1215]/85 border border-emerald-400/20 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[10px] text-slate-400 font-semibold">
+                    Recipient Telegram Account
+                  </p>
+                  <p className="font-mono text-xs font-bold text-emerald-200 truncate mt-0.5">
+                    {user?.username ? `@${user.username} • ` : ""}ID: {tgUserIdStr}
+                  </p>
+                </div>
+                <CheckCircle2 className="w-4 h-4 text-mint shrink-0" />
+              </div>
+            </section>
+          ) : (
           <section className="tm-glass-card p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -670,6 +825,7 @@ export function PayoutPage({
               </form>
             )}
           </section>
+          )}
 
           {/* 4. Withdraw Form with Live Fee Breakdown */}
           <section className="tm-glass-card p-4 space-y-3.5">
@@ -685,7 +841,9 @@ export function PayoutPage({
                 <div>
                   <h3 className="text-sm font-extrabold text-white">Request Payout</h3>
                   <p className="text-[11px] text-slate-400">
-                    Fast manual &amp; on-chain USDT settlement
+                    {isXrocket
+                      ? "Instant automated Telegram @xRocket settlement"
+                      : "Fast manual & on-chain USDT settlement"}
                   </p>
                 </div>
               </div>
@@ -776,7 +934,9 @@ export function PayoutPage({
               >
                 <ShieldCheck className="w-4 h-4" />
                 <span>
-                  Withdraw via {activeCfg.network_badge}
+                  {isXrocket
+                    ? "Withdraw Instant via xRocket ⚡"
+                    : `Withdraw via ${activeCfg.network_badge}`}
                 </span>
               </button>
             </form>
@@ -798,7 +958,7 @@ export function PayoutPage({
                 Verified On-Chain Payouts
               </h3>
               <p className="text-[11px] text-slate-400 leading-snug">
-                {withdrawals.length} {withdrawals.length === 1 ? "receipt" : "receipts"} &bull; Public BSC proofs
+                {withdrawals.length} {withdrawals.length === 1 ? "receipt" : "receipts"} &bull; Instant &amp; BSC proofs
               </p>
             </div>
           </div>
@@ -837,6 +997,7 @@ export function PayoutPage({
           <div className="space-y-2.5">
             {withdrawals.map((w) => {
               const method = String(w.payment_method || "bep20").toLowerCase();
+              const isRowXrocket = method === "xrocket";
               const isRowUid = method === "binance_uid";
               const gross = Number(w.amount || 0);
               const fee = Number(w.fee_amount || 0);
@@ -847,11 +1008,17 @@ export function PayoutPage({
               const dest = w.wallet_address || w.wallet_bep20 || "";
 
               const statusMeta =
-                w.status === "approved"
+                w.status === "approved" || w.status === "paid"
                   ? {
                       label: "Paid",
                       cls: "bg-emeraldBrand/20 text-mint border-mint/45 shadow-[0_0_12px_rgba(52,211,153,0.28)]",
                       Icon: CheckCircle2,
+                    }
+                  : w.status === "processing"
+                  ? {
+                      label: "Processing",
+                      cls: "bg-cyan-500/15 text-cyan-300 border-cyan-400/40",
+                      Icon: Loader2,
                     }
                   : w.status === "rejected"
                   ? {
@@ -875,12 +1042,16 @@ export function PayoutPage({
                     <div className="space-y-1 min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#111C21] border border-white/10 text-[10px] font-bold text-slate-200">
-                          {isRowUid ? (
+                          {isRowXrocket ? (
+                            <Icon3D name="telegram-3d" alt="xRocket" glow="none" className="w-3.5 h-3.5" />
+                          ) : isRowUid ? (
                             <BinanceLogo className="w-3 h-3" />
                           ) : (
                             <Bep20Logo className="w-3 h-3" />
                           )}
-                          <span>{isRowUid ? "Binance UID" : "BEP-20"}</span>
+                          <span>
+                            {isRowXrocket ? "xRocket ⚡" : isRowUid ? "Binance UID" : "BEP-20"}
+                          </span>
                         </span>
 
                         {fee > 0 ? (
@@ -901,7 +1072,11 @@ export function PayoutPage({
                         </span>
                       </p>
                       <p className="text-[10px] font-mono text-slate-400 truncate">
-                        {isRowUid ? `UID: ${dest}` : shortWallet(dest)}
+                        {isRowXrocket
+                          ? `TG ID: ${dest}`
+                          : isRowUid
+                          ? `UID: ${dest}`
+                          : shortWallet(dest)}
                         {w.created_at ? ` • ${formatShortDate(w.created_at)}` : ""}
                       </p>
                     </div>
@@ -910,11 +1085,13 @@ export function PayoutPage({
                       <span
                         className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[10px] font-bold ${statusMeta.cls}`}
                       >
-                        <StatusIcon className="w-3 h-3" />
+                        <StatusIcon
+                          className={`w-3 h-3 ${w.status === "processing" ? "animate-spin" : ""}`}
+                        />
                         <span>{statusMeta.label}</span>
                       </span>
 
-                      {w.tx_hash && !isRowUid && (
+                      {w.tx_hash && !isRowUid && !isRowXrocket && (
                         <button
                           type="button"
                           onClick={() => {
@@ -930,8 +1107,8 @@ export function PayoutPage({
                     </div>
                   </div>
 
-                  {/* Binance Order Ref (copyable) */}
-                  {w.tx_hash && isRowUid && (
+                  {/* Binance / xRocket Payout Ref (copyable) */}
+                  {w.tx_hash && (isRowUid || isRowXrocket) && (
                     <button
                       type="button"
                       onClick={() => handleCopyRef(w.id, w.tx_hash)}
@@ -998,10 +1175,18 @@ export function PayoutPage({
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-400">
-                    {isUid ? "Binance UID" : "BEP-20 Address"}
+                    {isXrocket
+                      ? "Telegram Account"
+                      : isUid
+                      ? "Binance UID"
+                      : "BEP-20 Address"}
                   </span>
                   <span className="font-mono font-bold text-emerald-200 truncate max-w-[200px]">
-                    {isUid ? savedDestination : shortWallet(savedDestination)}
+                    {isXrocket
+                      ? `${user?.username ? `@${user.username} • ` : ""}ID: ${tgUserIdStr}`
+                      : isUid
+                      ? savedDestination
+                      : shortWallet(savedDestination)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">

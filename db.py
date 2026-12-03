@@ -108,6 +108,16 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "order_min_followers_50_pct": "20",
     "order_min_followers_200_pct": "40",
     "order_priority_push_fee_usdt": "2.00",
+    "xrocket_enabled": "false",
+    "xrocket_api_key": "",
+    "xrocket_api_base_url": "https://pay.api.xrocket.exchange",
+    "xrocket_webhook_secret": "",
+    "xrocket_payout_mode": "auto_guarded",
+    "xrocket_asset": "USDT",
+    "xrocket_min_withdraw": "0.10",
+    "xrocket_max_auto_amount": "2.00",
+    "xrocket_fee_pct": "0",
+    "xrocket_require_organic": "true",
 }
 
 
@@ -156,6 +166,7 @@ class Database:
         await self.run_phase_n1_migration()
         await self.run_phase_af1_migration()
         await self.run_phase_o1_migration()
+        await self.run_phase_xr1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -667,6 +678,56 @@ class Database:
             logger.info("Phase O-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase O-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_xr1_migration(self) -> None:
+        """Safely apply Phase XR-1 xRocket Pay API payout columns, indexes, and default settings."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE withdrawals DROP CONSTRAINT IF EXISTS withdrawals_status_check",
+            """
+            ALTER TABLE withdrawals ADD CONSTRAINT withdrawals_status_check
+                CHECK (status IN ('pending', 'processing', 'approved', 'paid', 'rejected'))
+            """,
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS provider TEXT DEFAULT 'manual'",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS external_payout_id TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS client_payout_id TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS provider_status TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS provider_error TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ",
+            "UPDATE withdrawals SET provider = 'manual' WHERE provider IS NULL",
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_withdrawals_client_payout_id
+                ON withdrawals (client_payout_id)
+                WHERE client_payout_id IS NOT NULL
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_withdrawals_external_payout_id
+                ON withdrawals (external_payout_id)
+                WHERE external_payout_id IS NOT NULL
+            """,
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('xrocket_enabled', 'false'),
+                ('xrocket_api_key', ''),
+                ('xrocket_api_base_url', 'https://pay.api.xrocket.exchange'),
+                ('xrocket_webhook_secret', ''),
+                ('xrocket_payout_mode', 'auto_guarded'),
+                ('xrocket_asset', 'USDT'),
+                ('xrocket_min_withdraw', '0.10'),
+                ('xrocket_max_auto_amount', '2.00'),
+                ('xrocket_fee_pct', '0'),
+                ('xrocket_require_organic', 'true')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase XR-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase XR-1 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)
@@ -1417,7 +1478,10 @@ class Database:
                    COALESCE(payment_method, 'bep20') AS payment_method,
                    COALESCE(fee_amount, 0) AS fee_amount,
                    COALESCE(net_amount, amount) AS net_amount,
-                   wallet_bep20, status, tx_hash, created_at, processed_at
+                   COALESCE(provider, 'manual') AS provider,
+                   external_payout_id, client_payout_id,
+                   provider_status, provider_error,
+                   wallet_bep20, status, tx_hash, created_at, processed_at, paid_at
             FROM withdrawals
             WHERE user_id = $1
             ORDER BY created_at DESC
@@ -1436,16 +1500,20 @@ class Database:
         payment_method: str = "bep20",
         fee_amount: Decimal = Decimal("0"),
         net_amount: Optional[Decimal] = None,
+        provider: str = "manual",
+        client_payout_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Atomically verify balance, deduct full gross USDT, and insert a pending withdrawal."""
         assert self.pool is not None
         effective_net = net_amount if net_amount is not None else (amount - fee_amount)
         method_clean = (payment_method or "bep20").strip().lower()
+        provider_clean = (provider or ("xrocket" if method_clean == "xrocket" else "manual")).strip().lower()
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 user = await conn.fetchrow(
                     """
-                    SELECT balance, total_earned, warnings_count, is_banned, username, full_name
+                    SELECT balance, total_earned, warnings_count, is_banned, username, full_name,
+                           COALESCE(trust_status, 'organic') AS trust_status
                     FROM users
                     WHERE user_id = $1
                     FOR UPDATE
@@ -1463,14 +1531,18 @@ class Database:
                 wd = await conn.fetchrow(
                     """
                     INSERT INTO withdrawals (
-                        user_id, amount, wallet_bep20, payment_method, fee_amount, net_amount, status
+                        user_id, amount, wallet_bep20, payment_method, fee_amount, net_amount,
+                        provider, client_payout_id, status
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
                     RETURNING id, user_id, amount, wallet_bep20,
                               COALESCE(payment_method, 'bep20') AS payment_method,
                               COALESCE(fee_amount, 0) AS fee_amount,
                               COALESCE(net_amount, amount) AS net_amount,
-                              status, created_at
+                              COALESCE(provider, 'manual') AS provider,
+                              external_payout_id, client_payout_id,
+                              provider_status, provider_error,
+                              status, tx_hash, created_at, processed_at, paid_at
                     """,
                     user_id,
                     amount,
@@ -1478,21 +1550,35 @@ class Database:
                     method_clean,
                     fee_amount,
                     effective_net,
+                    provider_clean,
+                    client_payout_id,
                 )
+                wd_dict = dict(wd)
+                if provider_clean == "xrocket" and not wd_dict.get("client_payout_id"):
+                    cpid = f"tm_wd_{wd_dict['id']}"
+                    await conn.execute(
+                        "UPDATE withdrawals SET client_payout_id = $2 WHERE id = $1",
+                        wd_dict["id"],
+                        cpid,
+                    )
+                    wd_dict["client_payout_id"] = cpid
+
                 return {
-                    **dict(wd),
+                    **wd_dict,
                     "new_balance": Decimal(new_balance),
                     "total_earned": Decimal(user["total_earned"]),
                     "warnings_count": int(user["warnings_count"]),
                     "username": user["username"],
                     "full_name": user["full_name"],
+                    "trust_status": user["trust_status"],
                 }
 
     async def get_withdrawal_by_id(self, wd_id: int) -> Optional[dict[str, Any]]:
         assert self.pool is not None
         row = await self.pool.fetchrow(
             """
-            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count
+            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count,
+                   COALESCE(u.trust_status, 'organic') AS trust_status
             FROM withdrawals w
             JOIN users u ON u.user_id = w.user_id
             WHERE w.id = $1
@@ -1501,11 +1587,159 @@ class Database:
         )
         return dict(row) if row else None
 
+    async def get_withdrawal_by_payout_ref(
+        self,
+        client_payout_id: Optional[str] = None,
+        external_payout_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Look up a withdrawal by xRocket client_payout_id or external_payout_id."""
+        assert self.pool is not None
+        cpid = (client_payout_id or "").strip() or None
+        epid = (external_payout_id or "").strip() or None
+        if not cpid and not epid:
+            return None
+        row = await self.pool.fetchrow(
+            """
+            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count,
+                   COALESCE(u.trust_status, 'organic') AS trust_status
+            FROM withdrawals w
+            JOIN users u ON u.user_id = w.user_id
+            WHERE ($1::TEXT IS NOT NULL AND w.client_payout_id = $1)
+               OR ($2::TEXT IS NOT NULL AND w.external_payout_id = $2)
+            LIMIT 1
+            """,
+            cpid,
+            epid,
+        )
+        return dict(row) if row else None
+
+    async def mark_withdrawal_processing(
+        self,
+        wd_id: int,
+        provider: str = "xrocket",
+        external_payout_id: Optional[str] = None,
+        client_payout_id: Optional[str] = None,
+        provider_status: str = "processing",
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE withdrawals
+            SET status = 'processing',
+                provider = $2,
+                external_payout_id = COALESCE($3, external_payout_id),
+                client_payout_id = COALESCE($4, client_payout_id),
+                provider_status = $5,
+                provider_error = NULL
+            WHERE id = $1 AND status IN ('pending', 'processing')
+            RETURNING *
+            """,
+            wd_id,
+            provider,
+            external_payout_id,
+            client_payout_id,
+            provider_status,
+        )
+        return dict(row) if row else None
+
+    async def mark_withdrawal_paid_atomic(
+        self,
+        wd_id: int,
+        provider: str = "xrocket",
+        external_payout_id: Optional[str] = None,
+        client_payout_id: Optional[str] = None,
+        provider_status: str = "succeeded",
+    ) -> Optional[dict[str, Any]]:
+        """Idempotently transition a pending/processing withdrawal to paid."""
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE withdrawals
+            SET status = 'paid',
+                provider = $2,
+                external_payout_id = COALESCE($3, external_payout_id),
+                client_payout_id = COALESCE($4, client_payout_id),
+                provider_status = $5,
+                provider_error = NULL,
+                tx_hash = COALESCE(tx_hash, $3, $4),
+                paid_at = NOW(),
+                processed_at = NOW()
+            WHERE id = $1 AND status IN ('pending', 'processing')
+            RETURNING *
+            """,
+            wd_id,
+            provider,
+            external_payout_id,
+            client_payout_id,
+            provider_status,
+        )
+        return dict(row) if row else None
+
+    async def record_withdrawal_provider_error(
+        self,
+        wd_id: int,
+        error_msg: str,
+        provider_status: str = "error",
+        keep_status: str = "pending",
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        safe_status = keep_status if keep_status in ("pending", "processing") else "pending"
+        row = await self.pool.fetchrow(
+            """
+            UPDATE withdrawals
+            SET status = $2,
+                provider_status = $3,
+                provider_error = $4
+            WHERE id = $1 AND status IN ('pending', 'processing')
+            RETURNING *
+            """,
+            wd_id,
+            safe_status,
+            provider_status,
+            (error_msg or "")[:500],
+        )
+        return dict(row) if row else None
+
+    async def reject_withdrawal_and_refund_atomic(
+        self,
+        wd_id: int,
+        provider_status: Optional[str] = None,
+        provider_error: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Atomically reject a pending/processing withdrawal and refund gross USDT to users.balance."""
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                wd = await conn.fetchrow(
+                    """
+                    UPDATE withdrawals
+                    SET status = 'rejected',
+                        provider_status = COALESCE($2, provider_status),
+                        provider_error = COALESCE($3, provider_error),
+                        processed_at = NOW()
+                    WHERE id = $1 AND status IN ('pending', 'processing')
+                    RETURNING *
+                    """,
+                    wd_id,
+                    provider_status,
+                    (provider_error[:500] if provider_error else None),
+                )
+                if not wd:
+                    return None
+
+                new_balance = await conn.fetchval(
+                    "UPDATE users SET balance = balance + $2 WHERE user_id = $1 RETURNING balance",
+                    wd["user_id"],
+                    wd["amount"],
+                )
+                return {**dict(wd), "new_balance": Decimal(new_balance)}
+
     async def get_pending_withdrawals(self) -> list[dict[str, Any]]:
         assert self.pool is not None
         rows = await self.pool.fetch(
             """
-            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count
+            SELECT w.*, u.username, u.full_name, u.balance, u.total_earned, u.warnings_count,
+                   COALESCE(u.trust_status, 'organic') AS trust_status
             FROM withdrawals w
             JOIN users u ON u.user_id = w.user_id
             WHERE w.status = 'pending'
@@ -1534,28 +1768,7 @@ class Database:
 
     async def reject_withdrawal_atomic(self, wd_id: int) -> Optional[dict[str, Any]]:
         """Atomically reject pending withdrawal and refund USDT back to users.balance."""
-        assert self.pool is not None
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                wd = await conn.fetchrow(
-                    """
-                    UPDATE withdrawals
-                    SET status = 'rejected',
-                        processed_at = NOW()
-                    WHERE id = $1 AND status = 'pending'
-                    RETURNING *
-                    """,
-                    wd_id,
-                )
-                if not wd:
-                    return None
-
-                new_balance = await conn.fetchval(
-                    "UPDATE users SET balance = balance + $2 WHERE user_id = $1 RETURNING balance",
-                    wd["user_id"],
-                    wd["amount"],
-                )
-                return {**dict(wd), "new_balance": Decimal(new_balance)}
+        return await self.reject_withdrawal_and_refund_atomic(wd_id)
 
     # ------------------------------------------------------------------
     # Admin Panel Queries (Phase 3)
@@ -1573,7 +1786,7 @@ class Database:
                  WHERE status = 'monitoring' AND expires_at > NOW()) AS active_monitored_tasks,
                 (SELECT COUNT(*)::INT FROM withdrawals WHERE status = 'pending') AS pending_wd_count,
                 (SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status = 'pending') AS pending_wd_usdt,
-                (SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status = 'approved') AS total_paid_usdt,
+                (SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status IN ('approved', 'paid')) AS total_paid_usdt,
                 (SELECT COUNT(*)::INT FROM user_tasks WHERE status = 'penalized') AS penalized_leaves
             """
         )
@@ -1927,8 +2140,8 @@ class Database:
                    u.full_name, u.username
             FROM withdrawals w
             JOIN users u ON u.user_id = w.user_id
-            WHERE w.status = 'approved'
-            ORDER BY COALESCE(w.processed_at, w.created_at) DESC
+            WHERE w.status IN ('approved', 'paid')
+            ORDER BY COALESCE(w.paid_at, w.processed_at, w.created_at) DESC
             LIMIT $1
             """,
             limit,

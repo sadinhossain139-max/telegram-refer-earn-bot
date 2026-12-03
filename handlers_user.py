@@ -1834,16 +1834,22 @@ async def send_admin_payout_ticket(bot: Bot, wd: dict[str, Any]) -> None:
     net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
     method = normalize_payment_method(wd.get("payment_method") or "bep20")
     is_uid = method == "binance_uid"
+    is_xrocket = method == "xrocket"
     method_title = format_method_title(method, fee)
-    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
-    copy_label = "Copy Binance UID" if is_uid else "Copy BEP-20 Address"
+    dest_label = "Telegram ID" if is_xrocket else ("Binance UID" if is_uid else "BEP-20 Address")
+    copy_label = "Copy Telegram ID" if is_xrocket else ("Copy Binance UID" if is_uid else "Copy BEP-20 Address")
     uname = f"@{wd['username']}" if wd.get("username") else "N/A"
+    trust_line = ""
+    if is_xrocket:
+        trust = str(wd.get("trust_status") or "organic")
+        trust_line = f"{e('shield')} <b>Trust Status:</b> <code>{escape(trust)}</code>\n"
 
     ticket_text = (
         f"{e('bell')} <b>New Payout Ticket #{wd['id']}</b>\n\n"
         f"<blockquote>"
         f"{e('user')} <b>User:</b> {escape(wd.get('full_name') or 'User')} ({escape(uname)})\n"
         f"<b>User ID:</b> <code>{user_id}</code>\n"
+        f"{trust_line}"
         f"<b>Remaining Balance:</b> <code>${Decimal(wd['new_balance']):.4f} USDT</code>\n"
         f"<b>Total Earned:</b> <code>${Decimal(wd['total_earned']):.4f} USDT</code>\n"
         f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
@@ -1857,7 +1863,24 @@ async def send_admin_payout_ticket(bot: Bot, wd: dict[str, Any]) -> None:
     kb_rows = [
         [btn(copy_label, copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
     ]
-    if is_uid:
+    if is_xrocket:
+        kb_rows.append(
+            [
+                btn(
+                    "Approve & Pay via xRocket ⚡",
+                    callback_data=f"wd_xrocket_pay:{wd['id']}",
+                    style="success",
+                    emoji_key="rocket",
+                )
+            ]
+        )
+        kb_rows.append(
+            [
+                btn("Manual Paid", callback_data=f"wd_approve_notx:{wd['id']}", style="primary", emoji_key="success"),
+                btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
+            ]
+        )
+    elif is_uid:
         kb_rows.append(
             [
                 btn("1-Tap Instant Approve", callback_data=f"wd_approve_notx:{wd['id']}", style="success", emoji_key="success"),

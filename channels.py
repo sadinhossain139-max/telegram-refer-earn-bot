@@ -341,9 +341,19 @@ def _build_payout_proof_post(
     masked_uid = mask_user_id(user_id)
     method = (payment_method or "bep20").strip().lower()
     is_uid = method == "binance_uid"
-    short_dest = escape(mask_user_id(int(wallet)) if is_uid and wallet.isdigit() else mask_wallet(wallet))
-    method_label = "Binance UID" if is_uid else "USDT (BEP-20)"
-    dest_label = "Binance UID" if is_uid else "Wallet"
+    is_xrocket = method == "xrocket"
+    if is_xrocket:
+        short_dest = escape(mask_user_id(int(wallet)) if wallet.isdigit() else mask_user_id(user_id))
+        method_label = "xRocket Wallet (Instant)"
+        dest_label = "Telegram ID"
+    elif is_uid:
+        short_dest = escape(mask_user_id(int(wallet)) if wallet.isdigit() else mask_wallet(wallet))
+        method_label = "Binance UID"
+        dest_label = "Binance UID"
+    else:
+        short_dest = escape(mask_wallet(wallet))
+        method_label = "USDT (BEP-20)"
+        dest_label = "Wallet"
     utc_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     text = (
@@ -359,7 +369,7 @@ def _build_payout_proof_post(
     )
 
     rows = []
-    if not is_uid and tx_hash:
+    if not is_uid and not is_xrocket and tx_hash:
         rows.append(
             [
                 btn(

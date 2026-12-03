@@ -5,7 +5,7 @@ from typing import Any
 BEP20_ADDRESS_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 BINANCE_UID_RE = re.compile(r"^\d{6,15}$")
 
-VALID_PAYMENT_METHODS = ("binance_uid", "bep20")
+VALID_PAYMENT_METHODS = ("xrocket", "binance_uid", "bep20")
 
 
 def _to_decimal(val: Any, default: str = "0") -> Decimal:
@@ -18,6 +18,8 @@ def _to_decimal(val: Any, default: str = "0") -> Decimal:
 
 def normalize_payment_method(method: Any) -> str:
     cleaned = str(method or "bep20").strip().lower()
+    if cleaned in ("xrocket", "xrocket_wallet", "rocket"):
+        return "xrocket"
     if cleaned in ("binance", "binance_uid", "uid"):
         return "binance_uid"
     if cleaned in ("bep20", "usdt_bep20", "bsc"):
@@ -27,9 +29,19 @@ def normalize_payment_method(method: Any) -> str:
 
 def get_payment_methods_config(settings: dict[str, str]) -> dict[str, dict[str, Any]]:
     """
-    Return structured configuration for both payment methods (`binance_uid` and `bep20`)
+    Return structured configuration for payment methods (`xrocket`, `binance_uid`, `bep20`)
     derived from the settings table.
     """
+    xr_enabled = str(settings.get("xrocket_enabled", "false")).lower() == "true"
+    xr_min = max(
+        Decimal("0.01"),
+        _to_decimal(settings.get("xrocket_min_withdraw", "0.10"), "0.10"),
+    )
+    xr_fee_pct = max(Decimal("0"), _to_decimal(settings.get("xrocket_fee_pct", "0"), "0"))
+    xr_mode = str(settings.get("xrocket_payout_mode", "auto_guarded")).strip().lower()
+    if xr_mode not in ("auto_guarded", "manual_approve"):
+        xr_mode = "auto_guarded"
+
     bep20_enabled = str(settings.get("bep20_enabled", "true")).lower() == "true"
     bep20_min = max(
         Decimal("0.01"),
@@ -51,6 +63,16 @@ def get_payment_methods_config(settings: dict[str, str]) -> dict[str, dict[str, 
     uid_fee_val = max(Decimal("0"), _to_decimal(settings.get("binance_uid_fee_value", "0"), "0"))
 
     return {
+        "xrocket": {
+            "method": "xrocket",
+            "enabled": xr_enabled,
+            "min_withdraw": float(xr_min),
+            "fee_type": "percent",
+            "fee_value": float(xr_fee_pct),
+            "payout_mode": xr_mode,
+            "label": "xRocket Wallet",
+            "network_badge": "xRocket",
+        },
         "binance_uid": {
             "method": "binance_uid",
             "enabled": uid_enabled,
@@ -80,6 +102,11 @@ def validate_destination(method: str, destination: str) -> tuple[bool, str]:
     m = normalize_payment_method(method)
     dest = (destination or "").strip()
 
+    if m == "xrocket":
+        if not dest or not dest.isdigit():
+            return False, "Invalid Telegram user ID for xRocket payout."
+        return True, ""
+
     if m == "bep20":
         if not BEP20_ADDRESS_RE.match(dest):
             return (
@@ -96,7 +123,7 @@ def validate_destination(method: str, destination: str) -> tuple[bool, str]:
             )
         return True, ""
 
-    return False, "Unsupported payment method. Choose 'binance_uid' or 'bep20'."
+    return False, "Unsupported payment method. Choose 'xrocket', 'binance_uid', or 'bep20'."
 
 
 def calculate_payout_breakdown(
@@ -166,6 +193,10 @@ def format_fee_summary(fee_type: str, fee_value: Decimal | float) -> str:
 
 def format_method_title(method: str, fee_amount: Decimal | float | None = None) -> str:
     m = normalize_payment_method(method)
+    if m == "xrocket":
+        if fee_amount is not None and _to_decimal(fee_amount, "0") == 0:
+            return "xRocket Wallet — 0 Fee"
+        return "xRocket Wallet"
     if m == "binance_uid":
         if fee_amount is not None and _to_decimal(fee_amount, "0") == 0:
             return "Binance Pay (UID) — 0 Fee"
