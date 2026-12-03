@@ -264,7 +264,7 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
     """
     assert db.pool is not None
     lock_key = f"lock:streak:{int(user_id)}"
-    acquired = await db.acquire_lock(lock_key, ttl_seconds=8)
+    acquired = await db.acquire_lock(lock_key, ttl=8)
     if not acquired:
         raise StreakCheckInError("Check-in is already in progress. Please wait a moment.", 429)
 
@@ -398,7 +398,7 @@ async def run_streak_reminder_scheduler(bot: Bot, db: Database) -> None:
                 continue
 
             # Short distributed lock so multiple workers never send duplicates
-            lock_acquired = await db.acquire_lock("lock:streak_reminder_tick", ttl_seconds=55)
+            lock_acquired = await db.acquire_lock("lock:streak_reminder_tick", ttl=55)
             if not lock_acquired:
                 continue
 
