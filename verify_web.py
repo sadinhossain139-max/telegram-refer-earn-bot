@@ -257,10 +257,6 @@ def extract_client_ip(request: Request) -> str:
 def create_verify_router(bot: Bot, db: Database) -> APIRouter:
     router = APIRouter()
 
-    @router.get("/verify", response_class=HTMLResponse)
-    async def verify_page() -> HTMLResponse:
-        return HTMLResponse(content=VERIFY_HTML)
-
     @router.post("/api/verify-ip")
     async def api_verify_ip(request: Request) -> JSONResponse:
         try:
@@ -291,17 +287,35 @@ def create_verify_router(bot: Bot, db: Database) -> APIRouter:
         if user["is_banned"]:
             raise HTTPException(status_code=403, detail="Account is suspended.")
 
-        if user.get("ip_verified"):
-            return JSONResponse({"ok": True, "already_verified": True})
+        from antifraud_service import (
+            DEVICE_COOKIE_MAX_AGE,
+            DEVICE_COOKIE_NAME,
+            evaluate_user_session,
+            resolve_or_issue_device_id,
+        )
 
         client_ip = extract_client_ip(request)
-        is_duplicate = await db.is_ip_duplicate_for_user(user_id, client_ip)
+        cookie_did = request.cookies.get(DEVICE_COOKIE_NAME)
+        header_did = request.headers.get("x-device-id") or body.get("device_id")
+        hardware_hash = request.headers.get("x-hardware-hash") or body.get("hardware_hash")
+        user_agent = request.headers.get("user-agent")
+
+        device_id, _ = await resolve_or_issue_device_id(db, cookie_did, header_did)
+        eval_res = await evaluate_user_session(
+            db=db,
+            user_id=user_id,
+            device_id=device_id,
+            hardware_hash=hardware_hash,
+            ip_address=client_ip,
+            user_agent=user_agent,
+        )
+        is_duplicate = str(eval_res.get("trust_status") or "organic").lower() == "duplicate"
         await db.mark_ip_verified(user_id, client_ip, is_duplicate)
 
         if is_duplicate:
-            logger.info("User %s verified with duplicate IP %s (referral blocked).", user_id, client_ip)
+            logger.info("User %s flagged as Duplicate Device Detected (IP %s).", user_id, client_ip)
         else:
-            logger.info("User %s verified with unique IP %s.", user_id, client_ip)
+            logger.info("User %s verified as Verified Organic Device (IP %s).", user_id, client_ip)
 
         # Proactively send the next bot screen to the user
         try:
@@ -309,9 +323,9 @@ def create_verify_router(bot: Bot, db: Database) -> APIRouter:
                 await bot.send_message(
                     chat_id=user_id,
                     text=(
-                        f"{e('shield', '🛡️')} <b>Device Verified!</b>\n\n"
-                        "Note: Another account was already registered on this network, "
-                        "so referral bonus is skipped — you can still complete tasks and earn USDT normally!"
+                        f"{e('shield', '🛡️')} <b>Duplicate Device Detected</b>\n\n"
+                        "This device is already linked to another Task Mine account, "
+                        "so referral bonuses and organic-only tasks are disabled — you can still complete standard tasks!"
                     ),
                 )
 

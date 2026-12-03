@@ -846,7 +846,11 @@ class Database:
         row = await self.pool.fetchrow(
             """
             SELECT
-                COUNT(*) FILTER (WHERE ip_is_duplicate = FALSE)::INT AS total_referrals,
+                COUNT(*) FILTER (
+                    WHERE ip_verified = TRUE
+                      AND ip_is_duplicate = FALSE
+                      AND COALESCE(trust_status, 'organic') <> 'duplicate'
+                )::INT AS total_referrals,
                 COUNT(*) FILTER (WHERE referral_credited = TRUE)::INT AS credited_referrals
             FROM users
             WHERE referrer_id = $1

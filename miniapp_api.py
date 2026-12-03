@@ -580,6 +580,98 @@ def create_miniapp_router(
         }
 
     # --------------------------------------------------------------
+    # POST /api/app/verify-device (4-Layer Device & Network Security Check)
+    # --------------------------------------------------------------
+    @api_router.post("/verify-device")
+    async def verify_device_4layer(request: Request, response: Response) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+
+        init_data = str(body.get("initData") or body.get("init_data") or "").strip()
+        validated = validate_telegram_init_data(init_data, config.bot_token)
+        user_id: int = int(validated["user_id"])
+        tg_u = validated["user"]
+
+        user = await db.get_user(user_id)
+        if not user:
+            full_name = (
+                " ".join(p for p in [tg_u.get("first_name", ""), tg_u.get("last_name", "")] if p)
+                or "User"
+            )
+            user, _ = await db.register_or_update_user(
+                user_id=user_id,
+                username=tg_u.get("username"),
+                full_name=full_name,
+            )
+
+        if user.get("is_banned"):
+            raise BannedUserError()
+
+        client_ip = extract_client_ip(request)
+        cookie_did = request.cookies.get(DEVICE_COOKIE_NAME)
+        header_did = request.headers.get("x-device-id") or body.get("device_id")
+        hardware_hash = request.headers.get("x-hardware-hash") or body.get("hardware_hash")
+        user_agent = request.headers.get("user-agent")
+
+        # Layer 1: Resolve/issue signed persistent tm_did across 4 stores
+        device_id, _needs_cookie = await resolve_or_issue_device_id(db, cookie_did, header_did)
+        _set_device_cookie(response, request, device_id)
+
+        # Layers 1, 2, 3: Device Cluster, Hardware & Same-Phone Self-Referral, Network/VPN
+        eval_res = await evaluate_user_session(
+            db=db,
+            user_id=user_id,
+            device_id=device_id,
+            hardware_hash=hardware_hash,
+            ip_address=client_ip,
+            user_agent=user_agent,
+        )
+
+        trust_status = str(eval_res.get("trust_status") or "organic").lower()
+        is_duplicate = trust_status == "duplicate"
+        layers = eval_res.get("layers") or {
+            "device": not is_duplicate,
+            "hardware": not is_duplicate,
+            "network": not is_duplicate,
+            "referral": not is_duplicate,
+        }
+        reason_label = str(
+            eval_res.get("reason_label")
+            or ("Verified Organic Device" if not is_duplicate else "Duplicate Device Detected")
+        )
+
+        # Mark device verification completed (syncs legacy ip_verified / ip_is_duplicate flags)
+        await db.mark_ip_verified(user_id, client_ip, is_duplicate)
+
+        # Layer 4: Idempotent Referral Qualification (only for organic / whitelisted accounts)
+        if not is_duplicate:
+            lock_key = f"lock:verify_device:{user_id}"
+            acquired = await db.acquire_lock(lock_key, ttl=10)
+            if acquired:
+                try:
+                    force_join_status = await _check_user_official_channels(bot, user_id)
+                    if force_join_status["passed"]:
+                        if not user.get("force_join_passed"):
+                            await db.set_force_join_passed(user_id, True)
+                        await db.try_credit_referral(user_id, bot)
+                        await evaluate_adv_referral_qualification(db, user_id, bot)
+                except Exception as exc:
+                    logger.debug("verify-device referral qualification error for %s: %s", user_id, exc)
+                finally:
+                    await db.release_lock(lock_key)
+
+        return {
+            "ok": True,
+            "verified": not is_duplicate,
+            "trust_status": "organic" if not is_duplicate else "duplicate",
+            "device_id": device_id,
+            "reason": reason_label,
+            "layers": layers,
+        }
+
+    # --------------------------------------------------------------
     # GET /api/app/bootstrap
     # --------------------------------------------------------------
     @api_router.get("/bootstrap")

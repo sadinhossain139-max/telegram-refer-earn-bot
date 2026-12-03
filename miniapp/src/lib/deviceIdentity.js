@@ -1,7 +1,7 @@
 /**
  * Silent Persistent Device Identity & Lightweight Hardware Fingerprint Collector.
- * - Triple-Persistence: Server HttpOnly Cookie (`tm_did`) + localStorage + IndexedDB (`tm_vault_meta`).
- * - Self-healing: if one client store was cleared while the other remains, restores the missing copy.
+ * - 4-Store Persistence: Server HttpOnly Cookie (`tm_did`) + CacheStorage + IndexedDB (`tm_vault_meta`) + localStorage.
+ * - Self-healing: if any client store was cleared while another remains, restores all missing copies.
  * - Non-blocking & safe in all Telegram WebViews (strict try/catch).
  */
 
@@ -9,6 +9,8 @@ const LS_KEY = "tm_did";
 const IDB_NAME = "tm_vault_meta";
 const IDB_STORE = "kv";
 const IDB_KEY = "device_id";
+const CACHE_NAME = "tm_vault_cache_v1";
+const CACHE_KEY = "/__tm_vault_did__";
 
 let _cachedDeviceId = null;
 let _cachedHardwareHash = null;
@@ -33,8 +35,34 @@ function _writeLocalStorage(val) {
   }
 }
 
+async function _readCacheStorage() {
+  try {
+    if (typeof window === "undefined" || !("caches" in window)) return null;
+    const cache = await window.caches.open(CACHE_NAME);
+    const resp = await cache.match(CACHE_KEY);
+    if (!resp) return null;
+    const text = (await resp.text()).trim();
+    return text && text.startsWith("tm_dev_") ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+async function _writeCacheStorage(val) {
+  try {
+    if (!val || typeof window === "undefined" || !("caches" in window)) return;
+    const cache = await window.caches.open(CACHE_NAME);
+    await cache.put(
+      CACHE_KEY,
+      new Response(val, { headers: { "Content-Type": "text/plain" } })
+    );
+  } catch {
+    // Ignore cache storage errors in restricted webviews
+  }
+}
+
 function _openIdb() {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve) => {
     try {
       if (typeof indexedDB === "undefined") {
         resolve(null);
@@ -116,26 +144,30 @@ async function _writeIndexedDB(val) {
 }
 
 /**
- * Retrieve persistent device_id from localStorage + IndexedDB,
+ * Retrieve persistent device_id from CacheStorage + IndexedDB + localStorage,
  * automatically restoring any cleared store from the surviving copy.
  */
 export async function getStoredDeviceId() {
   if (_cachedDeviceId) return _cachedDeviceId;
 
   const lsVal = _readLocalStorage();
-  const idbVal = await _readIndexedDB();
+  const [idbVal, cacheVal] = await Promise.all([
+    _readIndexedDB(),
+    _readCacheStorage(),
+  ]);
 
-  const resolved = idbVal || lsVal || null;
+  const resolved = cacheVal || idbVal || lsVal || null;
   if (resolved) {
     _cachedDeviceId = resolved;
     if (!lsVal) _writeLocalStorage(resolved);
     if (!idbVal) _writeIndexedDB(resolved);
+    if (!cacheVal) _writeCacheStorage(resolved);
   }
   return resolved;
 }
 
 /**
- * Persist server-issued device_id across both localStorage and IndexedDB.
+ * Persist server-issued device_id across CacheStorage, IndexedDB, and localStorage.
  */
 export async function saveDeviceId(deviceId) {
   if (!deviceId || typeof deviceId !== "string" || !deviceId.startsWith("tm_dev_")) {
@@ -144,7 +176,7 @@ export async function saveDeviceId(deviceId) {
   const clean = deviceId.trim();
   _cachedDeviceId = clean;
   _writeLocalStorage(clean);
-  await _writeIndexedDB(clean);
+  await Promise.all([_writeIndexedDB(clean), _writeCacheStorage(clean)]);
 }
 
 // ------------------------------------------------------------------

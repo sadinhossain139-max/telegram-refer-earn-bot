@@ -273,6 +273,10 @@ async def evaluate_user_session(
     primary_user_id: Optional[int] = user.get("primary_user_id")
     is_vpn_flagged = bool(user.get("is_vpn_flagged", False))
 
+    layer_device_ok = True
+    layer_hardware_ok = True
+    layer_network_ok = True
+
     # --- Layer 1: Persistent Device Token Cluster ---
     try:
         device_users = await db.get_users_for_device(device_id)
@@ -281,12 +285,33 @@ async def evaluate_user_session(
             if earliest_uid != int(user_id):
                 computed_risk += 60
                 should_mark_duplicate = True
+                layer_device_ok = False
                 detected_reason = "shared_device"
                 primary_user_id = earliest_uid
     except Exception as exc:
         logger.debug("Layer 1 device cluster check failed for %s: %s", user_id, exc)
 
-    # --- Layer 2: Hardware Fingerprint + 24h IP Risk Scoring ---
+    # --- Layer 2: Hardware Fingerprint & Same-Phone Self-Referral Check ---
+    if referrer_id:
+        try:
+            same_device_with_ref = await db.users_share_device(user_id, int(referrer_id))
+            same_hw_with_ref = (
+                await db.user_has_hardware_hash(int(referrer_id), hw_clean)
+                if hw_clean
+                else False
+            )
+            if same_device_with_ref or same_hw_with_ref:
+                computed_risk += 55
+                should_mark_duplicate = True
+                layer_hardware_ok = False
+                if same_device_with_ref:
+                    layer_device_ok = False
+                detected_reason = "self_referral_same_phone"
+                primary_user_id = int(referrer_id)
+        except Exception as exc:
+            logger.debug("Layer 2 self-referral phone check failed for %s: %s", user_id, exc)
+
+    # --- Layer 3: Network, Shared IP (24h) & VPN/Proxy Check ---
     if (
         ip_clean
         and _is_public_ip(ip_clean)
@@ -309,6 +334,9 @@ async def evaluate_user_session(
                 if hw_match or ref_link:
                     computed_risk += 50
                     should_mark_duplicate = True
+                    layer_network_ok = False
+                    if hw_match:
+                        layer_hardware_ok = False
                     if not detected_reason:
                         detected_reason = "shared_ip"
                     if not primary_user_id:
@@ -319,28 +347,14 @@ async def evaluate_user_session(
                     # Mark duplicate only if >2 distinct accounts share IP within 24h (>= 2 other peers)
                     if len(peer_ids) >= 2:
                         should_mark_duplicate = True
+                        layer_network_ok = False
                         if not detected_reason:
                             detected_reason = "shared_ip"
                         if not primary_user_id:
                             primary_user_id = earliest_ip_uid
         except Exception as exc:
-            logger.debug("Layer 2 IP check failed for %s: %s", user_id, exc)
+            logger.debug("Layer 3 IP check failed for %s: %s", user_id, exc)
 
-    # --- Layer 2b: Self-Referral on Dual App / Clone + Flight Mode (Same Hardware + Referrer Link) ---
-    if hw_clean and referrer_id:
-        try:
-            same_hw_with_ref = await db.user_has_hardware_hash(int(referrer_id), hw_clean)
-            if same_hw_with_ref:
-                computed_risk += 45
-                should_mark_duplicate = True
-                if not detected_reason:
-                    detected_reason = "self_referral_hw"
-                if not primary_user_id:
-                    primary_user_id = int(referrer_id)
-        except Exception as exc:
-            logger.debug("Layer 2b self-referral HW check failed for %s: %s", user_id, exc)
-
-    # --- Layer 4: VPN / Datacenter Proxy Check ---
     if (
         ip_clean
         and _is_public_ip(ip_clean)
@@ -352,15 +366,18 @@ async def evaluate_user_session(
                 is_vpn_flagged = True
                 computed_risk += 30
                 should_mark_duplicate = True
+                layer_network_ok = False
                 if not detected_reason:
                     detected_reason = "vpn_proxy"
         except Exception as exc:
-            logger.debug("Layer 4 VPN check failed for %s: %s", user_id, exc)
+            logger.debug("Layer 3 VPN check failed for %s: %s", user_id, exc)
 
     # Persist risk/trust updates idempotently (never downgrade 'whitelisted')
     new_trust = current_trust
     if should_mark_duplicate and current_trust != "whitelisted":
         new_trust = "duplicate"
+
+    effective_reason = detected_reason or user.get("duplicate_reason")
 
     try:
         await db.update_user_antifraud_state(
@@ -374,12 +391,49 @@ async def evaluate_user_session(
     except Exception as exc:
         logger.warning("update_user_antifraud_state failed for %s: %s", user_id, exc)
 
+    is_organic = new_trust != "duplicate"
+    if is_organic:
+        layers = {
+            "device": True,
+            "hardware": True,
+            "network": True,
+            "referral": True,
+        }
+        reason_label = "Verified Organic Device"
+    else:
+        if effective_reason == "shared_device":
+            layer_device_ok = False
+        elif effective_reason in ("self_referral_same_phone", "self_referral_hw"):
+            layer_hardware_ok = False
+        elif effective_reason in ("shared_ip", "vpn_proxy"):
+            layer_network_ok = False
+        layers = {
+            "device": layer_device_ok,
+            "hardware": layer_hardware_ok,
+            "network": layer_network_ok,
+            "referral": False,
+        }
+        reason_map = {
+            "shared_device": "Duplicate Device Detected — This device is already linked to another Task Mine account.",
+            "self_referral_same_phone": "Duplicate Device Detected — Self-referral from the same phone hardware is not allowed.",
+            "self_referral_hw": "Duplicate Device Detected — Matching phone hardware detected with referrer.",
+            "shared_ip": "Duplicate Network Detected — Multiple accounts registered from this network.",
+            "vpn_proxy": "VPN / Proxy Detected — Please disable VPN or datacenter proxies.",
+            "shared_payout": "Duplicate Identity Detected — Payout wallet or social account is linked to another user.",
+        }
+        reason_label = reason_map.get(
+            str(effective_reason or ""),
+            "Duplicate Device Detected — Referral rewards and organic-only tasks are disabled.",
+        )
+
     return {
         "device_id": device_id,
         "trust_status": new_trust,
-        "duplicate_reason": detected_reason,
+        "duplicate_reason": effective_reason,
+        "reason_label": reason_label,
         "risk_score": min(100, max(int(user.get("risk_score") or 0), computed_risk)),
         "is_vpn_flagged": is_vpn_flagged,
+        "layers": layers,
     }
 
 

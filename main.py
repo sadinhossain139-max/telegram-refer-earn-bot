@@ -377,6 +377,12 @@ async def serve_order_miniapp_spa(full_path: str):
     return await serve_miniapp_spa(full_path)
 
 
+@app.get("/verify", include_in_schema=False)
+@app.get("/verify/", include_in_schema=False)
+async def serve_verify_miniapp_root():
+    return _serve_spa_index()
+
+
 async def run_polling() -> None:
     global monitor_task, streak_reminder_task
     await db.connect()
