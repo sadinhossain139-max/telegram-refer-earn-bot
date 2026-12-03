@@ -25,11 +25,22 @@ PROCESSING_STATUSES = {"pending", "processing", "created", "in_progress", "queue
 FAILED_STATUSES = {"failed", "cancelled", "canceled", "rejected", "error"}
 
 
+def _normalize_base_url(raw_url: str) -> str:
+    """Normalize xRocket Pay API base URL, stripping trailing slashes and any /api/v1 suffix."""
+    url = (raw_url or "").strip().rstrip("/")
+    if not url:
+        return DEFAULT_XROCKET_BASE_URL
+    lower = url.lower()
+    if lower.endswith("/api/v1"):
+        url = url[:-7].rstrip("/")
+    return url or DEFAULT_XROCKET_BASE_URL
+
+
 def _build_headers(api_key: str) -> dict[str, str]:
     return {
-        "Rocket-Pay-Key": api_key.strip(),
-        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key.strip()}",
         "Accept": "application/json",
+        "Content-Type": "application/json",
     }
 
 
@@ -40,6 +51,30 @@ def _sanitize_error(raw_error: str, api_key: str = "") -> str:
     if len(msg) > 280:
         msg = msg[:277] + "..."
     return msg
+
+
+def _extract_error_message(body: Any, fallback_text: str = "") -> str:
+    """Extract clean error message from RFC 9457 (detail/title) or legacy JSON error bodies."""
+    if isinstance(body, dict):
+        detail = str(body.get("detail") or "").strip()
+        title = str(body.get("title") or "").strip()
+        message = str(body.get("message") or "").strip()
+        error = str(body.get("error") or "").strip()
+        errors = body.get("errors")
+
+        if detail and title and detail.lower() != title.lower():
+            return f"{title}: {detail}"
+        if detail:
+            return detail
+        if message:
+            return message
+        if title:
+            return title
+        if error:
+            return error
+        if errors:
+            return str(errors)
+    return (fallback_text or "").strip()[:200]
 
 
 def mask_secret_tail(secret: str) -> str:
@@ -58,11 +93,12 @@ async def get_xrocket_settings(db: Database) -> dict[str, str]:
     """
     all_settings = await db.get_all_settings()
     api_key = (all_settings.get("xrocket_api_key") or "").strip() or os.getenv("XROCKET_API_KEY", "").strip()
-    base_url = (
+    raw_base_url = (
         (all_settings.get("xrocket_api_base_url") or "").strip()
         or os.getenv("XROCKET_API_BASE_URL", "").strip()
         or DEFAULT_XROCKET_BASE_URL
-    ).rstrip("/")
+    )
+    base_url = _normalize_base_url(raw_base_url)
     webhook_secret = (
         (all_settings.get("xrocket_webhook_secret") or "").strip()
         or os.getenv("XROCKET_WEBHOOK_SECRET", "").strip()
@@ -115,110 +151,136 @@ def should_auto_payout_xrocket(
     return True, ""
 
 
-def _extract_app_info(payload: Any) -> tuple[str, dict[str, float]]:
-    """Extract (app_name, balances_dict) from xRocket /api/v1/app or /app/info response."""
-    data = payload.get("data", payload) if isinstance(payload, dict) else {}
-    if not isinstance(data, dict):
-        data = {}
-
-    app_name = str(
-        data.get("name")
-        or data.get("appName")
-        or data.get("title")
-        or "xRocket App"
-    ).strip()
-
+def _parse_balances_payload(payload: Any) -> dict[str, float]:
+    """Parse xRocket Pay API v1 /api/v1/balances payload (list, {items: [...]}, {balances: [...]}, etc.)."""
     balances: dict[str, float] = {}
-    raw_balances = data.get("balances") or data.get("assets") or []
-    if isinstance(raw_balances, list):
-        for item in raw_balances:
+    items: Any = payload
+    if isinstance(payload, dict):
+        if isinstance(payload.get("items"), list):
+            items = payload["items"]
+        elif isinstance(payload.get("balances"), list):
+            items = payload["balances"]
+        elif isinstance(payload.get("data"), (list, dict)):
+            data = payload["data"]
+            items = data.get("items", data.get("balances", data)) if isinstance(data, dict) else data
+
+    if isinstance(items, list):
+        for item in items:
             if not isinstance(item, dict):
                 continue
             code = str(
-                item.get("currency")
-                or item.get("asset")
+                item.get("asset")
+                or item.get("currency")
                 or item.get("code")
                 or item.get("symbol")
                 or ""
             ).strip().upper()
             if not code:
                 continue
-            raw_val = item.get("balance", item.get("available", item.get("amount", 0)))
+            raw_val = item.get("available")
+            if raw_val is None:
+                raw_val = item.get("balance")
+            if raw_val is None:
+                raw_val = item.get("amount", 0)
             try:
                 balances[code] = float(raw_val or 0)
             except (TypeError, ValueError):
                 balances[code] = 0.0
-    elif isinstance(raw_balances, dict):
-        for k, v in raw_balances.items():
-            try:
-                balances[str(k).strip().upper()] = float(v or 0)
-            except (TypeError, ValueError):
-                balances[str(k).strip().upper()] = 0.0
+    elif isinstance(items, dict):
+        for k, v in items.items():
+            if isinstance(v, (int, float, str)):
+                try:
+                    balances[str(k).strip().upper()] = float(v or 0)
+                except (TypeError, ValueError):
+                    pass
 
-    return app_name, balances
+    return balances
 
 
 async def check_xrocket_connection(db: Database) -> dict[str, Any]:
     """
-    Verify xRocket Pay API credentials and fetch live app name & asset balances.
-    Tries GET {base_url}/api/v1/app first, falling back to GET {base_url}/app/info.
+    Verify xRocket Pay API v1 Bearer token and fetch live app info & asset balances:
+      1) GET {base_url}/api/v1/app-info  (unwrapped JSON object)
+      2) GET {base_url}/api/v1/balances  (list or {items: [...]})
     """
     cfg = await get_xrocket_settings(db)
     api_key = cfg["api_key"]
-    base_url = cfg["api_base_url"]
+    base_url = _normalize_base_url(cfg["api_base_url"])
 
     if not api_key:
         return {"ok": False, "error": "xRocket API Key is not configured yet."}
 
-    endpoints = [f"{base_url}/api/v1/app", f"{base_url}/app/info"]
-    last_error = "Could not connect to xRocket Pay API."
+    headers = _build_headers(api_key)
+    app_info_url = f"{base_url}/api/v1/app-info"
+    balances_url = f"{base_url}/api/v1/balances"
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            for url in endpoints:
-                try:
-                    resp = await client.get(url, headers=_build_headers(api_key))
-                except httpx.RequestError as exc:
-                    last_error = _sanitize_error(f"Network error: {exc}", api_key)
-                    continue
+            # 1. Verify token & fetch app info
+            try:
+                app_resp = await client.get(app_info_url, headers=headers)
+            except httpx.RequestError as exc:
+                return {"ok": False, "error": _sanitize_error(f"Network error: {exc}", api_key)}
 
-                if resp.status_code == 404:
-                    last_error = f"Endpoint not found ({resp.status_code})"
-                    continue
+            try:
+                app_body = app_resp.json()
+            except Exception:
+                app_body = {}
 
+            if app_resp.status_code != 200:
+                err_msg = _extract_error_message(app_body, app_resp.text)
+                return {
+                    "ok": False,
+                    "error": _sanitize_error(f"HTTP {app_resp.status_code}: {err_msg}", api_key),
+                }
+
+            app_obj = (
+                app_body.get("data")
+                if isinstance(app_body, dict) and isinstance(app_body.get("data"), dict)
+                else (app_body if isinstance(app_body, dict) else {})
+            )
+            app_name = str(
+                app_obj.get("name")
+                or app_obj.get("appName")
+                or app_obj.get("title")
+                or app_obj.get("id")
+                or "xRocket App"
+            ).strip()
+            app_id = app_obj.get("id") or app_obj.get("appId")
+
+            # 2. Fetch live balances
+            balances: dict[str, float] = {}
+            bal_body: Any = None
+            try:
+                bal_resp = await client.get(balances_url, headers=headers)
                 try:
-                    body = resp.json()
+                    bal_body = bal_resp.json()
                 except Exception:
-                    body = {"raw_text": resp.text[:300]}
+                    bal_body = {}
+                if bal_resp.status_code == 200:
+                    balances = _parse_balances_payload(bal_body)
+                else:
+                    # Fallback if app-info included balances
+                    balances = _parse_balances_payload(app_obj)
+                    bal_err = _extract_error_message(bal_body, bal_resp.text)
+                    logger.warning(
+                        "xRocket /api/v1/balances returned HTTP %s: %s",
+                        bal_resp.status_code,
+                        _sanitize_error(bal_err, api_key),
+                    )
+            except httpx.RequestError as exc:
+                logger.warning("xRocket /api/v1/balances network error: %s", exc)
+                balances = _parse_balances_payload(app_obj)
 
-                if resp.status_code == 200 and (
-                    not isinstance(body, dict) or body.get("success", True) is not False
-                ):
-                    app_name, balances = _extract_app_info(body)
-                    return {
-                        "ok": True,
-                        "app_name": app_name,
-                        "balances": balances,
-                        "raw": body,
-                    }
-
-                err_msg = ""
-                if isinstance(body, dict):
-                    err_msg = str(
-                        body.get("message")
-                        or body.get("error")
-                        or (body.get("errors") or "")
-                    ).strip()
-                last_error = _sanitize_error(
-                    f"HTTP {resp.status_code}: {err_msg or resp.text[:180]}",
-                    api_key,
-                )
-                if resp.status_code in (401, 403):
-                    break
+            return {
+                "ok": True,
+                "app_name": app_name,
+                "app_id": app_id,
+                "balances": balances,
+                "raw": {"app_info": app_body, "balances": bal_body},
+            }
     except Exception as exc:
-        last_error = _sanitize_error(str(exc), api_key)
-
-    return {"ok": False, "error": last_error}
+        return {"ok": False, "error": _sanitize_error(str(exc), api_key)}
 
 
 def verify_xrocket_webhook_signature(
@@ -229,7 +291,8 @@ def verify_xrocket_webhook_signature(
 ) -> bool:
     """
     Verify xRocket Pay webhook HMAC-SHA256 signature using constant-time comparison.
-    Checks both `Rocket-Pay-Signature` and `Signature` headers (case-insensitive) against:
+    Checks `X-Rocket-Pay-Signature`, `Rocket-Pay-Signature`, and `Signature` headers
+    (case-insensitive) against:
       1) custom_secret.encode() (if configured), AND
       2) hashlib.sha256(api_key.encode()).digest() (xRocket Pay standard signing key).
     """
@@ -238,7 +301,8 @@ def verify_xrocket_webhook_signature(
 
     lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
     provided = (
-        lowered.get("rocket-pay-signature")
+        lowered.get("x-rocket-pay-signature")
+        or lowered.get("rocket-pay-signature")
         or lowered.get("signature")
         or ""
     ).strip()
@@ -493,7 +557,7 @@ async def execute_xrocket_payout(
 
         cfg = await get_xrocket_settings(db)
         api_key = cfg["api_key"]
-        base_url = cfg["api_base_url"]
+        base_url = _normalize_base_url(cfg["api_base_url"])
         asset = cfg["asset"]
 
         if not api_key:
@@ -507,14 +571,14 @@ async def execute_xrocket_payout(
         gross = Decimal(wd["amount"])
         fee = Decimal(wd.get("fee_amount") or 0)
         net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
-        amount_float = round(float(net), 6)
+        amount_str = f"{float(net):.6f}".rstrip("0").rstrip(".") or "0"
 
         payload = {
             "clientPayoutId": client_payout_id,
             "target": str(wd["user_id"]),
             "targetType": "telegram_user_id",
             "asset": asset,
-            "amount": amount_float,
+            "amount": amount_str,
             "description": f"Task Mine Payout #{withdrawal_id}",
         }
 
@@ -541,9 +605,11 @@ async def execute_xrocket_payout(
         if resp.status_code in (200, 201) and (
             not isinstance(body, dict) or body.get("success", True) is not False
         ):
-            data = body.get("data", body) if isinstance(body, dict) else {}
-            if not isinstance(data, dict):
-                data = {}
+            data = (
+                body.get("data")
+                if isinstance(body, dict) and isinstance(body.get("data"), dict)
+                else (body if isinstance(body, dict) else {})
+            )
 
             raw_status = str(data.get("status") or "").strip().lower()
             ext_id = str(
@@ -585,7 +651,7 @@ async def execute_xrocket_payout(
 
             if raw_status in FAILED_STATUSES:
                 err_reason = _sanitize_error(
-                    str(data.get("error") or data.get("message") or f"Payout returned status '{raw_status}'"),
+                    _extract_error_message(data, f"Payout returned status '{raw_status}'"),
                     api_key,
                 )
                 await db.record_withdrawal_provider_error(
@@ -613,17 +679,8 @@ async def execute_xrocket_payout(
                 "provider_status": raw_status or "succeeded",
             }
 
-        # Non-2xx or success=false error path
-        err_detail = ""
-        if isinstance(body, dict):
-            err_detail = str(
-                body.get("message")
-                or body.get("error")
-                or body.get("errors")
-                or ""
-            ).strip()
-        if not err_detail:
-            err_detail = resp.text[:200]
+        # Non-2xx or RFC 9457 error path
+        err_detail = _extract_error_message(body, resp.text)
         err = _sanitize_error(f"xRocket HTTP {resp.status_code}: {err_detail}", api_key)
 
         await db.record_withdrawal_provider_error(

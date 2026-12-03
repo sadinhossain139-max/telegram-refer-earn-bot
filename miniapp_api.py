@@ -1843,11 +1843,17 @@ def create_miniapp_router(
         if not isinstance(body, dict):
             return JSONResponse(status_code=200, content={"ok": True, "ignored": "non_object"})
 
-        data = body.get("data") if isinstance(body.get("data"), dict) else body
+        data = body
+        if isinstance(body.get("data"), dict):
+            data = body["data"]
+        elif isinstance(body.get("payout"), dict):
+            data = body["payout"]
+
         client_payout_id = str(
             data.get("clientPayoutId")
             or data.get("client_payout_id")
             or body.get("clientPayoutId")
+            or body.get("client_payout_id")
             or ""
         ).strip() or None
         external_payout_id = str(
@@ -1855,6 +1861,7 @@ def create_miniapp_router(
             or data.get("payout_id")
             or data.get("id")
             or body.get("payoutId")
+            or body.get("payout_id")
             or ""
         ).strip() or None
         raw_status = str(
@@ -1862,6 +1869,10 @@ def create_miniapp_router(
             or body.get("status")
             or ""
         ).strip().lower()
+        if not raw_status:
+            event_name = str(body.get("event") or body.get("type") or "").strip().lower()
+            if "." in event_name:
+                raw_status = event_name.rsplit(".", 1)[-1]
 
         wd = await db.get_withdrawal_by_payout_ref(
             client_payout_id=client_payout_id,
