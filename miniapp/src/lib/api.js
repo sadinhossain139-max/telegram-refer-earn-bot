@@ -245,6 +245,36 @@ export const api = {
       body: JSON.stringify(prefs),
     });
   },
+
+  getTMShop() {
+    return request("/tm-shop", { method: "GET" });
+  },
+
+  buyStreakFreeze() {
+    return request("/tm-shop/buy-freeze", { method: "POST" });
+  },
+
+  buyRewardBooster() {
+    return request("/tm-shop/buy-booster", { method: "POST" });
+  },
+
+  openMysteryCrate() {
+    return request("/tm-shop/open-crate", { method: "POST" });
+  },
+
+  swapTMToUsdt(tmAmount) {
+    return request("/tm-shop/swap", {
+      method: "POST",
+      body: JSON.stringify({ tm_amount: Number(tmAmount) }),
+    });
+  },
+
+  redeemPromoCode(code) {
+    return request("/promo/redeem", {
+      method: "POST",
+      body: JSON.stringify({ code: String(code || "").trim().toUpperCase() }),
+    });
+  },
 };
 
 /**

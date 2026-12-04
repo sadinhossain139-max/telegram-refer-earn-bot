@@ -983,6 +983,14 @@ function TaskMineApp({ preferences, setPreferences }) {
                   setRewardsSubTab("quests");
                   handleSelectTab("rewards");
                 }}
+                onNavigateTMVault={() => {
+                  setRewardsSubTab("vault");
+                  handleSelectTab("rewards");
+                }}
+                onNavigatePromo={() => {
+                  setRewardsSubTab("quests");
+                  handleSelectTab("rewards");
+                }}
                 onOpenXConnect={() => setXModalOpen(true)}
                 onOpenTikTokConnect={() => setTtModalOpen(true)}
                 onAdsFallbackRefresh={refreshBalanceAndAds}
@@ -1059,6 +1067,56 @@ function TaskMineApp({ preferences, setPreferences }) {
                 onAdsFallbackRefresh={refreshBalanceAndAds}
                 animationsEnabled={animationsEnabled}
                 onRewardClaimed={handleRewardClaimed}
+                onVaultUpdated={(data) => {
+                  if (!data) return;
+                  const newTm =
+                    data.tm_balance !== undefined
+                      ? Number(data.tm_balance)
+                      : data.new_tm_balance !== undefined
+                      ? Number(data.new_tm_balance)
+                      : undefined;
+                  const newUsdt =
+                    data.usdt_balance !== undefined
+                      ? Number(data.usdt_balance)
+                      : data.new_usdt_balance !== undefined
+                      ? Number(data.new_usdt_balance)
+                      : undefined;
+                  if (newTm !== undefined && Number.isFinite(newTm)) {
+                    setTmBalance(newTm);
+                  }
+                  setUser((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          ...(newTm !== undefined && Number.isFinite(newTm) ? { tm_balance: newTm } : {}),
+                          ...(newUsdt !== undefined && Number.isFinite(newUsdt) ? { balance: newUsdt } : {}),
+                          ...(data.streak_freezes !== undefined
+                            ? { streak_freezes: Number(data.streak_freezes) }
+                            : {}),
+                          ...(data.boost_pct !== undefined ? { boost_pct: Number(data.boost_pct) } : {}),
+                          ...(data.boost_expires_at !== undefined
+                            ? { boost_expires_at: data.boost_expires_at }
+                            : {}),
+                          ...(data.boost_active !== undefined
+                            ? { boost_active: Boolean(data.boost_active) }
+                            : {}),
+                        }
+                      : prev
+                  );
+                  if (data.streak_freezes !== undefined || newTm !== undefined) {
+                    setStreak((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(newTm !== undefined && Number.isFinite(newTm) ? { tm_balance: newTm } : {}),
+                            ...(data.streak_freezes !== undefined
+                              ? { streak_freezes: Number(data.streak_freezes) }
+                              : {}),
+                          }
+                        : prev
+                    );
+                  }
+                }}
                 onGoToTasks={(platformFilter) => {
                   setTasksPlatformFilter(platformFilter || "all");
                   setTasksSubTab("available");

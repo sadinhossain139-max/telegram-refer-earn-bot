@@ -76,6 +76,8 @@ export function HomePage({
   onNavigateMonitoring,
   onNavigatePayout,
   onNavigateRewards,
+  onNavigateTMVault,
+  onNavigatePromo,
   onOpenXConnect,
   onOpenTikTokConnect,
   onAdsFallbackRefresh,
@@ -231,7 +233,14 @@ export function HomePage({
                   </span>
                 </div>
 
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0B1215]/70 border border-gold/35 text-xs backdrop-blur-md shadow-[0_0_16px_rgba(243,186,47,0.14)]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptic("light");
+                    onNavigateTMVault?.();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0B1215]/75 border border-gold/40 hover:border-gold/70 text-xs backdrop-blur-md shadow-[0_0_16px_rgba(243,186,47,0.18)] active:scale-95 transition-all"
+                >
                   <Icon3D
                     name="tm-token"
                     alt="TM Token"
@@ -244,7 +253,31 @@ export function HomePage({
                     ).toLocaleString(undefined, { maximumFractionDigits: 2 })}{" "}
                     TM
                   </span>
-                </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptic("light");
+                    onNavigatePromo?.();
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emeraldBrand/20 border border-mint/40 hover:border-mint/70 text-[11px] font-extrabold text-mint active:scale-95 transition-all"
+                >
+                  <span>🎁 Redeem Code</span>
+                </button>
+
+                {user?.boost_active && Number(user?.boost_pct || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptic("light");
+                      onNavigateTMVault?.();
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gold/20 border border-gold/55 text-[11px] font-extrabold text-gold shadow-[0_0_16px_rgba(243,186,47,0.3)] active:scale-95 transition-all"
+                  >
+                    <span>⚡ +{Number(user.boost_pct)}% Boost Active</span>
+                  </button>
+                )}
               </div>
             </div>
 

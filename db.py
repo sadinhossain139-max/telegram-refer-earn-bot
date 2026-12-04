@@ -118,6 +118,13 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "xrocket_max_auto_amount": "2.00",
     "xrocket_fee_pct": "0",
     "xrocket_require_organic": "true",
+    # Phase F-2: Client Order xRocket Deposit & Balance Checkout
+    "order_xrocket_deposit_enabled": "true",
+    "order_min_deposit_usdt": "2.00",
+    "order_max_deposit_usdt": "500.00",
+    "order_deposit_presets_csv": "5,10,25,50,100",
+    "order_deposit_bonus_pct": "0",
+    "order_invoice_expiry_minutes": "60",
 }
 
 
@@ -168,6 +175,8 @@ class Database:
         await self.run_phase_o1_migration()
         await self.run_phase_xr1_migration()
         await self.run_phase_bc1_migration()
+        await self.run_phase_f1_migration()
+        await self.run_phase_f2_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -770,6 +779,154 @@ class Database:
         except Exception as exc:
             logger.warning("Phase BC-1 auto-migration skipped/failed: %s", exc)
 
+    async def run_phase_f1_migration(self) -> None:
+        """Safely apply Phase F-1 TM Shop, Swap Pool, Streak Freeze, Booster, and Promo Codes schema."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_freezes INT DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS boost_pct INT DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS boost_expires_at TIMESTAMPTZ",
+            """
+            CREATE TABLE IF NOT EXISTS tm_daily_swap_pool (
+                pool_date    DATE PRIMARY KEY,
+                usdt_swapped NUMERIC(14, 4) DEFAULT 0,
+                tm_burned    NUMERIC(14, 2) DEFAULT 0,
+                swap_count   INT DEFAULT 0,
+                updated_at   TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS tm_shop_orders (
+                id            BIGSERIAL PRIMARY KEY,
+                user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                item_type     TEXT NOT NULL,
+                tm_spent      NUMERIC(14, 2) NOT NULL,
+                reward_type   TEXT,
+                reward_amount NUMERIC(14, 4) DEFAULT 0,
+                meta_json     JSONB DEFAULT '{}'::jsonb,
+                created_at    TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_tm_shop_user_date ON tm_shop_orders (user_id, created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS promo_codes (
+                id                BIGSERIAL PRIMARY KEY,
+                code              TEXT UNIQUE NOT NULL,
+                reward_type       TEXT NOT NULL,
+                reward_amount     NUMERIC(14, 4) NOT NULL,
+                max_claims        INT NOT NULL DEFAULT 100,
+                claimed_count     INT NOT NULL DEFAULT 0,
+                organic_only      BOOLEAN DEFAULT TRUE,
+                requirement_type  TEXT DEFAULT 'none',
+                requirement_count INT DEFAULT 1,
+                is_active         BOOLEAN DEFAULT TRUE,
+                expires_at        TIMESTAMPTZ,
+                created_by        BIGINT,
+                created_at        TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS promo_claims (
+                id            BIGSERIAL PRIMARY KEY,
+                promo_id      BIGINT NOT NULL REFERENCES promo_codes(id) ON DELETE CASCADE,
+                user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                device_id     TEXT,
+                reward_type   TEXT NOT NULL,
+                reward_amount NUMERIC(14, 4) NOT NULL,
+                claimed_at    TIMESTAMPTZ DEFAULT NOW(),
+                UNIQUE (promo_id, user_id)
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_promo_claims_device
+                ON promo_claims (promo_id, device_id)
+                WHERE device_id IS NOT NULL AND device_id <> ''
+            """,
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('tm_shop_enabled', 'true'),
+                ('tm_freeze_cost', '100'),
+                ('tm_freeze_max_hold', '3'),
+                ('tm_booster_cost', '250'),
+                ('tm_booster_pct', '10'),
+                ('tm_booster_hours', '24'),
+                ('tm_crate_enabled', 'true'),
+                ('tm_crate_cost', '50'),
+                ('tm_crate_daily_limit', '3'),
+                ('tm_swap_enabled', 'true'),
+                ('tm_swap_rate_tm_per_usdt', '10000'),
+                ('tm_swap_min_tm', '500'),
+                ('tm_swap_user_daily_cap_usdt', '0.50'),
+                ('tm_swap_global_daily_cap_usdt', '10.00'),
+                ('tm_swap_organic_only', 'true')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase F-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase F-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_f2_migration(self) -> None:
+        """Safely apply Phase F-2 Order Marketplace xRocket deposit invoices & wallet ledger."""
+        assert self.pool is not None
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS order_deposit_invoices (
+                id                  BIGSERIAL PRIMARY KEY,
+                client_invoice_id   TEXT UNIQUE NOT NULL,
+                external_invoice_id TEXT,
+                client_user_id      BIGINT NOT NULL REFERENCES order_clients(user_id) ON DELETE CASCADE,
+                amount_usdt         NUMERIC(14, 4) NOT NULL,
+                bonus_usdt          NUMERIC(14, 4) DEFAULT 0,
+                currency            TEXT DEFAULT 'USDT',
+                status              TEXT DEFAULT 'active',
+                payment_link        TEXT,
+                webhook_event_id    TEXT UNIQUE,
+                expires_at          TIMESTAMPTZ,
+                paid_at             TIMESTAMPTZ,
+                created_at          TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_order_dep_inv_client_created ON order_deposit_invoices (client_user_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_order_dep_inv_external ON order_deposit_invoices (external_invoice_id)",
+            """
+            CREATE TABLE IF NOT EXISTS order_balance_transactions (
+                id             BIGSERIAL PRIMARY KEY,
+                client_user_id BIGINT NOT NULL REFERENCES order_clients(user_id) ON DELETE CASCADE,
+                tx_type        TEXT NOT NULL,
+                amount_usdt    NUMERIC(14, 4) NOT NULL,
+                balance_after  NUMERIC(14, 4) NOT NULL,
+                reference_id   TEXT,
+                note           TEXT,
+                created_at     TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_order_bal_tx_user_date ON order_balance_transactions (client_user_id, created_at DESC)",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('order_xrocket_deposit_enabled', 'true'),
+                ('order_min_deposit_usdt', '2.00'),
+                ('order_max_deposit_usdt', '500.00'),
+                ('order_deposit_presets_csv', '5,10,25,50,100'),
+                ('order_deposit_bonus_pct', '0'),
+                ('order_invoice_expiry_minutes', '60')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase F-2 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase F-2 auto-migration skipped/failed: %s", exc)
+
     async def close(self) -> None:
         set_realtime_redis(None)
         if self.pool:
@@ -1223,6 +1380,28 @@ class Database:
                 stay_hours = int(task["stay_hours"] or 0)
                 initial_status = "completed_safe" if stay_hours <= 0 else "monitoring"
 
+                base_reward = Decimal(task["reward"])
+                boost_row = await conn.fetchrow(
+                    """
+                    SELECT COALESCE(boost_pct, 0) AS boost_pct,
+                           (boost_expires_at IS NOT NULL AND boost_expires_at > NOW()) AS boost_active
+                    FROM users
+                    WHERE user_id = $1
+                    """,
+                    user_id,
+                )
+                active_boost_pct = (
+                    int(boost_row["boost_pct"])
+                    if (boost_row and boost_row["boost_active"] and int(boost_row["boost_pct"] or 0) > 0)
+                    else 0
+                )
+                if active_boost_pct > 0:
+                    effective_reward = (
+                        base_reward * (Decimal("100") + Decimal(active_boost_pct)) / Decimal("100")
+                    ).quantize(Decimal("0.0001"))
+                else:
+                    effective_reward = base_reward
+
                 ut_row = await conn.fetchrow(
                     """
                     INSERT INTO user_tasks (user_id, task_id, reward_paid, status, joined_at, expires_at)
@@ -1239,7 +1418,7 @@ class Database:
                     """,
                     user_id,
                     task_id,
-                    task["reward"],
+                    effective_reward,
                     initial_status,
                     max(0, stay_hours),
                 )
@@ -1261,7 +1440,7 @@ class Database:
                     RETURNING balance
                     """,
                     user_id,
-                    task["reward"],
+                    effective_reward,
                 )
 
                 return {
@@ -1276,7 +1455,10 @@ class Database:
                     "min_followers": int(task["min_followers"]),
                     "min_account_age_days": int(task["min_account_age_days"]),
                     "status": ut_row["status"],
-                    "reward": Decimal(task["reward"]),
+                    "reward": effective_reward,
+                    "base_reward": base_reward,
+                    "boost_pct": active_boost_pct,
+                    "boost_note": f"⚡ +{active_boost_pct}% TM Boost" if active_boost_pct > 0 else "",
                     "stay_hours": stay_hours,
                     "max_users": int(task["max_users"]),
                     "current_users": int(new_current),
@@ -3994,25 +4176,83 @@ class Database:
         self, order_id: int, admin_id: int, reason: str
     ) -> Optional[dict[str, Any]]:
         assert self.pool is not None
-        row = await self.pool.fetchrow(
-            """
-            UPDATE client_orders
-            SET status = 'rejected',
-                admin_note = $3,
-                reviewed_by = $2,
-                reviewed_at = NOW(),
-                updated_at = NOW()
-            WHERE id = $1
-              AND status IN ('pending_review', 'awaiting_payment')
-            RETURNING *
-            """,
-            int(order_id),
-            int(admin_id),
-            reason,
-        )
-        if not row:
+        refunded_to_balance = False
+        refund_amount = Decimal("0")
+        new_deposit_balance: Optional[Decimal] = None
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                existing = await conn.fetchrow(
+                    """
+                    SELECT id, order_code, client_user_id, status, payment_method, final_price_usdt
+                    FROM client_orders
+                    WHERE id = $1
+                      AND status IN ('pending_review', 'awaiting_payment')
+                    FOR UPDATE
+                    """,
+                    int(order_id),
+                )
+                if not existing:
+                    return None
+
+                prev_status = str(existing["status"] or "").lower()
+                pay_method = str(existing["payment_method"] or "").lower()
+                order_code = str(existing["order_code"] or f"ORD-{1000 + int(order_id)}")
+
+                await conn.execute(
+                    """
+                    UPDATE client_orders
+                    SET status = 'rejected',
+                        admin_note = $3,
+                        reviewed_by = $2,
+                        reviewed_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    int(order_id),
+                    int(admin_id),
+                    reason,
+                )
+
+                if prev_status == "pending_review" and pay_method == "deposit_balance":
+                    refund_amount = Decimal(existing["final_price_usdt"] or 0)
+                    if refund_amount > 0:
+                        new_bal = await conn.fetchval(
+                            """
+                            UPDATE order_clients
+                            SET deposit_balance = COALESCE(deposit_balance, 0) + $2,
+                                updated_at = NOW()
+                            WHERE user_id = $1
+                            RETURNING deposit_balance
+                            """,
+                            int(existing["client_user_id"]),
+                            refund_amount,
+                        )
+                        if new_bal is not None:
+                            new_deposit_balance = Decimal(new_bal)
+                            refunded_to_balance = True
+                            await conn.execute(
+                                """
+                                INSERT INTO order_balance_transactions (
+                                    client_user_id, tx_type, amount_usdt, balance_after, reference_id, note
+                                )
+                                VALUES ($1, 'order_refund', $2, $3, $4, $5)
+                                """,
+                                int(existing["client_user_id"]),
+                                refund_amount,
+                                new_deposit_balance,
+                                order_code,
+                                f"Auto-refund for rejected order {order_code}: {(reason or '')[:160]}",
+                            )
+
+        order = await self.get_client_order(int(order_id))
+        if not order:
             return None
-        return await self.get_client_order(int(order_id))
+        order["refunded_to_balance"] = refunded_to_balance
+        order["refund_amount_usdt"] = float(refund_amount)
+        if new_deposit_balance is not None:
+            order["new_deposit_balance"] = float(new_deposit_balance)
+        return order
 
     async def mark_client_order_completed_by_task(
         self, task_id: int
@@ -4319,6 +4559,414 @@ class Database:
             """
         )
         return [self._normalize_broadcast_row(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Phase F-1: TM Shop Admin Stats & Promo Codes CRUD
+    # ------------------------------------------------------------------
+    async def get_tm_shop_admin_stats(self, pool_date: Any) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            SELECT
+                COALESCE((SELECT usdt_swapped FROM tm_daily_swap_pool WHERE pool_date = $1), 0) AS today_usdt_swapped,
+                COALESCE((SELECT tm_burned FROM tm_daily_swap_pool WHERE pool_date = $1), 0) AS today_tm_burned,
+                COALESCE((SELECT swap_count FROM tm_daily_swap_pool WHERE pool_date = $1), 0) AS today_swap_count,
+                (SELECT COUNT(*)::INT FROM users WHERE boost_expires_at IS NOT NULL AND boost_expires_at > NOW()) AS active_boosters,
+                (SELECT COUNT(*)::INT FROM tm_shop_orders WHERE item_type = 'streak_freeze') AS shields_sold,
+                (SELECT COUNT(*)::INT FROM tm_shop_orders WHERE item_type = 'mystery_crate') AS crates_opened,
+                (SELECT COALESCE(SUM(tm_spent), 0) FROM tm_shop_orders) AS total_tm_spent
+            """,
+            pool_date,
+        )
+        return dict(row) if row else {}
+
+    async def create_promo_code(
+        self,
+        *,
+        code: str,
+        reward_type: str,
+        reward_amount: Decimal,
+        max_claims: int = 100,
+        organic_only: bool = True,
+        requirement_type: str = "none",
+        requirement_count: int = 1,
+        expires_at: Optional[datetime] = None,
+        created_by: Optional[int] = None,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        clean_code = (code or "").strip().upper()
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO promo_codes (
+                code, reward_type, reward_amount, max_claims,
+                organic_only, requirement_type, requirement_count,
+                is_active, expires_at, created_by
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, $9)
+            RETURNING *
+            """,
+            clean_code,
+            reward_type.strip().lower(),
+            Decimal(reward_amount),
+            max(1, int(max_claims)),
+            bool(organic_only),
+            (requirement_type or "none").strip().lower(),
+            max(1, int(requirement_count or 1)),
+            expires_at,
+            created_by,
+        )
+        return dict(row)
+
+    async def list_promo_codes(self, limit: int = 20) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT * FROM promo_codes
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            max(1, int(limit)),
+        )
+        return [dict(r) for r in rows]
+
+    async def get_promo_code_by_id(self, promo_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM promo_codes WHERE id = $1",
+            int(promo_id),
+        )
+        return dict(row) if row else None
+
+    async def toggle_promo_code_active(self, promo_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            UPDATE promo_codes
+            SET is_active = NOT COALESCE(is_active, TRUE)
+            WHERE id = $1
+            RETURNING *
+            """,
+            int(promo_id),
+        )
+        return dict(row) if row else None
+
+    async def delete_promo_code(self, promo_id: int) -> bool:
+        assert self.pool is not None
+        res = await self.pool.execute(
+            "DELETE FROM promo_codes WHERE id = $1",
+            int(promo_id),
+        )
+        return res.endswith("1")
+
+    # =========================================================================
+    # Phase F-2: Client Order xRocket Deposit Invoices & Balance Checkout
+    # =========================================================================
+
+    async def get_order_deposit_invoice(
+        self, invoice_id: int, client_user_id: Optional[int] = None
+    ) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        if client_user_id is not None:
+            row = await self.pool.fetchrow(
+                """
+                SELECT * FROM order_deposit_invoices
+                WHERE id = $1 AND client_user_id = $2
+                """,
+                int(invoice_id),
+                int(client_user_id),
+            )
+        else:
+            row = await self.pool.fetchrow(
+                "SELECT * FROM order_deposit_invoices WHERE id = $1",
+                int(invoice_id),
+            )
+        return dict(row) if row else None
+
+    async def list_client_deposit_invoices(
+        self, client_user_id: int, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT * FROM order_deposit_invoices
+            WHERE client_user_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            int(client_user_id),
+            max(1, int(limit)),
+        )
+        return [dict(r) for r in rows]
+
+    async def list_client_balance_transactions(
+        self, client_user_id: int, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT * FROM order_balance_transactions
+            WHERE client_user_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            int(client_user_id),
+            max(1, int(limit)),
+        )
+        return [dict(r) for r in rows]
+
+    async def pay_client_order_with_balance_atomic(
+        self, order_id: int, client_user_id: int
+    ) -> dict[str, Any]:
+        """Atomically pay an awaiting_payment client order from order_clients.deposit_balance."""
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                order_row = await conn.fetchrow(
+                    """
+                    SELECT id, order_code, client_user_id, status, final_price_usdt
+                    FROM client_orders
+                    WHERE id = $1 AND client_user_id = $2
+                    FOR UPDATE
+                    """,
+                    int(order_id),
+                    int(client_user_id),
+                )
+                if not order_row:
+                    return {"ok": False, "error": "order_not_found", "message": "Order not found."}
+
+                status = str(order_row["status"] or "").lower()
+                if status != "awaiting_payment":
+                    return {
+                        "ok": False,
+                        "error": "invalid_status",
+                        "message": f"Order is already in '{status}' status.",
+                    }
+
+                price = Decimal(order_row["final_price_usdt"] or 0).quantize(Decimal("0.0001"))
+                if price <= 0:
+                    return {"ok": False, "error": "invalid_amount", "message": "Invalid order price."}
+
+                client_row = await conn.fetchrow(
+                    """
+                    SELECT user_id, COALESCE(deposit_balance, 0) AS deposit_balance
+                    FROM order_clients
+                    WHERE user_id = $1
+                    FOR UPDATE
+                    """,
+                    int(client_user_id),
+                )
+                if not client_row:
+                    return {"ok": False, "error": "client_not_found", "message": "Client account not found."}
+
+                current_bal = Decimal(client_row["deposit_balance"] or 0).quantize(Decimal("0.0001"))
+                if current_bal < price:
+                    shortfall = (price - current_bal).quantize(Decimal("0.01"))
+                    return {
+                        "ok": False,
+                        "error": "insufficient_balance",
+                        "message": f"Insufficient deposit balance. Need ${price:.2f}, available ${current_bal:.2f}.",
+                        "available_balance": float(current_bal),
+                        "required_amount": float(price),
+                        "shortfall_usdt": float(max(shortfall, Decimal("0.01"))),
+                    }
+
+                new_bal = (current_bal - price).quantize(Decimal("0.0001"))
+                order_code = str(order_row["order_code"] or f"ORD-{1000 + int(order_id)}")
+                pay_ref = f"BAL-{order_code}"
+
+                await conn.execute(
+                    """
+                    UPDATE order_clients
+                    SET deposit_balance = $2,
+                        updated_at = NOW()
+                    WHERE user_id = $1
+                    """,
+                    int(client_user_id),
+                    new_bal,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO order_balance_transactions
+                        (client_user_id, tx_type, amount_usdt, balance_after, reference_id, note)
+                    VALUES ($1, 'order_payment', $2, $3, $4, $5)
+                    """,
+                    int(client_user_id),
+                    -price,
+                    new_bal,
+                    pay_ref,
+                    f"Paid order {order_code} from deposit balance",
+                )
+                await conn.execute(
+                    """
+                    UPDATE client_orders
+                    SET payment_method = 'deposit_balance',
+                        payment_reference = $2,
+                        status = 'pending_review',
+                        paid_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    int(order_id),
+                    pay_ref,
+                )
+
+        updated_order = await self.get_client_order(int(order_id))
+        return {
+            "ok": True,
+            "order": updated_order,
+            "paid_amount_usdt": float(price),
+            "new_deposit_balance": float(new_bal),
+            "payment_reference": pay_ref,
+        }
+
+    async def get_order_deposits_admin_stats(self) -> dict[str, Any]:
+        assert self.pool is not None
+        inv_row = await self.pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE status = 'paid')::INT AS paid_count,
+                COUNT(*) FILTER (WHERE status = 'active')::INT AS active_count,
+                COALESCE(SUM(amount_usdt) FILTER (WHERE status = 'paid'), 0) AS total_xrocket_usdt,
+                COALESCE(SUM(bonus_usdt) FILTER (WHERE status = 'paid'), 0) AS total_bonus_usdt
+            FROM order_deposit_invoices
+            """
+        )
+        bal_row = await self.pool.fetchrow(
+            """
+            SELECT
+                COALESCE(SUM(deposit_balance), 0) AS active_client_balances,
+                COUNT(*) FILTER (WHERE deposit_balance > 0)::INT AS funded_clients
+            FROM order_clients
+            """
+        )
+        return {
+            "paid_count": int((inv_row["paid_count"] if inv_row else 0) or 0),
+            "active_count": int((inv_row["active_count"] if inv_row else 0) or 0),
+            "total_xrocket_usdt": Decimal((inv_row["total_xrocket_usdt"] if inv_row else 0) or 0),
+            "total_bonus_usdt": Decimal((inv_row["total_bonus_usdt"] if inv_row else 0) or 0),
+            "active_client_balances": Decimal((bal_row["active_client_balances"] if bal_row else 0) or 0),
+            "funded_clients": int((bal_row["funded_clients"] if bal_row else 0) or 0),
+        }
+
+    async def list_recent_order_deposits_admin(self, limit: int = 15) -> list[dict[str, Any]]:
+        assert self.pool is not None
+        rows = await self.pool.fetch(
+            """
+            SELECT inv.*,
+                   oc.username AS client_username,
+                   oc.first_name AS client_first_name
+            FROM order_deposit_invoices inv
+            LEFT JOIN order_clients oc ON oc.user_id = inv.client_user_id
+            ORDER BY inv.created_at DESC
+            LIMIT $1
+            """,
+            max(1, int(limit)),
+        )
+        return [dict(r) for r in rows]
+
+    async def admin_adjust_order_client_balance(
+        self,
+        client_user_id: int,
+        delta_usdt: Decimal,
+        note: str,
+        admin_id: int,
+    ) -> dict[str, Any]:
+        """Atomically credit or debit a client's deposit_balance from Admin Panel."""
+        assert self.pool is not None
+        delta = Decimal(delta_usdt).quantize(Decimal("0.0001"))
+        if delta == 0:
+            return {"ok": False, "error": "Amount cannot be 0."}
+
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT user_id, username, COALESCE(deposit_balance, 0) AS deposit_balance
+                    FROM order_clients
+                    WHERE user_id = $1
+                    FOR UPDATE
+                    """,
+                    int(client_user_id),
+                )
+                if not row:
+                    # Auto-create order_clients row if admin credits a Telegram user who hasn't opened portal yet
+                    if delta < 0:
+                        return {"ok": False, "error": "Client not found in order_clients."}
+                    await conn.execute(
+                        """
+                        INSERT INTO order_clients (user_id, deposit_balance, total_deposited)
+                        VALUES ($1, 0, 0)
+                        ON CONFLICT (user_id) DO NOTHING
+                        """,
+                        int(client_user_id),
+                    )
+                    row = await conn.fetchrow(
+                        """
+                        SELECT user_id, username, COALESCE(deposit_balance, 0) AS deposit_balance
+                        FROM order_clients
+                        WHERE user_id = $1
+                        FOR UPDATE
+                        """,
+                        int(client_user_id),
+                    )
+
+                current_bal = Decimal(row["deposit_balance"] or 0).quantize(Decimal("0.0001"))
+                new_bal = (current_bal + delta).quantize(Decimal("0.0001"))
+                if new_bal < 0:
+                    return {
+                        "ok": False,
+                        "error": f"Insufficient balance to debit. Current balance: ${current_bal:.4f}",
+                    }
+
+                tx_type = "admin_credit" if delta > 0 else "admin_debit"
+                if delta > 0:
+                    await conn.execute(
+                        """
+                        UPDATE order_clients
+                        SET deposit_balance = $2,
+                            total_deposited = COALESCE(total_deposited, 0) + $3,
+                            updated_at = NOW()
+                        WHERE user_id = $1
+                        """,
+                        int(client_user_id),
+                        new_bal,
+                        delta,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE order_clients
+                        SET deposit_balance = $2,
+                            updated_at = NOW()
+                        WHERE user_id = $1
+                        """,
+                        int(client_user_id),
+                        new_bal,
+                    )
+
+                await conn.execute(
+                    """
+                    INSERT INTO order_balance_transactions
+                        (client_user_id, tx_type, amount_usdt, balance_after, reference_id, note)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    """,
+                    int(client_user_id),
+                    tx_type,
+                    delta,
+                    new_bal,
+                    f"ADMIN-{int(admin_id)}",
+                    (note or f"Admin adjustment by {admin_id}").strip()[:240],
+                )
+
+        return {
+            "ok": True,
+            "client_user_id": int(client_user_id),
+            "username": row["username"] if row else None,
+            "delta_usdt": float(delta),
+            "new_balance": float(new_bal),
+            "tx_type": tx_type,
+        }
+
 
 
 

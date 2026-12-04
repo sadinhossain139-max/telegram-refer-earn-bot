@@ -103,7 +103,7 @@ export function DailyStreakCard({
             />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <h3 className="text-sm font-extrabold text-white tracking-tight">
                 Daily Streak
               </h3>
@@ -111,9 +111,22 @@ export function DailyStreakCard({
                 <Flame className="w-3 h-3 shrink-0" />
                 <span>{streakDays}d Streak</span>
               </span>
+              {Number(streak?.streak_freezes || 0) > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-mint/15 border border-mint/35 text-[10px] font-extrabold text-mint tabular-nums">
+                  <span>🛡️ {Number(streak.streak_freezes)} Shield</span>
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5 truncate">
-              Check in daily to mine <span className="font-bold text-mint">TM</span> tokens
+              {streak?.freeze_will_apply ? (
+                <span className="text-mint font-semibold">
+                  🛡️ Freeze Shield ready — check in now to save your streak!
+                </span>
+              ) : (
+                <>
+                  Check in daily to mine <span className="font-bold text-mint">TM</span> tokens
+                </>
+              )}
             </p>
           </div>
         </div>

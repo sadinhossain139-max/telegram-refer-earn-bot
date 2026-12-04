@@ -127,3 +127,26 @@ export async function submitOrderPayment(orderId, payload) {
 export async function getMyOrders() {
   return orderRequest("/my-orders", { method: "GET" });
 }
+
+export async function createDepositInvoice(amountUsdt) {
+  return orderRequest("/deposits/create", {
+    method: "POST",
+    body: { amount_usdt: Number(amountUsdt) },
+  });
+}
+
+export async function checkDepositInvoice(invoiceId) {
+  return orderRequest(`/deposits/${invoiceId}/check`, {
+    method: "POST",
+  });
+}
+
+export async function getDepositHistory() {
+  return orderRequest("/deposits/history", { method: "GET" });
+}
+
+export async function payOrderWithBalance(orderId) {
+  return orderRequest(`/${orderId}/pay-with-balance`, {
+    method: "POST",
+  });
+}

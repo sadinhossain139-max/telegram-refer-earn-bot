@@ -400,8 +400,26 @@ async def credit_task_commission(
         if comm <= 0:
             return None
 
+        active_boost_pct = 0
+        boost_note = ""
         async with db.pool.acquire() as conn:
             async with conn.transaction():
+                boost_row = await conn.fetchrow(
+                    """
+                    SELECT COALESCE(boost_pct, 0) AS boost_pct,
+                           (boost_expires_at IS NOT NULL AND boost_expires_at > NOW()) AS boost_active
+                    FROM users
+                    WHERE user_id = $1
+                    """,
+                    referrer_id,
+                )
+                if boost_row and boost_row["boost_active"] and int(boost_row["boost_pct"] or 0) > 0:
+                    active_boost_pct = int(boost_row["boost_pct"])
+                    comm = (
+                        comm * (Decimal("100") + Decimal(active_boost_pct)) / Decimal("100")
+                    ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                    boost_note = f"⚡ +{active_boost_pct}% TM Boost"
+
                 new_balance = await conn.fetchval(
                     """
                     UPDATE users
@@ -434,6 +452,15 @@ async def credit_task_commission(
                     comm,
                 )
 
+        if boost_note:
+            logger.info(
+                "Commission boosted for referrer=%s (task=%s): %s -> $%s",
+                referrer_id,
+                task_id,
+                boost_note,
+                comm,
+            )
+
         # Publish real-time updates + private Telegram DM (best-effort)
         try:
             await publish_user_event(
@@ -444,6 +471,8 @@ async def credit_task_commission(
                     "reason": "commission",
                     "amount": float(comm),
                     "percent": float(pct),
+                    "boost_pct": active_boost_pct,
+                    "boost_note": boost_note,
                 },
             )
             await publish_user_event(
@@ -453,6 +482,8 @@ async def credit_task_commission(
                     "reason": "commission",
                     "amount": float(comm),
                     "percent": float(pct),
+                    "boost_pct": active_boost_pct,
+                    "boost_note": boost_note,
                 },
             )
         except Exception as exc:
@@ -479,6 +510,8 @@ async def credit_task_commission(
             "referrer_id": referrer_id,
             "commission_usdt": comm,
             "commission_percent": pct,
+            "boost_pct": active_boost_pct,
+            "boost_note": boost_note,
             "new_balance": Decimal(new_balance),
         }
     except Exception as exc:

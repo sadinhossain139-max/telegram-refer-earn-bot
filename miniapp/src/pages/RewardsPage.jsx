@@ -27,6 +27,8 @@ import { formatShortDate } from "../lib/time";
 import { TikTokLogo } from "../components/BrandIcons";
 import { Icon3D } from "../components/Icon3D";
 import { DailyStreakCard } from "../components/DailyStreakCard";
+import { PromoCodeCard } from "../components/PromoCodeCard";
+import { TMShopTab } from "../components/TMShopTab";
 import { WatchEarnCard } from "../components/WatchEarnCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -34,6 +36,7 @@ const SUB_TABS = [
   { id: "quests", label: "Quests", icon: Target },
   { id: "tiers", label: "Ref Tiers", icon: Gift },
   { id: "rank", label: "Rank", icon: Trophy },
+  { id: "vault", label: "TM Vault", icon: Sparkles },
 ];
 
 const LB_CATEGORIES = [
@@ -119,6 +122,7 @@ export function RewardsPage({
   onAdsFallbackRefresh,
   animationsEnabled = true,
   onRewardClaimed,
+  onVaultUpdated,
   onGoToTasks,
   onToast,
 }) {
@@ -414,6 +418,13 @@ export function RewardsPage({
             streak={streak}
             onStreakClaimed={onStreakClaimed}
             onGoToTasks={() => onGoToTasks?.("all")}
+            onToast={onToast}
+            animationsEnabled={animationsEnabled}
+          />
+
+          {/* Promo & Voucher Code Dropper Card */}
+          <PromoCodeCard
+            onRedeemed={onVaultUpdated}
             onToast={onToast}
             animationsEnabled={animationsEnabled}
           />
@@ -1175,6 +1186,15 @@ export function RewardsPage({
             </div>
           )}
         </div>
+      )}
+
+      {/* ================= SUB-TAB D: TM VAULT & SHOP ================= */}
+      {subTab === "vault" && (
+        <TMShopTab
+          onVaultUpdated={onVaultUpdated}
+          onToast={onToast}
+          animationsEnabled={animationsEnabled}
+        />
       )}
     </div>
   );

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, BookOpen, Moon, Package, ReceiptText, RefreshCw, Sun } from "lucide-react";
+import { AlertTriangle, BookOpen, Moon, Package, Plus, ReceiptText, RefreshCw, Sun } from "lucide-react";
 import { Icon3D } from "../components/Icon3D";
 import { useTheme } from "../context/ThemeContext";
 import {
@@ -8,6 +8,7 @@ import {
   getOrderBootstrap,
 } from "../lib/orderApi";
 import { haptic, initTelegramWebApp } from "../lib/tg";
+import DepositWalletModal from "./DepositWalletModal";
 import MyOrdersView from "./MyOrdersView";
 import OrderConfigurator from "./OrderConfigurator";
 import OrderPaymentView from "./OrderPaymentView";
@@ -28,12 +29,33 @@ export default function OrderApp() {
   const [selectedPkg, setSelectedPkg] = useState(null);
   const [activePayment, setActivePayment] = useState(null); // { order, invoice }
   const [toast, setToast] = useState(null);
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [walletPrefillAmount, setWalletPrefillAmount] = useState("");
 
   const showToast = useCallback((message, tone = "success") => {
     setToast({ message, tone, id: Date.now() });
     setTimeout(() => {
       setToast((cur) => (cur && cur.message === message ? null : cur));
     }, 2600);
+  }, []);
+
+  const handleBalanceUpdated = useCallback((newBalance) => {
+    setBootstrap((prev) => {
+      if (!prev?.client) return prev;
+      return {
+        ...prev,
+        client: {
+          ...prev.client,
+          deposit_balance: Number(newBalance || 0),
+        },
+      };
+    });
+  }, []);
+
+  const handleOpenTopUp = useCallback((prefill = "") => {
+    haptic("light");
+    setWalletPrefillAmount(prefill ? String(prefill) : "");
+    setWalletModalOpen(true);
   }, []);
 
   const refreshOrders = useCallback(async () => {
@@ -133,19 +155,21 @@ export default function OrderApp() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {/* Compact Deposit Balance Pill (future-ready) */}
-            <div
-              className="inline-flex items-center gap-1.5 rounded-full tm-glass-card px-2.5 py-1 border-emerald-400/25"
-              title="Deposit Balance (Top-ups coming soon)"
+            {/* Interactive Deposit Balance Pill */}
+            <button
+              type="button"
+              onClick={() => handleOpenTopUp("")}
+              className="inline-flex items-center gap-1.5 rounded-full tm-glass-card px-2.5 py-1 border border-amber-400/40 bg-amber-400/10 hover:bg-amber-400/15 active:scale-95 transition-all"
+              title="Top up Deposit Balance via xRocket"
             >
               <Icon3D name="crypto-wallet" glow="none" className="w-4 h-4" />
               <span className="text-[12px] font-extrabold text-[var(--tm-text-primary)]">
                 ${depositBalance.toFixed(2)}
               </span>
-              <span className="rounded-full bg-amber-400/15 border border-amber-400/35 px-1.5 py-0.2 text-[9px] font-extrabold text-amber-400 uppercase">
-                Soon
+              <span className="w-4 h-4 rounded-full bg-amber-400/25 border border-amber-400/50 flex items-center justify-center text-amber-300">
+                <Plus className="w-2.5 h-2.5 stroke-[3]" />
               </span>
-            </div>
+            </button>
 
             {/* Theme Toggle */}
             <button
@@ -203,6 +227,10 @@ export default function OrderApp() {
             order={activePayment.order}
             invoice={activePayment.invoice}
             paymentInfo={bootstrap?.payment_info}
+            depositBalance={depositBalance}
+            depositConfig={bootstrap?.deposit_config}
+            onBalanceUpdated={handleBalanceUpdated}
+            onOpenTopUp={handleOpenTopUp}
             onBack={() => setActivePayment(null)}
             onPaymentSubmitted={() => refreshOrders()}
             onGoToMyOrders={() => {
@@ -244,6 +272,17 @@ export default function OrderApp() {
           />
         )}
       </main>
+
+      {/* Deposit Wallet Top-Up Modal */}
+      <DepositWalletModal
+        open={walletModalOpen}
+        onClose={() => setWalletModalOpen(false)}
+        depositBalance={depositBalance}
+        depositConfig={bootstrap?.deposit_config}
+        initialAmount={walletPrefillAmount}
+        onBalanceUpdated={handleBalanceUpdated}
+        onToast={showToast}
+      />
 
       {/* Bottom Floating Glass Dock (3 Tabs) */}
       {showDock && (

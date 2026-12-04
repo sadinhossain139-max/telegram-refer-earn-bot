@@ -174,6 +174,14 @@ class AdminStates(StatesGroup):
     broadcast_buttons = State()
     broadcast_schedule = State()
     broadcast_template_title = State()
+    # Phase F-1: TM Shop & Promo Codes Hub FSM states
+    tm_shop_edit_setting = State()
+    promo_code_input = State()
+    promo_amount_input = State()
+    promo_max_claims_input = State()
+    # Phase F-2: Client Deposits & Wallets FSM states
+    order_dep_edit_setting = State()
+    order_dep_adjust_balance = State()
 
 
 # ------------------------------------------------------------------
@@ -307,6 +315,10 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             [
                 btn("Daily Streak & TM", callback_data="admin:streak", style="success", emoji_key="sparkles"),
                 btn("Anti-Fraud & Device Lock", callback_data="admin:af", style="danger", emoji_key="shield"),
+            ],
+            [
+                btn("TM Shop & Swap", callback_data="admin:tmshop", style="success", emoji_key="coin"),
+                btn("Promo Codes", callback_data="admin:promos", style="primary", emoji_key="gift"),
             ],
             [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
@@ -5933,6 +5945,14 @@ async def _render_streak_hub(
                 ),
             ],
             [
+                btn(
+                    "TM Shop & Swap Hub",
+                    callback_data="admin:tmshop",
+                    style="success",
+                    emoji_key="coin",
+                ),
+            ],
+            [
                 btn("Refresh", callback_data="admin:streak", style="primary", emoji_key="refresh"),
                 btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
             ],
@@ -6848,6 +6868,14 @@ async def _build_orders_hub_view(db: Database) -> tuple[str, InlineKeyboardMarku
             ],
             [
                 btn(
+                    "Client Deposits & Wallets",
+                    callback_data="admin:orders:deposits",
+                    style="success",
+                    emoji_key="rocket",
+                ),
+            ],
+            [
+                btn(
                     f"Order Portal: {'ON' if portal_on else 'OFF'}",
                     callback_data="admin:orders:toggle_portal",
                     style="success" if portal_on else "danger",
@@ -7426,8 +7454,16 @@ async def msg_admin_order_reject_reason(
 
     await notify_client_order_rejected(order_bot, rejected, reason)
     text, kb = _build_order_confirm_view(rejected)
+    refund_note = ""
+    if rejected.get("refunded_to_balance"):
+        ref_amt = Decimal(rejected.get("refund_amount_usdt") or 0)
+        new_bal = Decimal(rejected.get("new_deposit_balance") or 0)
+        refund_note = (
+            f"\n{e('money_bag')} <b>Auto-Refunded:</b> <code>+${ref_amt:.2f} USDT</code> "
+            f"returned to client's Deposit Balance (New bal: <code>${new_bal:.2f}</code>)."
+        )
     await message.answer(
-        f"{e('error')} <b>Order rejected and client notified.</b>\n\n{text}",
+        f"{e('error')} <b>Order rejected and client notified.</b>{refund_note}\n\n{text}",
         reply_markup=kb,
         disable_web_page_preview=True,
     )
@@ -8296,6 +8332,1018 @@ async def cb_wd_xrocket_pay(
     )
     if callback.message:
         await _safe_edit(callback.message, text, kb)
+
+
+# ==================================================================
+# Phase F-1: TM Shop & Swap Hub + Promo Codes Dropper Hub
+# ==================================================================
+_TM_SHOP_EDIT_META: dict[str, tuple[str, str]] = {
+    "tm_swap_rate_tm_per_usdt": ("Swap Rate (TM per $1 USDT)", "int"),
+    "tm_swap_global_daily_cap_usdt": ("Global Daily Swap Cap ($ USDT)", "dec"),
+    "tm_swap_user_daily_cap_usdt": ("User Daily Swap Cap ($ USDT)", "dec"),
+    "tm_freeze_cost": ("Streak Freeze Shield Cost (TM)", "int"),
+    "tm_booster_cost": ("24h Reward Booster Cost (TM)", "int"),
+    "tm_booster_pct": ("Reward Booster Bonus (%)", "int"),
+    "tm_crate_cost": ("Lucky Mystery Crate Cost (TM)", "int"),
+}
+
+
+async def _build_tm_shop_admin_hub(
+    db: Database,
+    banner: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    from streak_service import get_local_today
+    from tm_shop_service import get_tm_shop_config
+
+    settings = await db.get_all_settings()
+    cfg = get_tm_shop_config(settings)
+    today = get_local_today(cfg["timezone"])
+    stats = await db.get_tm_shop_admin_stats(today)
+
+    today_usdt = Decimal(stats.get("today_usdt_swapped") or 0)
+    today_tm = Decimal(stats.get("today_tm_burned") or 0)
+    global_cap = cfg["swap_global_daily_cap_usdt"]
+    user_cap = cfg["swap_user_daily_cap_usdt"]
+    active_boosters = int(stats.get("active_boosters") or 0)
+    shields_sold = int(stats.get("shields_sold") or 0)
+    crates_opened = int(stats.get("crates_opened") or 0)
+    banner_block = f"{banner}\n\n" if banner else ""
+
+    text = (
+        f"{e('coin')} <b>TM Shop &amp; Exchange Vault Hub</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Today's Swap Pool:</b> <code>${today_usdt:.4f} / ${global_cap:.2f}</code>\n"
+        f"{e('fire')} <b>TM Burned Today:</b> <code>{today_tm:.0f} TM</code>\n"
+        f"{e('bolt')} <b>Active Boosters:</b> <b>{active_boosters}</b> | "
+        f"{e('shield')} <b>Shields Sold:</b> <b>{shields_sold}</b> | "
+        f"{e('gift')} <b>Crates Opened:</b> <b>{crates_opened}</b>\n\n"
+        f"<b>Swap Rate:</b> <code>{cfg['swap_rate_tm_per_usdt']:,} TM = $1.00</code> (Min: <code>{cfg['swap_min_tm']} TM</code>)\n"
+        f"<b>User Daily Cap:</b> <code>${user_cap:.2f}</code> | <b>Organic-Only Swap:</b> <b>{'ON' if cfg['swap_organic_only'] else 'OFF'}</b>\n"
+        f"<b>Costs:</b> Shield <code>{cfg['freeze_cost']} TM</code> | Booster (+{cfg['booster_pct']}%/{cfg['booster_hours']}h) <code>{cfg['booster_cost']} TM</code> | Crate <code>{cfg['crate_cost']} TM</code>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"TM Shop: {'ON' if cfg['enabled'] else 'OFF'}",
+                    callback_data="admin:tmshop:toggle:tm_shop_enabled",
+                    style="success" if cfg["enabled"] else "danger",
+                    emoji_key="status_on" if cfg["enabled"] else "status_off",
+                ),
+                btn(
+                    f"USDT Swap: {'ON' if cfg['swap_enabled'] else 'OFF'}",
+                    callback_data="admin:tmshop:toggle:tm_swap_enabled",
+                    style="success" if cfg["swap_enabled"] else "danger",
+                    emoji_key="status_on" if cfg["swap_enabled"] else "status_off",
+                ),
+            ],
+            [
+                btn(
+                    f"Mystery Crate: {'ON' if cfg['crate_enabled'] else 'OFF'}",
+                    callback_data="admin:tmshop:toggle:tm_crate_enabled",
+                    style="success" if cfg["crate_enabled"] else "danger",
+                    emoji_key="gift",
+                ),
+                btn(
+                    f"Swap Organic-Only: {'ON' if cfg['swap_organic_only'] else 'OFF'}",
+                    callback_data="admin:tmshop:toggle:tm_swap_organic_only",
+                    style="success" if cfg["swap_organic_only"] else "danger",
+                    emoji_key="shield",
+                ),
+            ],
+            [
+                btn("Edit Swap Rate (TM/$1)", callback_data="admin:tmshop:edit:tm_swap_rate_tm_per_usdt", style="primary", emoji_key="usdt"),
+                btn("Edit Global Daily Cap ($)", callback_data="admin:tmshop:edit:tm_swap_global_daily_cap_usdt", style="primary", emoji_key="money_bag"),
+            ],
+            [
+                btn("Edit User Daily Cap ($)", callback_data="admin:tmshop:edit:tm_swap_user_daily_cap_usdt", style="primary", emoji_key="withdraw"),
+                btn("Edit Shield / Booster / Crate", callback_data="admin:tmshop:costs", style="primary", emoji_key="settings"),
+            ],
+            [
+                btn("Promo Codes Hub", callback_data="admin:promos", style="success", emoji_key="gift"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:tmshop")
+async def cb_admin_tmshop_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_tm_shop_admin_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:tmshop:toggle:"))
+async def cb_admin_tmshop_toggle(callback: CallbackQuery, db: Database) -> None:
+    key = (callback.data or "").split(":")[-1].strip()
+    if key not in ("tm_shop_enabled", "tm_swap_enabled", "tm_crate_enabled", "tm_swap_organic_only"):
+        await callback.answer("Unknown toggle.", show_alert=True)
+        return
+    cur = (await db.get_setting(key, "true")).lower() == "true"
+    nxt = "false" if cur else "true"
+    await db.set_setting(key, nxt)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "tm_shop"})
+    if callback.message:
+        text, kb = await _build_tm_shop_admin_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Updated to {'ON' if nxt == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data == "admin:tmshop:costs")
+async def cb_admin_tmshop_costs(callback: CallbackQuery, db: Database) -> None:
+    from tm_shop_service import get_tm_shop_config
+
+    cfg = get_tm_shop_config(await db.get_all_settings())
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(f"Shield Cost ({cfg['freeze_cost']} TM)", callback_data="admin:tmshop:edit:tm_freeze_cost", style="primary", emoji_key="shield"),
+                btn(f"Crate Cost ({cfg['crate_cost']} TM)", callback_data="admin:tmshop:edit:tm_crate_cost", style="primary", emoji_key="gift"),
+            ],
+            [
+                btn(f"Booster Cost ({cfg['booster_cost']} TM)", callback_data="admin:tmshop:edit:tm_booster_cost", style="primary", emoji_key="bolt"),
+                btn(f"Booster Bonus (+{cfg['booster_pct']}%)", callback_data="admin:tmshop:edit:tm_booster_pct", style="primary", emoji_key="sparkles"),
+            ],
+            [btn("Back to TM Shop Hub", callback_data="admin:tmshop", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('settings')} <b>Edit Shield / Booster / Crate Costs</b>\n\n"
+            f"<blockquote>Select an item below to update its TM price or bonus %:</blockquote>",
+            kb,
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:tmshop:edit:"))
+async def cb_admin_tmshop_edit_start(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    key = (callback.data or "").split(":")[-1].strip()
+    if key not in _TM_SHOP_EDIT_META:
+        await callback.answer("Unknown setting.", show_alert=True)
+        return
+    label, _kind = _TM_SHOP_EDIT_META[key]
+    await state.set_state(AdminStates.tm_shop_edit_setting)
+    await state.update_data(tm_shop_edit_key=key)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('settings')} <b>Edit {escape(label)}</b>\n\n"
+            f"<blockquote>Send the new numeric value:</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="admin:tmshop", style="danger", emoji_key="back")]]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tm_shop_edit_setting)
+async def msg_admin_tmshop_edit_save(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    key = str(data.get("tm_shop_edit_key") or "")
+    if key not in _TM_SHOP_EDIT_META:
+        await state.clear()
+        await message.answer("Setting session expired.")
+        return
+    label, kind = _TM_SHOP_EDIT_META[key]
+    raw = (message.text or "").replace("$", "").replace("%", "").replace(",", "").strip()
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val <= 0:
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer(f"{e('warning')} Please send a valid positive number.")
+        return
+
+    formatted = str(int(val)) if kind == "int" else f"{val:.2f}"
+    await db.set_setting(key, formatted)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "tm_shop"})
+    await state.clear()
+    text, kb = await _build_tm_shop_admin_hub(
+        db, banner=f"{e('check')} Updated <b>{escape(label)}</b> to <code>{formatted}</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# ------------------------------------------------------------------
+# Promo & Voucher Codes Hub (`admin:promos`)
+# ------------------------------------------------------------------
+async def _build_promos_hub(db: Database, banner: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    promos = await db.list_promo_codes(limit=15)
+    rows = [
+        [btn("Create New Promo Code ➕", callback_data="admin:promo:new", style="success", emoji_key="gift")]
+    ]
+    if not promos:
+        body = "No promo codes created yet. Tap <b>Create New Promo Code</b> to drop your first voucher!"
+    else:
+        lines = []
+        for p in promos:
+            pid = int(p["id"])
+            code = str(p["code"])
+            rtype = str(p["reward_type"]).lower()
+            ramt = Decimal(p["reward_amount"])
+            r_lbl = f"+${ramt:.4f} USDT" if rtype == "usdt" else f"+{int(ramt)} TM"
+            claimed = int(p["claimed_count"] or 0)
+            max_c = int(p["max_claims"] or 0)
+            active = bool(p["is_active"])
+            exp = p.get("expires_at")
+            exp_txt = (
+                exp.astimezone(timezone.utc).strftime("%m-%d %H:%M UTC")
+                if isinstance(exp, datetime)
+                else "No Expiry"
+            )
+            st_icon = e("status_on") if active else e("status_off")
+            lines.append(
+                f"{st_icon} <code>{escape(code)}</code> — <b>{r_lbl}</b> | <code>{claimed}/{max_c}</code> | <i>{exp_txt}</i>"
+            )
+            rows.append(
+                [
+                    btn(
+                        f"{code} ({claimed}/{max_c})",
+                        callback_data=f"admin:promo:view:{pid}",
+                        style="primary" if active else "danger",
+                        emoji_key="status_on" if active else "status_off",
+                    )
+                ]
+            )
+        body = "\n".join(lines)
+
+    rows.append(
+        [
+            btn("TM Shop Hub", callback_data="admin:tmshop", style="primary", emoji_key="coin"),
+            btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+        ]
+    )
+    banner_block = f"{banner}\n\n" if banner else ""
+    text = (
+        f"{e('gift')} <b>Promo &amp; Voucher Codes Hub</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>{body}</blockquote>"
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:promos")
+async def cb_admin_promos_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_promos_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:view:"))
+async def cb_admin_promo_view(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid promo.", show_alert=True)
+        return
+    p = await db.get_promo_code_by_id(int(raw_id))
+    if not p:
+        await callback.answer("Promo code not found.", show_alert=True)
+        return
+    pid = int(p["id"])
+    code = str(p["code"])
+    rtype = str(p["reward_type"]).lower()
+    ramt = Decimal(p["reward_amount"])
+    r_lbl = f"+${ramt:.4f} USDT" if rtype == "usdt" else f"+{int(ramt)} TM"
+    active = bool(p["is_active"])
+    exp = p.get("expires_at")
+    exp_txt = (
+        exp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if isinstance(exp, datetime)
+        else "No Expiry"
+    )
+    req_lbl = {
+        "none": "None",
+        "min_tasks_today": f"{p.get('requirement_count', 1)} Task Today",
+        "min_ads_today": f"{p.get('requirement_count', 1)} Ad Today",
+    }.get(str(p.get("requirement_type") or "none"), "None")
+
+    text = (
+        f"{e('gift')} <b>Promo Code: <code>{escape(code)}</code></b>\n\n"
+        f"<blockquote>"
+        f"<b>Status:</b> {'Active' if active else 'Paused'}\n"
+        f"<b>Reward:</b> <b>{r_lbl}</b>\n"
+        f"<b>Claims:</b> <code>{int(p['claimed_count'] or 0)} / {int(p['max_claims'] or 0)}</code>\n"
+        f"<b>Organic Only:</b> <b>{'ON' if p.get('organic_only') else 'OFF'}</b>\n"
+        f"<b>Requirement:</b> <b>{req_lbl}</b>\n"
+        f"<b>Expires:</b> <code>{exp_txt}</code>"
+        f"</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Copy Code", copy_text=code, style="primary", emoji_key="copy")],
+            [
+                btn(
+                    "Pause" if active else "Resume",
+                    callback_data=f"admin:promo:toggle:{pid}",
+                    style="primary",
+                    emoji_key="pause" if active else "play",
+                ),
+                btn("Delete / Expire", callback_data=f"admin:promo:del:{pid}", style="danger", emoji_key="stop"),
+            ],
+            [btn("Back to Promo Codes", callback_data="admin:promos", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:toggle:"))
+async def cb_admin_promo_toggle(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if raw_id.isdigit():
+        await db.toggle_promo_code_active(int(raw_id))
+    await callback.answer("Promo status toggled.")
+    await cb_admin_promo_view(callback, db)
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:del:"))
+async def cb_admin_promo_delete(callback: CallbackQuery, db: Database) -> None:
+    raw_id = (callback.data or "").split(":")[-1]
+    if raw_id.isdigit():
+        await db.delete_promo_code(int(raw_id))
+    await callback.answer("Promo code deleted.")
+    if callback.message:
+        text, kb = await _build_promos_hub(db, banner=f"{e('check')} Promo code deleted.")
+        await _safe_edit(callback.message, text, kb)
+
+
+# --- Create Promo Code FSM Wizard ---
+@admin_router.callback_query(F.data == "admin:promo:new")
+async def cb_admin_promo_new_start(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.promo_code_input)
+    await state.update_data(
+        promo_draft={
+            "reward_type": "tm",
+            "max_claims": 100,
+            "organic_only": True,
+            "requirement_type": "none",
+            "requirement_count": 1,
+            "expiry_hours": 24,
+        }
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Auto-Generate Random Code", callback_data="admin:promo:autogen", style="success", emoji_key="sparkles")],
+            [btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('gift')} <b>Create Promo Code (Step 1/5)</b>\n\n"
+            f"<blockquote>Send the promo code string (e.g. <code>WEEKEND50</code>) or tap <b>Auto-Generate Random Code</b>:</blockquote>",
+            kb,
+        )
+    await callback.answer()
+
+
+async def _show_promo_step2_reward_type(target_msg: Message, code: str, edit: bool = True) -> None:
+    text = (
+        f"{e('gift')} <b>Create Promo Code (Step 2/5)</b>\n\n"
+        f"<blockquote><b>Code:</b> <code>{escape(code)}</code>\n"
+        f"Choose the reward type for this voucher:</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("TM Token", callback_data="admin:promo:rtype:tm", style="success", emoji_key="coin"),
+                btn("USDT Cash", callback_data="admin:promo:rtype:usdt", style="primary", emoji_key="usdt"),
+            ],
+            [btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, kb)
+    else:
+        await target_msg.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data == "admin:promo:autogen")
+async def cb_admin_promo_autogen(callback: CallbackQuery, state: FSMContext) -> None:
+    from promo_service import generate_random_promo_code
+
+    code = generate_random_promo_code()
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["code"] = code
+    await state.update_data(promo_draft=draft)
+    await state.set_state(None)
+    if callback.message:
+        await _show_promo_step2_reward_type(callback.message, code, edit=True)
+    await callback.answer(f"Generated: {code}")
+
+
+@admin_router.message(AdminStates.promo_code_input)
+async def msg_admin_promo_code(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip().upper().replace(" ", "")
+    if not raw or len(raw) < 3 or len(raw) > 32:
+        await message.answer(f"{e('warning')} Code must be 3–32 characters (letters/numbers).")
+        return
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["code"] = raw
+    await state.update_data(promo_draft=draft)
+    await state.set_state(None)
+    await _show_promo_step2_reward_type(message, raw, edit=False)
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:rtype:"))
+async def cb_admin_promo_rtype(callback: CallbackQuery, state: FSMContext) -> None:
+    rtype = (callback.data or "").split(":")[-1].strip().lower()
+    if rtype not in ("tm", "usdt"):
+        rtype = "tm"
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["reward_type"] = rtype
+    await state.update_data(promo_draft=draft)
+    await state.set_state(AdminStates.promo_amount_input)
+    example = "50" if rtype == "tm" else "0.01"
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('usdt' if rtype == 'usdt' else 'coin')} <b>Create Promo Code (Step 2/5 — Amount)</b>\n\n"
+            f"<blockquote><b>Code:</b> <code>{escape(str(draft.get('code', '')))}</code>\n"
+            f"Send the <b>{'USDT' if rtype == 'usdt' else 'TM'}</b> reward amount per user (e.g. <code>{example}</code>):</blockquote>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[[btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back")]]
+            ),
+        )
+    await callback.answer()
+
+
+async def _show_promo_step3_max_claims(target_msg: Message, draft: dict[str, Any], edit: bool = False) -> None:
+    text = (
+        f"{e('users')} <b>Create Promo Code (Step 3/5 — Max Global Claims)</b>\n\n"
+        f"<blockquote><b>Code:</b> <code>{escape(str(draft.get('code', '')))}</code>\n"
+        f"Pick max total claims across all users:</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("50", callback_data="admin:promo:max:50", style="primary"),
+                btn("100", callback_data="admin:promo:max:100", style="primary"),
+                btn("250", callback_data="admin:promo:max:250", style="primary"),
+                btn("500", callback_data="admin:promo:max:500", style="primary"),
+            ],
+            [btn("Custom Number", callback_data="admin:promo:max:custom", style="success", emoji_key="settings")],
+            [btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back")],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, kb)
+    else:
+        await target_msg.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.message(AdminStates.promo_amount_input)
+async def msg_admin_promo_amount(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").replace("$", "").strip()
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val <= 0:
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer(f"{e('warning')} Please send a valid positive reward amount.")
+        return
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["reward_amount"] = str(val)
+    await state.update_data(promo_draft=draft)
+    await state.set_state(None)
+    await _show_promo_step3_max_claims(message, draft, edit=False)
+
+
+async def _show_promo_step4_rules(target_msg: Message, draft: dict[str, Any], edit: bool = True) -> None:
+    org = bool(draft.get("organic_only", True))
+    req = str(draft.get("requirement_type") or "none")
+    req_lbl = {"none": "None", "min_tasks_today": "1 Task Today", "min_ads_today": "1 Ad Today"}.get(req, "None")
+    text = (
+        f"{e('shield')} <b>Create Promo Code (Step 4/5 — Audience &amp; Requirement)</b>\n\n"
+        f"<blockquote>"
+        f"<b>Code:</b> <code>{escape(str(draft.get('code', '')))}</code> | <b>Max Claims:</b> <code>{draft.get('max_claims', 100)}</code>\n"
+        f"<b>Organic Only:</b> <b>{'ON' if org else 'OFF'}</b>\n"
+        f"<b>Daily Requirement:</b> <b>{req_lbl}</b>"
+        f"</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Organic Only: {'ON' if org else 'OFF'}",
+                    callback_data="admin:promo:rule:toggle_org",
+                    style="success" if org else "danger",
+                    emoji_key="shield",
+                ),
+            ],
+            [
+                btn("Req: None", callback_data="admin:promo:rule:req:none", style="success" if req == "none" else "primary"),
+                btn("1 Task Today", callback_data="admin:promo:rule:req:min_tasks_today", style="success" if req == "min_tasks_today" else "primary"),
+                btn("1 Ad Today", callback_data="admin:promo:rule:req:min_ads_today", style="success" if req == "min_ads_today" else "primary"),
+            ],
+            [
+                btn("Next: Expiry ->", callback_data="admin:promo:step5", style="success", emoji_key="next"),
+                btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    if edit:
+        await _safe_edit(target_msg, text, kb)
+    else:
+        await target_msg.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:max:"))
+async def cb_admin_promo_max(callback: CallbackQuery, state: FSMContext) -> None:
+    val = (callback.data or "").split(":")[-1].strip()
+    if val == "custom":
+        await state.set_state(AdminStates.promo_max_claims_input)
+        if callback.message:
+            await _safe_edit(
+                callback.message,
+                f"{e('users')} <b>Enter Max Global Claims</b>\n\n<blockquote>Send a positive integer (e.g. <code>200</code>):</blockquote>",
+                InlineKeyboardMarkup(
+                    inline_keyboard=[[btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back")]]
+                ),
+            )
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["max_claims"] = int(val) if val.isdigit() else 100
+    await state.update_data(promo_draft=draft)
+    if callback.message:
+        await _show_promo_step4_rules(callback.message, draft, edit=True)
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.promo_max_claims_input)
+async def msg_admin_promo_max_custom(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) <= 0:
+        await message.answer(f"{e('warning')} Please send a positive whole number.")
+        return
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["max_claims"] = int(raw)
+    await state.update_data(promo_draft=draft)
+    await state.set_state(None)
+    await _show_promo_step4_rules(message, draft, edit=False)
+
+
+@admin_router.callback_query(F.data == "admin:promo:rule:toggle_org")
+async def cb_admin_promo_rule_org(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["organic_only"] = not bool(draft.get("organic_only", True))
+    await state.update_data(promo_draft=draft)
+    if callback.message:
+        await _show_promo_step4_rules(callback.message, draft, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:rule:req:"))
+async def cb_admin_promo_rule_req(callback: CallbackQuery, state: FSMContext) -> None:
+    req = (callback.data or "").split(":")[-1].strip()
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    draft["requirement_type"] = req if req in ("none", "min_tasks_today", "min_ads_today") else "none"
+    draft["requirement_count"] = 1
+    await state.update_data(promo_draft=draft)
+    if callback.message:
+        await _show_promo_step4_rules(callback.message, draft, edit=True)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:promo:step5")
+async def cb_admin_promo_step5_expiry(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    if not draft.get("code"):
+        await callback.answer("Session expired.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("24 Hours", callback_data="admin:promo:exp:24", style="primary", emoji_key="schedule"),
+                btn("72 Hours", callback_data="admin:promo:exp:72", style="primary", emoji_key="schedule"),
+            ],
+            [
+                btn("7 Days", callback_data="admin:promo:exp:168", style="primary", emoji_key="schedule"),
+                btn("No Expiry", callback_data="admin:promo:exp:0", style="success", emoji_key="check"),
+            ],
+            [btn("Cancel", callback_data="admin:promos", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('schedule')} <b>Create Promo Code (Step 5/5 — Expiry)</b>\n\n"
+            f"<blockquote>Select when <code>{escape(str(draft.get('code', '')))}</code> should expire:</blockquote>",
+            kb,
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:promo:exp:"))
+async def cb_admin_promo_finish(
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
+) -> None:
+    from datetime import timedelta
+
+    raw_h = (callback.data or "").split(":")[-1].strip()
+    hours = int(raw_h) if raw_h.isdigit() else 0
+    data = await state.get_data()
+    draft = dict(data.get("promo_draft") or {})
+    if not draft.get("code") or not draft.get("reward_amount"):
+        await callback.answer("Promo draft expired.", show_alert=True)
+        return
+
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=hours)) if hours > 0 else None
+    try:
+        promo = await db.create_promo_code(
+            code=str(draft["code"]),
+            reward_type=str(draft.get("reward_type") or "tm"),
+            reward_amount=Decimal(str(draft["reward_amount"])),
+            max_claims=int(draft.get("max_claims") or 100),
+            organic_only=bool(draft.get("organic_only", True)),
+            requirement_type=str(draft.get("requirement_type") or "none"),
+            requirement_count=int(draft.get("requirement_count") or 1),
+            expires_at=expires_at,
+            created_by=callback.from_user.id if callback.from_user else None,
+        )
+    except Exception as exc:
+        await callback.answer(f"Failed: {str(exc)[:140]}", show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer("Promo code created!")
+
+    code = str(promo["code"])
+    rtype = str(promo["reward_type"]).lower()
+    ramt = Decimal(promo["reward_amount"])
+    r_lbl = f"+${ramt:.4f} USDT" if rtype == "usdt" else f"+{int(ramt)} TM"
+    try:
+        me = await bot.get_me()
+        deep_link = f"https://t.me/{me.username}?start=promo_{code}" if me.username else ""
+    except Exception:
+        deep_link = ""
+
+    snippet = (
+        f"🎁 NEW PROMO CODE DROP!\n"
+        f"Code: {code}\n"
+        f"Reward: {r_lbl} (First {promo['max_claims']} users!)\n"
+        + (f"Claim instantly: {deep_link}" if deep_link else "Redeem inside Task Mine Mini App -> Rewards!")
+    )
+    text = (
+        f"{e('check')} <b>Promo Code Created!</b>\n\n"
+        f"<blockquote>"
+        f"<b>Code:</b> <code>{escape(code)}</code>\n"
+        f"<b>Reward:</b> <b>{r_lbl}</b> | <b>Max Claims:</b> <code>{promo['max_claims']}</code>\n"
+        f"<b>Organic Only:</b> <b>{'ON' if promo['organic_only'] else 'OFF'}</b>"
+        f"</blockquote>\n\n"
+        f"<b>Channel Announcement Snippet:</b>\n"
+        f"<code>{escape(snippet)}</code>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Copy Announcement", copy_text=snippet, style="success", emoji_key="copy")],
+            [
+                btn("Promo Codes Hub", callback_data="admin:promos", style="primary", emoji_key="gift"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, text, kb)
+
+
+# =============================================================================
+# Phase F-2: Client Deposits & Wallets Admin Hub
+# =============================================================================
+async def _build_order_deposits_hub_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    stats = await db.get_order_deposits_admin_stats()
+
+    enabled = str(settings.get("order_xrocket_deposit_enabled", "true")).strip().lower() == "true"
+    min_dep = settings.get("order_min_deposit_usdt", "2.00")
+    max_dep = settings.get("order_max_deposit_usdt", "500.00")
+    bonus_pct = settings.get("order_deposit_bonus_pct", "0")
+    presets_csv = settings.get("order_deposit_presets_csv", "5,10,25,50,100")
+
+    text = (
+        f"{e('rocket')} <b>Client Deposits &amp; Wallets Hub</b>\n\n"
+        f"<blockquote>"
+        f"{e('usdt')} <b>Total Deposited (xRocket):</b> <code>${stats['total_xrocket_usdt']:.2f} USDT</code> "
+        f"(<code>{stats['paid_count']}</code> paid)\n"
+        f"{e('money_bag')} <b>Active Client Balances:</b> <code>${stats['active_client_balances']:.2f} USDT</code> "
+        f"(<code>{stats['funded_clients']}</code> clients)\n"
+        f"{e('spark')} <b>Bonuses Credited:</b> <code>${stats['total_bonus_usdt']:.2f} USDT</code>\n"
+        f"⏳ <b>Active Unpaid Invoices:</b> <code>{stats['active_count']}</code>\n"
+        f"────────────────────\n"
+        f"⚡ <b>xRocket Deposits:</b> <b>{'ON' if enabled else 'OFF'}</b>\n"
+        f"📏 <b>Min / Max Deposit:</b> <code>${escape(str(min_dep))} – ${escape(str(max_dep))} USDT</code>\n"
+        f"🎁 <b>Deposit Bonus:</b> <code>{escape(str(bonus_pct))}%</code>\n"
+        f"🔢 <b>Presets:</b> <code>{escape(str(presets_csv))}</code>"
+        f"</blockquote>\n\n"
+        f"Manage instant xRocket client top-ups, bonus promotions, and manual client balance adjustments:"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"xRocket Deposits: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:orders:dep:toggle",
+                    style="success" if enabled else "danger",
+                    emoji_key="rocket",
+                ),
+            ],
+            [
+                btn(
+                    "Edit Min/Max Deposit",
+                    callback_data="admin:orders:dep:edit:minmax",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+                btn(
+                    "Set Deposit Bonus %",
+                    callback_data="admin:orders:dep:edit:bonus",
+                    style="primary",
+                    emoji_key="gift",
+                ),
+            ],
+            [
+                btn(
+                    "Recent Deposits",
+                    callback_data="admin:orders:dep:recent",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+                btn(
+                    "Adjust Client Balance (+/-)",
+                    callback_data="admin:orders:dep:adjust",
+                    style="success",
+                    emoji_key="wallet",
+                ),
+            ],
+            [
+                btn(
+                    "Back to Orders Hub",
+                    callback_data="admin:orders",
+                    style="danger",
+                    emoji_key="back",
+                ),
+            ],
+        ]
+    )
+    return text, kb
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:orders:deposits")
+async def cb_admin_order_deposits_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_order_deposits_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:orders:dep:toggle")
+async def cb_admin_order_dep_toggle(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("order_xrocket_deposit_enabled", "true")).strip().lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting("order_xrocket_deposit_enabled", new_val)
+    if callback.message:
+        text, kb = await _build_order_deposits_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Client xRocket Deposits: {'ON' if new_val == 'true' else 'OFF'}")
+
+
+@admin_router.callback_query(F.data.startswith("admin:orders:dep:edit:"))
+async def cb_admin_order_dep_edit(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    field = callback.data.split(":")[-1]
+    await state.set_state(AdminStates.order_dep_edit_setting)
+    await state.update_data(dep_edit_field=field)
+
+    if field == "minmax":
+        prompt = (
+            f"{e('edit')} <b>Edit Min / Max Client Deposit (USDT)</b>\n\n"
+            f"Send two numbers separated by space: <code>MIN MAX</code>\n"
+            f"Example: <code>2 500</code>"
+        )
+    else:
+        prompt = (
+            f"{e('gift')} <b>Set Client Deposit Bonus (%)</b>\n\n"
+            f"Send a percentage between <code>0</code> and <code>50</code>.\n"
+            f"Example: <code>5</code> for +5% bonus on every xRocket top-up, or <code>0</code> to disable."
+        )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Cancel", callback_data="admin:orders:deposits", style="danger", emoji_key="back")]
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, prompt, kb)
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_dep_edit_setting)
+async def msg_admin_order_dep_edit_setting(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    field = str(data.get("dep_edit_field") or "")
+    raw = (message.text or "").strip()
+
+    if field == "minmax":
+        parts = raw.replace(",", " ").split()
+        if len(parts) != 2:
+            await message.answer("⚠️ Please send two numbers: <code>MIN MAX</code> (e.g. <code>2 500</code>).")
+            return
+        try:
+            mn = Decimal(parts[0])
+            mx = Decimal(parts[1])
+            if mn <= 0 or mx < mn:
+                raise ValueError
+        except Exception:
+            await message.answer("⚠️ Invalid range. Make sure <code>0 &lt; MIN &lt;= MAX</code>.")
+            return
+        await db.set_setting("order_min_deposit_usdt", f"{mn:.2f}")
+        await db.set_setting("order_max_deposit_usdt", f"{mx:.2f}")
+    elif field == "bonus":
+        try:
+            pct = Decimal(raw.rstrip("%").strip())
+            if pct < 0 or pct > 50:
+                raise ValueError
+        except Exception:
+            await message.answer("⚠️ Please send a valid bonus percentage between <code>0</code> and <code>50</code>.")
+            return
+        await db.set_setting("order_deposit_bonus_pct", f"{pct:g}")
+    else:
+        await state.clear()
+        return
+
+    await state.clear()
+    text, kb = await _build_order_deposits_hub_view(db)
+    await message.answer(
+        f"{e('check')} <b>Deposit settings updated!</b>\n\n{text}",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+@admin_router.callback_query(F.data == "admin:orders:dep:recent")
+async def cb_admin_order_dep_recent(callback: CallbackQuery, db: Database) -> None:
+    if not callback.message:
+        return
+    invs = await db.list_recent_order_deposits_admin(limit=15)
+    lines = [f"{e('chart')} <b>Recent Client xRocket Deposits (Last 15)</b>\n"]
+    if not invs:
+        lines.append("<blockquote>No deposit invoices created yet.</blockquote>")
+    else:
+        items = []
+        for inv in invs:
+            st = str(inv.get("status") or "active").lower()
+            icon = "✅" if st == "paid" else ("⏳" if st == "active" else "⌛")
+            uname = (inv.get("client_username") or "").strip().lstrip("@")
+            who = f"@{escape(uname)}" if uname else f"<code>{inv['client_user_id']}</code>"
+            amt = Decimal(inv.get("amount_usdt") or 0)
+            bonus = Decimal(inv.get("bonus_usdt") or 0)
+            bonus_str = f" (+${bonus:.2f})" if bonus > 0 and st == "paid" else ""
+            items.append(
+                f"{icon} <b>${amt:.2f}</b>{bonus_str} • {who} • <code>{escape(st.upper())}</code>"
+            )
+        lines.append("<blockquote>" + "\n".join(items) + "</blockquote>")
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Refresh", callback_data="admin:orders:dep:recent", style="primary", emoji_key="refresh"),
+                btn("Back", callback_data="admin:orders:deposits", style="danger", emoji_key="back"),
+            ]
+        ]
+    )
+    await _safe_edit(callback.message, "\n".join(lines), kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin:orders:dep:adjust")
+async def cb_admin_order_dep_adjust(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.set_state(AdminStates.order_dep_adjust_balance)
+    prompt = (
+        f"{e('wallet')} <b>Adjust Client Deposit Balance (+/-)</b>\n\n"
+        f"Send in one line:\n"
+        f"<code>USER_ID AMOUNT [OPTIONAL NOTE]</code>\n\n"
+        f"Examples:\n"
+        f"• Credit $25: <code>123456789 +25 Manual USDT transfer</code>\n"
+        f"• Debit $5: <code>123456789 -5 Adjustment</code>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [btn("Cancel", callback_data="admin:orders:deposits", style="danger", emoji_key="back")]
+        ]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, prompt, kb)
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.order_dep_adjust_balance)
+async def msg_admin_order_dep_adjust_balance(
+    message: Message,
+    db: Database,
+    state: FSMContext,
+    order_bot: Optional[Bot] = None,
+) -> None:
+    if not message.from_user:
+        return
+    raw = (message.text or "").strip()
+    parts = raw.split(maxsplit=2)
+    if len(parts) < 2:
+        await message.answer(
+            "⚠️ Format: <code>USER_ID AMOUNT [NOTE]</code> (e.g. <code>123456789 +10 Bonus</code>)."
+        )
+        return
+
+    try:
+        target_uid = int(parts[0])
+        delta = Decimal(parts[1])
+        if delta == 0:
+            raise ValueError
+    except Exception:
+        await message.answer("⚠️ Invalid USER_ID or AMOUNT. Example: <code>123456789 +10.00</code>")
+        return
+
+    note = parts[2].strip() if len(parts) > 2 else "Admin balance adjustment"
+    res = await db.admin_adjust_order_client_balance(
+        client_user_id=target_uid,
+        delta_usdt=delta,
+        note=note,
+        admin_id=message.from_user.id,
+    )
+    if not res.get("ok"):
+        await message.answer(f"⚠️ {escape(str(res.get('error') or 'Adjustment failed.'))}")
+        return
+
+    await state.clear()
+    sign = "+" if delta > 0 else ""
+    new_bal = float(res["new_balance"])
+    if order_bot:
+        try:
+            await order_bot.send_message(
+                chat_id=target_uid,
+                text=(
+                    f"{e('wallet')} <b>Deposit Balance Updated</b>\n\n"
+                    f"<blockquote>"
+                    f"💰 <b>Adjustment:</b> <code>{sign}${delta:.2f} USDT</code>\n"
+                    f"💳 <b>New Balance:</b> <code>${new_bal:.2f} USDT</code>\n"
+                    f"📝 <b>Note:</b> {escape(note)}"
+                    f"</blockquote>"
+                ),
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+
+    text, kb = await _build_order_deposits_hub_view(db)
+    await message.answer(
+        f"{e('check')} <b>Balance updated for client <code>{target_uid}</code>!</b>\n"
+        f"Change: <code>{sign}${delta:.2f} USDT</code> → New Balance: <code>${new_bal:.2f} USDT</code>\n\n"
+        f"{text}",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
 
 
 

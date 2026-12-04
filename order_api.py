@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from aiogram import Bot
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from config import config
@@ -22,6 +22,11 @@ from order_service import (
     verify_main_bot_admin,
 )
 from verify_web import validate_telegram_init_data
+from xrocket_service import (
+    create_xrocket_deposit_invoice,
+    get_order_deposit_config,
+    verify_deposit_invoice_live,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +216,10 @@ class SubmitPaymentRequest(BaseModel):
     payment_reference: str = Field(..., min_length=4, max_length=160)
 
 
+class CreateDepositRequest(BaseModel):
+    amount_usdt: float = Field(..., gt=0)
+
+
 # ------------------------------------------------------------------
 # FastAPI Router Factory
 # ------------------------------------------------------------------
@@ -301,6 +310,8 @@ def create_order_router(
         min_f_200 = float(Decimal(settings.get("order_min_followers_200_pct", "40") or 40))
         push_fee = float(Decimal(settings.get("order_priority_push_fee_usdt", "2.00") or 2))
 
+        deposit_config = await get_order_deposit_config(db)
+
         return {
             "ok": True,
             "portal_enabled": settings.get("order_portal_enabled", "true").lower() == "true",
@@ -323,6 +334,7 @@ def create_order_router(
                 "binance_uid": settings.get("order_payment_binance_uid", ""),
                 "note": settings.get("order_payment_note", ""),
             },
+            "deposit_config": deposit_config,
             "main_bot_username": main_bot_username,
             "order_bot_username": config.order_bot_username,
             "orders_count": orders_summary["total"],
@@ -482,6 +494,139 @@ def create_order_router(
         return {
             "ok": True,
             "orders": [_serialize_order(o) for o in orders],
+        }
+
+    # --------------------------------------------------------------
+    # Phase F-2: Instant xRocket Deposits & 1-Tap Balance Checkout
+    # --------------------------------------------------------------
+    @router.post("/deposits/create")
+    async def order_create_deposit(
+        body: CreateDepositRequest,
+        request: Request,
+        client_id: int = Depends(get_current_client_id),
+    ) -> dict[str, Any]:
+        client = await db.get_order_client(client_id)
+        if not client:
+            raise HTTPException(status_code=404, detail="Client not found")
+
+        base_url = (config.webhook_base_url or "").strip().rstrip("/")
+        if not base_url:
+            base_url = str(request.base_url).rstrip("/")
+
+        res = await create_xrocket_deposit_invoice(
+            db=db,
+            client_user_id=client_id,
+            username=client.get("username"),
+            amount_usdt=Decimal(str(body.amount_usdt)),
+            base_url=base_url,
+        )
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=400,
+                detail=res.get("error") or "Could not create xRocket deposit invoice.",
+            )
+        return res
+
+    @router.post("/deposits/{invoice_id}/check")
+    async def order_check_deposit(
+        invoice_id: int,
+        client_id: int = Depends(get_current_client_id),
+    ) -> dict[str, Any]:
+        res = await verify_deposit_invoice_live(
+            db=db,
+            order_bot=order_bot,
+            main_bot=main_bot,
+            invoice_id=int(invoice_id),
+            client_user_id=client_id,
+        )
+        if not res.get("ok"):
+            raise HTTPException(
+                status_code=400,
+                detail=res.get("error") or "Could not check invoice status.",
+            )
+        return res
+
+    @router.get("/deposits/history")
+    async def order_deposit_history(
+        client_id: int = Depends(get_current_client_id),
+    ) -> dict[str, Any]:
+        client = await db.get_order_client(client_id)
+        invoices = await db.list_client_deposit_invoices(client_id, limit=20)
+        txs = await db.list_client_balance_transactions(client_id, limit=30)
+        return {
+            "ok": True,
+            "deposit_balance": float(Decimal((client or {}).get("deposit_balance") or 0)),
+            "total_deposited": float(Decimal((client or {}).get("total_deposited") or 0)),
+            "invoices": [
+                {
+                    "id": int(inv["id"]),
+                    "client_invoice_id": inv["client_invoice_id"],
+                    "amount_usdt": float(Decimal(inv.get("amount_usdt") or 0)),
+                    "bonus_usdt": float(Decimal(inv.get("bonus_usdt") or 0)),
+                    "asset": inv.get("currency") or "USDT",
+                    "currency": inv.get("currency") or "USDT",
+                    "pay_url": inv.get("payment_link") or "",
+                    "payment_link": inv.get("payment_link") or "",
+                    "status": inv.get("status") or "active",
+                    "expires_at": _iso_utc(inv.get("expires_at")),
+                    "paid_at": _iso_utc(inv.get("paid_at")),
+                    "created_at": _iso_utc(inv.get("created_at")),
+                }
+                for inv in invoices
+            ],
+            "transactions": [
+                {
+                    "id": int(tx["id"]),
+                    "tx_type": tx.get("tx_type") or "",
+                    "amount_usdt": float(Decimal(tx.get("amount_usdt") or 0)),
+                    "balance_after": float(Decimal(tx.get("balance_after") or 0)),
+                    "reference_id": tx.get("reference_id") or "",
+                    "note": tx.get("note") or "",
+                    "created_at": _iso_utc(tx.get("created_at")),
+                }
+                for tx in txs
+            ],
+        }
+
+    @router.post("/{order_id}/pay-with-balance")
+    async def order_pay_with_balance(
+        order_id: int,
+        client_id: int = Depends(get_current_client_id),
+    ) -> dict[str, Any]:
+        lock_key = f"order_pay:{int(order_id)}"
+        acquired = await db.acquire_lock(lock_key, ttl=10)
+        if not acquired:
+            raise HTTPException(
+                status_code=409,
+                detail="Payment for this order is already being processed. Please wait.",
+            )
+        try:
+            res = await db.pay_client_order_with_balance_atomic(
+                order_id=int(order_id),
+                client_user_id=client_id,
+            )
+        finally:
+            await db.release_lock(lock_key)
+
+        if not res.get("ok"):
+            err_code = res.get("error") or "payment_failed"
+            status_code = 404 if err_code == "order_not_found" else 400
+            raise HTTPException(
+                status_code=status_code,
+                detail=res.get("message") or "Could not pay order from deposit balance.",
+            )
+
+        updated = res["order"]
+        await notify_admins_new_paid_order(main_bot, db, updated)
+        await notify_client_payment_submitted(order_bot, updated)
+
+        return {
+            "ok": True,
+            "order": _serialize_order(updated),
+            "paid_amount_usdt": res["paid_amount_usdt"],
+            "new_deposit_balance": res["new_deposit_balance"],
+            "payment_reference": res["payment_reference"],
+            "message": "Paid instantly from Deposit Balance! Admin has been notified to launch your campaign.",
         }
 
     return router

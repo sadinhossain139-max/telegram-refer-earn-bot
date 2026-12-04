@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html import escape
 from typing import Any, Mapping, Optional
@@ -694,3 +696,578 @@ async def execute_xrocket_payout(
         return {"ok": False, "status": "pending", "error": err}
     finally:
         await db.release_lock(lock_key)
+
+
+# =============================================================================
+# Phase F-2: Client Order xRocket Deposit Invoices (Pay API v1)
+# =============================================================================
+
+INVOICE_PAID_STATUSES = {"paid", "succeeded", "completed", "success", "done"}
+INVOICE_EXPIRED_STATUSES = {"expired", "cancelled", "canceled", "failed"}
+
+
+def _format_decimal_str(val: Decimal) -> str:
+    s = f"{Decimal(val):.6f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
+def _extract_invoice_pay_url(data: Mapping[str, Any]) -> str:
+    links = data.get("links")
+    if isinstance(links, dict):
+        for k in ("telegramBotLink", "telegramAppLink", "webLink", "botLink", "url"):
+            v = str(links.get(k) or "").strip()
+            if v:
+                return v
+    for k in ("telegramBotLink", "botInvoiceUrl", "payUrl", "link", "url"):
+        v = str(data.get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+async def get_order_deposit_config(db: Database) -> dict[str, Any]:
+    """Return parsed Phase F-2 client deposit configuration from DB settings."""
+    all_settings = await db.get_all_settings()
+    xr_cfg = await get_xrocket_settings(db)
+    enabled = (
+        str(all_settings.get("order_xrocket_deposit_enabled", "true")).strip().lower() == "true"
+        and bool(xr_cfg["api_key"])
+    )
+    try:
+        min_usdt = float(Decimal(str(all_settings.get("order_min_deposit_usdt", "2.00")).strip()))
+    except Exception:
+        min_usdt = 2.0
+    try:
+        max_usdt = float(Decimal(str(all_settings.get("order_max_deposit_usdt", "500.00")).strip()))
+    except Exception:
+        max_usdt = 500.0
+    try:
+        bonus_pct = float(Decimal(str(all_settings.get("order_deposit_bonus_pct", "0")).strip()))
+    except Exception:
+        bonus_pct = 0.0
+    try:
+        expiry_minutes = int(str(all_settings.get("order_invoice_expiry_minutes", "60")).strip())
+    except Exception:
+        expiry_minutes = 60
+
+    raw_presets = str(all_settings.get("order_deposit_presets_csv", "5,10,25,50,100")).strip()
+    presets: list[float] = []
+    for part in raw_presets.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            v = float(part)
+            if v > 0:
+                presets.append(v)
+        except ValueError:
+            pass
+    if not presets:
+        presets = [5.0, 10.0, 25.0, 50.0, 100.0]
+
+    return {
+        "enabled": enabled,
+        "min_usdt": max(0.1, min_usdt),
+        "max_usdt": max(min_usdt, max_usdt),
+        "presets": presets,
+        "bonus_pct": max(0.0, min(100.0, bonus_pct)),
+        "expiry_minutes": max(5, min(1440, expiry_minutes)),
+        "asset": xr_cfg["asset"] or "USDT",
+    }
+
+
+async def create_xrocket_deposit_invoice(
+    db: Database,
+    client_user_id: int,
+    username: Optional[str],
+    amount_usdt: Decimal,
+    base_url: str = "",
+) -> dict[str, Any]:
+    """
+    Create an xRocket Pay API v1 invoice (POST /api/v1/invoices) for a @TaskMineOrderBot client
+    and persist it in order_deposit_invoices.
+    """
+    all_settings = await db.get_all_settings()
+    xr_cfg = await get_xrocket_settings(db)
+
+    if str(all_settings.get("order_xrocket_deposit_enabled", "true")).strip().lower() != "true":
+        return {"ok": False, "error": "xRocket deposits are currently paused by admin."}
+
+    api_key = xr_cfg["api_key"]
+    if not api_key:
+        return {"ok": False, "error": "xRocket API Key is not configured yet."}
+
+    dep_cfg = await get_order_deposit_config(db)
+    amount = Decimal(amount_usdt).quantize(Decimal("0.01"))
+    min_dep = Decimal(str(dep_cfg["min_usdt"]))
+    max_dep = Decimal(str(dep_cfg["max_usdt"]))
+
+    if amount < min_dep:
+        return {"ok": False, "error": f"Minimum deposit is ${min_dep:.2f} USDT."}
+    if amount > max_dep:
+        return {"ok": False, "error": f"Maximum deposit is ${max_dep:.2f} USDT."}
+
+    asset = xr_cfg["asset"] or "USDT"
+    api_base_url = _normalize_base_url(xr_cfg["api_base_url"])
+    expiry_minutes = int(dep_cfg["expiry_minutes"])
+    expires_in_ms = expiry_minutes * 60 * 1000
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=expiry_minutes)
+
+    client_invoice_id = f"tm_dep_{int(client_user_id)}_{secrets.token_hex(5)}"
+    price_amount_str = _format_decimal_str(amount)
+
+    payload: dict[str, Any] = {
+        "clientInvoiceId": client_invoice_id,
+        "asset": asset,
+        "priceAmount": price_amount_str,
+        "description": f"Task Mine Balance Top-Up (${amount:.2f} {asset})",
+        "numPayments": 1,
+        "expiresIn": expires_in_ms,
+    }
+    clean_base = (base_url or "").strip().rstrip("/")
+    if clean_base.startswith("https://"):
+        payload["callback"] = {
+            "callbackUrl": f"{clean_base}/webhook/xrocket",
+            "events": ["paid", "expired"],
+        }
+
+    endpoint = f"{api_base_url}/api/v1/invoices"
+    headers = _build_headers(api_key)
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+    except httpx.RequestError as exc:
+        err = _sanitize_error(f"Network error contacting xRocket: {exc}", api_key)
+        logger.warning("xRocket create invoice network error for client %s: %s", client_user_id, err)
+        return {"ok": False, "error": err}
+
+    try:
+        body = resp.json()
+    except Exception:
+        body = {}
+
+    if resp.status_code not in (200, 201):
+        err_detail = _extract_error_message(body, resp.text)
+        err = _sanitize_error(f"xRocket HTTP {resp.status_code}: {err_detail}", api_key)
+        logger.warning("xRocket create invoice failed for client %s: %s", client_user_id, err)
+        return {"ok": False, "error": err}
+
+    data = (
+        body.get("data")
+        if isinstance(body, dict) and isinstance(body.get("data"), dict)
+        else (body if isinstance(body, dict) else {})
+    )
+    ext_id = str(data.get("id") or data.get("invoiceId") or "").strip() or None
+    pay_url = _extract_invoice_pay_url(data)
+    if not pay_url:
+        return {"ok": False, "error": "xRocket did not return a payment link."}
+
+    bonus_pct = Decimal(str(dep_cfg["bonus_pct"]))
+    expected_bonus = (amount * bonus_pct / Decimal("100")).quantize(Decimal("0.0001"))
+
+    assert db.pool is not None
+    row = await db.pool.fetchrow(
+        """
+        INSERT INTO order_deposit_invoices
+            (client_invoice_id, external_invoice_id, client_user_id, amount_usdt,
+             bonus_usdt, currency, payment_link, status, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8)
+        RETURNING *
+        """,
+        client_invoice_id,
+        ext_id,
+        int(client_user_id),
+        amount,
+        expected_bonus,
+        asset,
+        pay_url,
+        expires_at,
+    )
+    inv = dict(row)
+    return {
+        "ok": True,
+        "invoice": {
+            "id": int(inv["id"]),
+            "client_invoice_id": inv["client_invoice_id"],
+            "external_invoice_id": inv.get("external_invoice_id"),
+            "amount_usdt": float(inv["amount_usdt"]),
+            "bonus_usdt": float(inv.get("bonus_usdt") or 0),
+            "asset": inv.get("currency") or asset,
+            "currency": inv.get("currency") or asset,
+            "pay_url": inv.get("payment_link") or pay_url,
+            "payment_link": inv.get("payment_link") or pay_url,
+            "status": inv["status"],
+            "expires_at": inv["expires_at"].isoformat() if inv.get("expires_at") else None,
+            "created_at": inv["created_at"].isoformat() if inv.get("created_at") else None,
+        },
+    }
+
+
+async def mark_deposit_invoice_status(
+    db: Database,
+    new_status: str,
+    client_invoice_id: Optional[str] = None,
+    external_invoice_id: Optional[str] = None,
+) -> bool:
+    """Update an active deposit invoice to 'expired' or 'cancelled'."""
+    assert db.pool is not None
+    if not client_invoice_id and not external_invoice_id:
+        return False
+    res = await db.pool.execute(
+        """
+        UPDATE order_deposit_invoices
+        SET status = $1
+        WHERE status = 'active'
+          AND (
+              ($2::TEXT IS NOT NULL AND client_invoice_id = $2)
+              OR ($3::TEXT IS NOT NULL AND external_invoice_id = $3)
+          )
+        """,
+        str(new_status).strip().lower(),
+        client_invoice_id,
+        external_invoice_id,
+    )
+    return not res.endswith("0")
+
+
+async def credit_paid_deposit_invoice(
+    db: Database,
+    order_bot: Optional[Bot],
+    main_bot: Optional[Bot],
+    client_invoice_id: Optional[str] = None,
+    external_invoice_id: Optional[str] = None,
+    webhook_event_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Atomically credit a paid xRocket client deposit invoice to order_clients.deposit_balance.
+    Protected by db.acquire_lock + SELECT ... FOR UPDATE so duplicate webhooks or manual checks
+    can NEVER double-credit.
+    """
+    if not client_invoice_id and not external_invoice_id:
+        return {"ok": False, "error": "missing_invoice_identifier"}
+
+    lock_key = f"xrocket_dep:{client_invoice_id or external_invoice_id}"
+    acquired = await db.acquire_lock(lock_key, ttl=20)
+    if not acquired:
+        return {"ok": False, "error": "locked", "message": "Deposit is already being processed."}
+
+    try:
+        all_settings = await db.get_all_settings()
+        try:
+            bonus_pct = Decimal(str(all_settings.get("order_deposit_bonus_pct", "0")).strip())
+            if bonus_pct < 0:
+                bonus_pct = Decimal("0")
+        except Exception:
+            bonus_pct = Decimal("0")
+
+        assert db.pool is not None
+        async with db.pool.acquire() as conn:
+            async with conn.transaction():
+                inv = await conn.fetchrow(
+                    """
+                    SELECT * FROM order_deposit_invoices
+                    WHERE ($1::TEXT IS NOT NULL AND client_invoice_id = $1)
+                       OR ($2::TEXT IS NOT NULL AND external_invoice_id = $2)
+                    FOR UPDATE
+                    """,
+                    client_invoice_id,
+                    external_invoice_id,
+                )
+                if not inv:
+                    return {"ok": False, "error": "invoice_not_found"}
+
+                if str(inv["status"] or "").lower() == "paid":
+                    bal = await conn.fetchval(
+                        "SELECT COALESCE(deposit_balance, 0) FROM order_clients WHERE user_id = $1",
+                        int(inv["client_user_id"]),
+                    )
+                    return {
+                        "ok": True,
+                        "already_credited": True,
+                        "invoice_id": int(inv["id"]),
+                        "client_user_id": int(inv["client_user_id"]),
+                        "amount_usdt": float(inv["amount_usdt"] or 0),
+                        "bonus_usdt": float(inv.get("bonus_usdt") or 0),
+                        "new_balance": float(bal or 0),
+                    }
+
+                client_user_id = int(inv["client_user_id"])
+                amount = Decimal(inv["amount_usdt"] or 0).quantize(Decimal("0.0001"))
+                # Use stored bonus_usdt if already locked at creation time, else compute from current setting
+                stored_bonus = Decimal(inv.get("bonus_usdt") or 0).quantize(Decimal("0.0001"))
+                computed_bonus = (amount * bonus_pct / Decimal("100")).quantize(Decimal("0.0001"))
+                bonus = stored_bonus if stored_bonus > 0 else computed_bonus
+                total_credit = (amount + bonus).quantize(Decimal("0.0001"))
+
+                await conn.execute(
+                    """
+                    INSERT INTO order_clients (user_id, deposit_balance, total_deposited)
+                    VALUES ($1, 0, 0)
+                    ON CONFLICT (user_id) DO NOTHING
+                    """,
+                    client_user_id,
+                )
+                client_row = await conn.fetchrow(
+                    """
+                    SELECT user_id, username, COALESCE(deposit_balance, 0) AS deposit_balance
+                    FROM order_clients
+                    WHERE user_id = $1
+                    FOR UPDATE
+                    """,
+                    client_user_id,
+                )
+                prev_bal = Decimal((client_row["deposit_balance"] if client_row else 0) or 0).quantize(
+                    Decimal("0.0001")
+                )
+                bal_after_principal = (prev_bal + amount).quantize(Decimal("0.0001"))
+                new_bal = (prev_bal + total_credit).quantize(Decimal("0.0001"))
+
+                await conn.execute(
+                    """
+                    UPDATE order_clients
+                    SET deposit_balance = $2,
+                        total_deposited = COALESCE(total_deposited, 0) + $3,
+                        updated_at = NOW()
+                    WHERE user_id = $1
+                    """,
+                    client_user_id,
+                    new_bal,
+                    amount,
+                )
+
+                ref_id = str(inv["client_invoice_id"])
+                await conn.execute(
+                    """
+                    INSERT INTO order_balance_transactions
+                        (client_user_id, tx_type, amount_usdt, balance_after, reference_id, note)
+                    VALUES ($1, 'deposit_xrocket', $2, $3, $4, $5)
+                    """,
+                    client_user_id,
+                    amount,
+                    bal_after_principal,
+                    ref_id,
+                    f"xRocket instant top-up (${amount:.2f} USDT)",
+                )
+                if bonus > 0:
+                    await conn.execute(
+                        """
+                        INSERT INTO order_balance_transactions
+                            (client_user_id, tx_type, amount_usdt, balance_after, reference_id, note)
+                        VALUES ($1, 'deposit_bonus', $2, $3, $4, $5)
+                        """,
+                        client_user_id,
+                        bonus,
+                        new_bal,
+                        ref_id,
+                        f"Deposit bonus (+${bonus:.2f} USDT)",
+                    )
+
+                await conn.execute(
+                    """
+                    UPDATE order_deposit_invoices
+                    SET status = 'paid',
+                        bonus_usdt = $2,
+                        webhook_event_id = COALESCE(webhook_event_id, $3),
+                        paid_at = NOW()
+                    WHERE id = $1
+                    """,
+                    int(inv["id"]),
+                    bonus,
+                    str(webhook_event_id) if webhook_event_id else None,
+                )
+
+        # Post-commit notifications
+        client_username = (client_row["username"] if client_row else None) or None
+        bonus_line = (
+            f"\n{e('spark')} <b>Deposit Bonus:</b> <code>+${bonus:.2f} USDT</code>"
+            if bonus > 0
+            else ""
+        )
+        notify_bot = order_bot or main_bot
+        if notify_bot:
+            try:
+                await notify_bot.send_message(
+                    chat_id=client_user_id,
+                    text=(
+                        f"{e('success')} <b>Deposit Credited Instantly!</b>\n\n"
+                        f"<blockquote>"
+                        f"{e('rocket')} <b>Method:</b> xRocket Pay\n"
+                        f"{e('usdt')} <b>Deposited:</b> <code>${amount:.2f} USDT</code>"
+                        f"{bonus_line}\n"
+                        f"{e('money_bag')} <b>New Balance:</b> <code>${new_bal:.2f} USDT</code>\n"
+                        f"{e('tx_hash')} <b>Ref:</b> <code>{escape(str(inv['client_invoice_id']))}</code>"
+                        f"</blockquote>\n\n"
+                        f"You can now pay for any campaign order in <b>1 tap</b> with your Deposit Balance!"
+                    ),
+                    disable_web_page_preview=True,
+                )
+            except Exception as exc:
+                logger.debug("Could not notify client %s about xRocket deposit: %s", client_user_id, exc)
+
+        if main_bot:
+            who = f"@{client_username}" if client_username else f"ID <code>{client_user_id}</code>"
+            for admin_id in config.admin_ids:
+                try:
+                    await main_bot.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            f"{e('rocket')} <b>Client Deposit Received (xRocket)</b>\n\n"
+                            f"<blockquote>"
+                            f"{e('user')} <b>Client:</b> {escape(who)} (<code>{client_user_id}</code>)\n"
+                            f"{e('usdt')} <b>Amount:</b> <code>${amount:.2f} USDT</code>"
+                            f"{bonus_line}\n"
+                            f"{e('money_bag')} <b>New Balance:</b> <code>${new_bal:.2f} USDT</code>\n"
+                            f"{e('tx_hash')} <b>Invoice:</b> <code>{escape(str(inv['client_invoice_id']))}</code>"
+                            f"</blockquote>"
+                        ),
+                        disable_web_page_preview=True,
+                    )
+                except Exception as exc:
+                    logger.debug("Could not alert admin %s about client deposit: %s", admin_id, exc)
+
+        return {
+            "ok": True,
+            "already_credited": False,
+            "invoice_id": int(inv["id"]),
+            "client_user_id": client_user_id,
+            "amount_usdt": float(amount),
+            "bonus_usdt": float(bonus),
+            "new_balance": float(new_bal),
+        }
+    finally:
+        await db.release_lock(lock_key)
+
+
+async def verify_deposit_invoice_live(
+    db: Database,
+    order_bot: Optional[Bot],
+    main_bot: Optional[Bot],
+    invoice_id: int,
+    client_user_id: int,
+) -> dict[str, Any]:
+    """
+    Manual 'I Paid — Check Status' fallback: queries xRocket Pay API v1 for invoice payment status
+    and atomically credits the client balance if paid.
+    """
+    inv = await db.get_order_deposit_invoice(int(invoice_id), int(client_user_id))
+    if not inv:
+        return {"ok": False, "error": "Invoice not found."}
+
+    if str(inv["status"] or "").lower() == "paid":
+        client_row = await db.get_order_client(int(client_user_id))
+        return {
+            "ok": True,
+            "status": "paid",
+            "credited": True,
+            "already_credited": True,
+            "amount_usdt": float(inv["amount_usdt"] or 0),
+            "bonus_usdt": float(inv.get("bonus_usdt") or 0),
+            "new_balance": float((client_row or {}).get("deposit_balance") or 0),
+        }
+
+    xr_cfg = await get_xrocket_settings(db)
+    api_key = xr_cfg["api_key"]
+    if not api_key:
+        return {"ok": False, "error": "xRocket API Key is not configured."}
+
+    api_base_url = _normalize_base_url(xr_cfg["api_base_url"])
+    headers = _build_headers(api_key)
+    client_invoice_id = str(inv["client_invoice_id"])
+    ext_id = inv.get("external_invoice_id")
+
+    is_paid = False
+    is_expired = False
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            # 1) Query invoice payments by clientInvoiceId
+            pay_url = f"{api_base_url}/api/v1/invoice/payments"
+            resp = await client.get(
+                pay_url,
+                headers=headers,
+                params={"clientInvoiceId": client_invoice_id},
+            )
+            if resp.status_code == 200:
+                body = resp.json()
+                items = (
+                    body.get("items")
+                    if isinstance(body, dict) and isinstance(body.get("items"), list)
+                    else (
+                        body.get("data")
+                        if isinstance(body, dict) and isinstance(body.get("data"), list)
+                        else (body if isinstance(body, list) else [])
+                    )
+                )
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    st = str(item.get("status") or item.get("state") or "").strip().lower()
+                    if st in INVOICE_PAID_STATUSES or item.get("paidAt"):
+                        is_paid = True
+                        break
+
+            # 2) Fallback: check invoice resource directly by external_invoice_id
+            if not is_paid and ext_id:
+                inv_resp = await client.get(
+                    f"{api_base_url}/api/v1/invoices/{ext_id}",
+                    headers=headers,
+                )
+                if inv_resp.status_code == 200:
+                    ibody = inv_resp.json()
+                    idata = (
+                        ibody.get("data")
+                        if isinstance(ibody, dict) and isinstance(ibody.get("data"), dict)
+                        else (ibody if isinstance(ibody, dict) else {})
+                    )
+                    ist = str(idata.get("status") or "").strip().lower()
+                    if ist in INVOICE_PAID_STATUSES or int(idata.get("paymentsCount") or 0) > 0:
+                        is_paid = True
+                    elif ist in INVOICE_EXPIRED_STATUSES:
+                        is_expired = True
+    except httpx.RequestError as exc:
+        return {"ok": False, "error": _sanitize_error(f"Network error: {exc}", api_key)}
+    except Exception as exc:
+        logger.warning("verify_deposit_invoice_live error for invoice #%s: %s", invoice_id, exc)
+        return {"ok": False, "error": "Could not verify invoice status right now."}
+
+    if is_paid:
+        res = await credit_paid_deposit_invoice(
+            db=db,
+            order_bot=order_bot,
+            main_bot=main_bot,
+            client_invoice_id=client_invoice_id,
+            external_invoice_id=ext_id,
+        )
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "status": "paid",
+                "credited": True,
+                "already_credited": bool(res.get("already_credited")),
+                "amount_usdt": res.get("amount_usdt", float(inv["amount_usdt"] or 0)),
+                "bonus_usdt": res.get("bonus_usdt", 0.0),
+                "new_balance": res.get("new_balance", 0.0),
+            }
+        return {"ok": False, "error": res.get("message") or res.get("error") or "Credit failed."}
+
+    if is_expired or (
+        inv.get("expires_at") and inv["expires_at"] < datetime.now(timezone.utc)
+    ):
+        await mark_deposit_invoice_status(
+            db, "expired", client_invoice_id=client_invoice_id, external_invoice_id=ext_id
+        )
+        return {
+            "ok": True,
+            "status": "expired",
+            "credited": False,
+            "message": "This invoice has expired. Please create a new top-up invoice.",
+        }
+
+    return {
+        "ok": True,
+        "status": "active",
+        "credited": False,
+        "message": "Payment not received yet. Complete payment in @xRocket and tap Check Status again.",
+    }
+

@@ -621,6 +621,132 @@ CREATE INDEX IF NOT EXISTS idx_broadcast_campaigns_templates
     ON broadcast_campaigns (is_template, created_at DESC)
     WHERE is_template = TRUE;
 
+-- ------------------------------------------------------------------
+-- Phase F-1 Migration: TM Token Shop, Exchange Vault & Promo Code Dropper
+-- ------------------------------------------------------------------
+ALTER TABLE users ADD COLUMN IF NOT EXISTS streak_freezes INT DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS boost_pct INT DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS boost_expires_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS tm_daily_swap_pool (
+    pool_date    DATE PRIMARY KEY,
+    usdt_swapped NUMERIC(14, 4) DEFAULT 0,
+    tm_burned    NUMERIC(14, 2) DEFAULT 0,
+    swap_count   INT DEFAULT 0,
+    updated_at   TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS tm_shop_orders (
+    id            BIGSERIAL PRIMARY KEY,
+    user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    item_type     TEXT NOT NULL,
+    tm_spent      NUMERIC(14, 2) NOT NULL,
+    reward_type   TEXT,
+    reward_amount NUMERIC(14, 4) DEFAULT 0,
+    meta_json     JSONB DEFAULT '{}'::jsonb,
+    created_at    TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tm_shop_user_date
+    ON tm_shop_orders (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS promo_codes (
+    id                BIGSERIAL PRIMARY KEY,
+    code              TEXT UNIQUE NOT NULL,
+    reward_type       TEXT NOT NULL,
+    reward_amount     NUMERIC(14, 4) NOT NULL,
+    max_claims        INT NOT NULL DEFAULT 100,
+    claimed_count     INT NOT NULL DEFAULT 0,
+    organic_only      BOOLEAN DEFAULT TRUE,
+    requirement_type  TEXT DEFAULT 'none',
+    requirement_count INT DEFAULT 1,
+    is_active         BOOLEAN DEFAULT TRUE,
+    expires_at        TIMESTAMPTZ,
+    created_by        BIGINT,
+    created_at        TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS promo_claims (
+    id            BIGSERIAL PRIMARY KEY,
+    promo_id      BIGINT NOT NULL REFERENCES promo_codes(id) ON DELETE CASCADE,
+    user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    device_id     TEXT,
+    reward_type   TEXT NOT NULL,
+    reward_amount NUMERIC(14, 4) NOT NULL,
+    claimed_at    TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (promo_id, user_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_promo_claims_device
+    ON promo_claims (promo_id, device_id)
+    WHERE device_id IS NOT NULL AND device_id <> '';
+
+INSERT INTO settings (key, value) VALUES
+    ('tm_shop_enabled', 'true'),
+    ('tm_freeze_cost', '100'),
+    ('tm_freeze_max_hold', '3'),
+    ('tm_booster_cost', '250'),
+    ('tm_booster_pct', '10'),
+    ('tm_booster_hours', '24'),
+    ('tm_crate_enabled', 'true'),
+    ('tm_crate_cost', '50'),
+    ('tm_crate_daily_limit', '3'),
+    ('tm_swap_enabled', 'true'),
+    ('tm_swap_rate_tm_per_usdt', '10000'),
+    ('tm_swap_min_tm', '500'),
+    ('tm_swap_user_daily_cap_usdt', '0.50'),
+    ('tm_swap_global_daily_cap_usdt', '10.00'),
+    ('tm_swap_organic_only', 'true')
+ON CONFLICT (key) DO NOTHING;
+
+-- ------------------------------------------------------------------
+-- Phase F-2 Migration: Order Marketplace xRocket Deposits & Client Wallet Ledger
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS order_deposit_invoices (
+    id                  BIGSERIAL PRIMARY KEY,
+    client_invoice_id   TEXT UNIQUE NOT NULL,
+    external_invoice_id TEXT,
+    client_user_id      BIGINT NOT NULL REFERENCES order_clients(user_id) ON DELETE CASCADE,
+    amount_usdt         NUMERIC(14, 4) NOT NULL,
+    bonus_usdt          NUMERIC(14, 4) DEFAULT 0,
+    currency            TEXT DEFAULT 'USDT',
+    status              TEXT DEFAULT 'active',
+    payment_link        TEXT,
+    webhook_event_id    TEXT UNIQUE,
+    expires_at          TIMESTAMPTZ,
+    paid_at             TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_dep_inv_client_created
+    ON order_deposit_invoices (client_user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_order_dep_inv_external
+    ON order_deposit_invoices (external_invoice_id);
+
+CREATE TABLE IF NOT EXISTS order_balance_transactions (
+    id             BIGSERIAL PRIMARY KEY,
+    client_user_id BIGINT NOT NULL REFERENCES order_clients(user_id) ON DELETE CASCADE,
+    tx_type        TEXT NOT NULL,
+    amount_usdt    NUMERIC(14, 4) NOT NULL,
+    balance_after  NUMERIC(14, 4) NOT NULL,
+    reference_id   TEXT,
+    note           TEXT,
+    created_at     TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_bal_tx_user_date
+    ON order_balance_transactions (client_user_id, created_at DESC);
+
+INSERT INTO settings (key, value) VALUES
+    ('order_xrocket_deposit_enabled', 'true'),
+    ('order_min_deposit_usdt', '2.00'),
+    ('order_max_deposit_usdt', '500.00'),
+    ('order_deposit_presets_csv', '5,10,25,50,100'),
+    ('order_deposit_bonus_pct', '0'),
+    ('order_invoice_expiry_minutes', '60')
+ON CONFLICT (key) DO NOTHING;
+
 
 
 

@@ -167,17 +167,24 @@ async def get_user_streak_status(
     tm_total_earned = float(Decimal(user.get("tm_total_earned") or 0))
     stored_streak = int(user.get("streak_days") or 0)
     best_streak = int(user.get("best_streak") or 0)
+    streak_freezes = int(user.get("streak_freezes") or 0)
+    two_days_ago = today - timedelta(days=2)
     last_checkin = user.get("last_checkin_date")
     if isinstance(last_checkin, datetime):
         last_checkin = last_checkin.date()
 
     checked_in_today = last_checkin == today
+    freeze_will_apply = False
     if checked_in_today:
         effective_streak = max(1, stored_streak)
         next_day_number = effective_streak
     elif last_checkin == yesterday:
         effective_streak = max(0, stored_streak)
         next_day_number = effective_streak + 1
+    elif last_checkin == two_days_ago and streak_freezes > 0 and stored_streak > 0:
+        effective_streak = stored_streak
+        next_day_number = effective_streak + 1
+        freeze_will_apply = True
     else:
         effective_streak = 0
         next_day_number = 1
@@ -240,6 +247,8 @@ async def get_user_streak_status(
         "tm_total_earned": tm_total_earned,
         "streak_days": effective_streak,
         "best_streak": best_streak,
+        "streak_freezes": streak_freezes,
+        "freeze_will_apply": freeze_will_apply,
         "checked_in_today": checked_in_today,
         "today_reward_tm": today_reward_tm,
         "next_day_number": next_day_number,
@@ -260,7 +269,8 @@ async def get_user_streak_status(
 async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
     """
     Atomically perform today's daily streak check-in under a Redis lock,
-    crediting `TM` tokens and recording a `tm_transactions` row.
+    crediting `TM` tokens, auto-consuming 1 Streak Freeze Shield if 1 day was missed,
+    and recording a `tm_transactions` row.
     """
     assert db.pool is not None
     lock_key = f"lock:streak:{int(user_id)}"
@@ -288,6 +298,7 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
 
         today = get_local_today(cfg["timezone"])
         yesterday = today - timedelta(days=1)
+        two_days_ago = today - timedelta(days=2)
         new_streak = int(status["streak_days"]) + 1
         reward_tm = Decimal(str(_reward_for_day(cfg["rewards"], new_streak)))
 
@@ -298,15 +309,24 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
                     UPDATE users
                     SET streak_days = CASE
                             WHEN last_checkin_date = $3 THEN COALESCE(streak_days, 0) + 1
+                            WHEN last_checkin_date = $5 AND COALESCE(streak_freezes, 0) > 0 AND COALESCE(streak_days, 0) > 0
+                                THEN COALESCE(streak_days, 0) + 1
                             ELSE 1
                         END,
                         best_streak = GREATEST(
                             COALESCE(best_streak, 0),
                             CASE
                                 WHEN last_checkin_date = $3 THEN COALESCE(streak_days, 0) + 1
+                                WHEN last_checkin_date = $5 AND COALESCE(streak_freezes, 0) > 0 AND COALESCE(streak_days, 0) > 0
+                                    THEN COALESCE(streak_days, 0) + 1
                                 ELSE 1
                             END
                         ),
+                        streak_freezes = CASE
+                            WHEN last_checkin_date = $5 AND COALESCE(streak_freezes, 0) > 0 AND COALESCE(streak_days, 0) > 0
+                                THEN COALESCE(streak_freezes, 0) - 1
+                            ELSE COALESCE(streak_freezes, 0)
+                        END,
                         last_checkin_date = $2,
                         tm_balance = COALESCE(tm_balance, 0) + $4,
                         tm_total_earned = COALESCE(tm_total_earned, 0) + $4,
@@ -314,12 +334,14 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
                     WHERE user_id = $1
                       AND is_banned = FALSE
                       AND last_checkin_date IS DISTINCT FROM $2
-                    RETURNING streak_days, best_streak, tm_balance, tm_total_earned
+                    RETURNING streak_days, best_streak, tm_balance, tm_total_earned,
+                              COALESCE(streak_freezes, 0) AS streak_freezes
                     """,
                     int(user_id),
                     today,
                     yesterday,
                     reward_tm,
+                    two_days_ago,
                 )
                 if not row:
                     raise StreakCheckInError(
@@ -328,7 +350,15 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
 
                 final_streak = int(row["streak_days"])
                 final_tm_balance = float(Decimal(row["tm_balance"]))
+                freeze_used = bool(status.get("freeze_will_apply")) and (
+                    int(row["streak_freezes"]) < int(status.get("streak_freezes") or 0)
+                )
 
+                note = (
+                    f"Day {final_streak} daily streak check-in (🛡️ Streak Freeze Shield applied)"
+                    if freeze_used
+                    else f"Day {final_streak} daily streak check-in"
+                )
                 await conn.execute(
                     """
                     INSERT INTO tm_transactions (user_id, amount, tx_type, note)
@@ -336,7 +366,7 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
                     """,
                     int(user_id),
                     reward_tm,
-                    f"Day {final_streak} daily streak check-in",
+                    note,
                 )
 
         updated_status = await get_user_streak_status(db, int(user_id), settings=settings)
@@ -352,6 +382,8 @@ async def perform_daily_checkin(db: Database, user_id: int) -> dict[str, Any]:
             "reward_tm": float(reward_tm),
             "streak_days": final_streak,
             "tm_balance": final_tm_balance,
+            "freeze_used": freeze_used,
+            "streak_freezes": int(row["streak_freezes"]),
             "status": updated_status,
         }
     finally:

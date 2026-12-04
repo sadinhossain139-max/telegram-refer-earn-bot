@@ -471,6 +471,7 @@ async def cmd_start(
     tg_user = message.from_user
     referrer_id: Optional[int] = None
     target_task_id: Optional[int] = None
+    deep_promo_code: Optional[str] = None
 
     if command.args:
         arg = command.args.strip()
@@ -482,6 +483,10 @@ async def cmd_start(
             raw_tid = arg[5:].strip()
             if raw_tid.isdigit():
                 target_task_id = int(raw_tid)
+        elif arg.lower().startswith("promo_"):
+            raw_code = arg[6:].strip().upper()
+            if raw_code:
+                deep_promo_code = raw_code
 
     user, _ = await db.register_or_update_user(
         user_id=tg_user.id,
@@ -521,6 +526,36 @@ async def cmd_start(
 
     await db.try_credit_referral(tg_user.id, bot)
     await evaluate_adv_referral_qualification(db, tg_user.id, bot)
+
+    # Auto-redeem deep-link promo code (/start promo_CODE)
+    if deep_promo_code:
+        try:
+            from promo_service import PromoRedeemError, redeem_promo_code
+
+            p_res = await redeem_promo_code(
+                db, tg_user.id, deep_promo_code, user.get("primary_device_id")
+            )
+            r_txt = (
+                f"+${p_res['reward_amount']:.4f} USDT"
+                if p_res["reward_type"] == "usdt"
+                else f"+{int(p_res['reward_amount'])} TM"
+            )
+            await message.answer(
+                f"{e('gift')} <b>Promo Code Redeemed!</b>\n\n"
+                f"<blockquote>"
+                f"<b>Code:</b> <code>{escape(deep_promo_code)}</code>\n"
+                f"<b>Reward:</b> <b>{r_txt}</b>"
+                f"</blockquote>",
+                disable_web_page_preview=True,
+            )
+        except PromoRedeemError as exc:
+            await message.answer(
+                f"{e('warning')} <b>Promo Code <code>{escape(deep_promo_code)}</code></b>\n\n"
+                f"<blockquote>{escape(exc.message)}</blockquote>",
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.debug("Deep-link promo redeem error for %s: %s", tg_user.id, exc)
 
     # Jump directly to deep-linked task if available
     if not target_task_id:

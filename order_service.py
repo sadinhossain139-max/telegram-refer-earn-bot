@@ -69,7 +69,7 @@ def format_payment_method_label(method: Optional[str]) -> str:
     if m == "binance_uid":
         return "Binance Pay UID"
     if m == "deposit_balance":
-        return "Deposit Balance"
+        return "Deposit Balance (Verified Instantly ✓)"
     return m.upper() if m else "Not submitted"
 
 
@@ -652,13 +652,27 @@ async def notify_client_order_rejected(
     order_bot: Optional[Bot], order: dict[str, Any], reason: str
 ) -> bool:
     order_code = escape(str(order.get("order_code") or ""))
+    refund_block = ""
+    footer = "If you believe this was a mistake, please double-check your transaction hash or contact support."
+    if order.get("refunded_to_balance"):
+        refund_amt = _dec(order.get("refund_amount_usdt") or order.get("final_price_usdt"), "0")
+        new_bal = _dec(order.get("new_deposit_balance"), "0")
+        refund_block = (
+            f"\n💰 <b>Auto-Refunded:</b> <code>+${refund_amt:.2f} USDT</code> to Deposit Balance"
+            f"\n💳 <b>New Balance:</b> <code>${new_bal:.2f} USDT</code>"
+        )
+        footer = (
+            "Your full payment has been automatically refunded to your <b>Deposit Balance</b>. "
+            "You can reuse it anytime inside the Order Marketplace Mini App."
+        )
     text = (
         f"❌ <b>Order {order_code} Rejected</b>\n\n"
         f"<blockquote>"
         f"📌 <b>Campaign:</b> {escape(str(order.get('task_title') or ''))}\n"
         f"📝 <b>Reason:</b> {escape(reason or 'Payment could not be verified.')}"
+        f"{refund_block}"
         f"</blockquote>\n\n"
-        f"If you believe this was a mistake, please double-check your transaction hash or contact support."
+        f"{footer}"
     )
     return await _safe_send_html(order_bot, int(order["client_user_id"]), text)
 

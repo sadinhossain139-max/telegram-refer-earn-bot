@@ -71,13 +71,26 @@ from x_service import (
 )
 from xrocket_service import (
     FAILED_STATUSES as XROCKET_FAILED_STATUSES,
+    INVOICE_EXPIRED_STATUSES as XROCKET_INVOICE_EXPIRED_STATUSES,
+    INVOICE_PAID_STATUSES as XROCKET_INVOICE_PAID_STATUSES,
     SUCCESS_STATUSES as XROCKET_SUCCESS_STATUSES,
+    credit_paid_deposit_invoice,
     execute_xrocket_payout,
     get_xrocket_settings,
+    mark_deposit_invoice_status,
     notify_user_xrocket_paid,
     notify_user_xrocket_refunded,
     should_auto_payout_xrocket,
     verify_xrocket_webhook_signature,
+)
+from promo_service import PromoRedeemError, redeem_promo_code
+from tm_shop_service import (
+    TMShopError,
+    buy_reward_booster,
+    buy_streak_freeze,
+    get_tm_shop_state,
+    open_mystery_crate,
+    swap_tm_to_usdt,
 )
 from ads_service import (
     get_user_ads_status,
@@ -176,6 +189,15 @@ def _server_now_iso() -> str:
 
 
 def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
+    boost_exp = user.get("boost_expires_at")
+    if boost_exp is not None and boost_exp.tzinfo is None:
+        boost_exp = boost_exp.replace(tzinfo=timezone.utc)
+    raw_boost_pct = int(user.get("boost_pct") or 0)
+    boost_active = bool(
+        boost_exp is not None
+        and boost_exp > datetime.now(timezone.utc)
+        and raw_boost_pct > 0
+    )
     return {
         "user_id": int(user["user_id"]),
         "username": user.get("username"),
@@ -186,6 +208,10 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
         "tm_total_earned": float(Decimal(user.get("tm_total_earned") or 0)),
         "streak_days": int(user.get("streak_days") or 0),
         "best_streak": int(user.get("best_streak") or 0),
+        "streak_freezes": int(user.get("streak_freezes") or 0),
+        "boost_pct": raw_boost_pct if boost_active else 0,
+        "boost_expires_at": _iso_utc(boost_exp) if boost_active else None,
+        "boost_active": boost_active,
         "wallet_bep20": user.get("wallet_bep20"),
         "binance_uid": user.get("binance_uid"),
         "tasks_completed_count": int(user.get("tasks_completed_count", 0)),
@@ -331,6 +357,14 @@ class TikTokConnectStartRequest(BaseModel):
     username: str
 
 
+class TMSwapRequest(BaseModel):
+    tm_amount: int | float | str
+
+
+class PromoRedeemRequest(BaseModel):
+    code: str
+
+
 # ------------------------------------------------------------------
 # Router Factory
 # ------------------------------------------------------------------
@@ -387,6 +421,7 @@ def create_miniapp_router(
             "xrocket_min_withdraw": float(xr_cfg["min_withdraw"]),
             "xrocket_fee_pct": float(xr_cfg["fee_value"]),
             "xrocket_payout_mode": str(xr_cfg.get("payout_mode") or "auto_guarded"),
+            "tm_shop_enabled": settings.get("tm_shop_enabled", "true").lower() == "true",
             "miniapp_force_join_enabled": settings.get("miniapp_force_join_enabled", "true").lower() == "true",
         }
 
@@ -1705,6 +1740,91 @@ def create_miniapp_router(
                 content={"ok": False, "message": exc.message},
             )
 
+    # --------------------------------------------------------------
+    # Phase F-1: TM Token Shop, Exchange Vault & Promo Codes
+    # --------------------------------------------------------------
+    @api_router.get("/tm-shop")
+    async def api_get_tm_shop(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        return await get_tm_shop_state(db, int(user["user_id"]))
+
+    @api_router.post("/tm-shop/buy-freeze")
+    async def api_tm_shop_buy_freeze(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await buy_streak_freeze(db, int(user["user_id"]))
+            return JSONResponse(status_code=200, content=res)
+        except TMShopError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "detail": exc.message, "message": exc.message},
+            )
+
+    @api_router.post("/tm-shop/buy-booster")
+    async def api_tm_shop_buy_booster(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await buy_reward_booster(db, int(user["user_id"]))
+            return JSONResponse(status_code=200, content=res)
+        except TMShopError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "detail": exc.message, "message": exc.message},
+            )
+
+    @api_router.post("/tm-shop/open-crate")
+    async def api_tm_shop_open_crate(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            res = await open_mystery_crate(db, int(user["user_id"]))
+            return JSONResponse(status_code=200, content=res)
+        except TMShopError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "detail": exc.message, "message": exc.message},
+            )
+
+    @api_router.post("/tm-shop/swap")
+    async def api_tm_shop_swap(
+        body: TMSwapRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        try:
+            tm_int = int(float(str(body.tm_amount).strip()))
+        except (TypeError, ValueError):
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "detail": "Invalid TM amount.", "message": "Invalid TM amount."},
+            )
+        try:
+            res = await swap_tm_to_usdt(db, int(user["user_id"]), tm_int)
+            return JSONResponse(status_code=200, content=res)
+        except TMShopError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "detail": exc.message, "message": exc.message},
+            )
+
+    @api_router.post("/promo/redeem")
+    async def api_promo_redeem(
+        body: PromoRedeemRequest,
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        device_id = _resolve_request_device_id(request, user)
+        try:
+            res = await redeem_promo_code(db, int(user["user_id"]), body.code, device_id)
+            return JSONResponse(status_code=200, content=res)
+        except PromoRedeemError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"ok": False, "detail": exc.message, "message": exc.message},
+            )
+
     @api_router.patch("/notifications/preferences")
     async def api_update_notification_prefs(
         request: Request,
@@ -1843,6 +1963,63 @@ def create_miniapp_router(
         if not isinstance(body, dict):
             return JSONResponse(status_code=200, content={"ok": True, "ignored": "non_object"})
 
+        # Branch 1: xRocket Pay API v1 Invoice Webhook (Client Deposit Top-Ups)
+        event_type = str(body.get("type") or body.get("event") or "").strip().lower()
+        data_obj = body.get("data") if isinstance(body.get("data"), dict) else body
+        inv_client_id = str(
+            data_obj.get("clientInvoiceId")
+            or data_obj.get("client_invoice_id")
+            or body.get("clientInvoiceId")
+            or body.get("client_invoice_id")
+            or ""
+        ).strip() or None
+        inv_external_id = str(
+            data_obj.get("invoiceId")
+            or data_obj.get("invoice_id")
+            or (data_obj.get("id") if "invoice" in event_type else "")
+            or body.get("invoiceId")
+            or body.get("invoice_id")
+            or ""
+        ).strip() or None
+
+        is_invoice_event = (
+            "invoice" in event_type
+            or bool(inv_client_id and inv_client_id.startswith("tm_dep_"))
+            or bool(data_obj.get("clientInvoiceId") or body.get("clientInvoiceId"))
+            or bool(data_obj.get("invoiceId") or body.get("invoiceId"))
+        )
+        if is_invoice_event:
+            top_event_id = str(body.get("id") or data_obj.get("paymentId") or "").strip() or None
+            inv_status = str(
+                data_obj.get("status")
+                or data_obj.get("event")
+                or body.get("status")
+                or ""
+            ).strip().lower()
+            if not inv_status and "." in event_type:
+                inv_status = event_type.rsplit(".", 1)[-1]
+            if not inv_status and "_" in event_type:
+                inv_status = event_type.rsplit("_", 1)[-1]
+
+            if inv_status in XROCKET_INVOICE_PAID_STATUSES or "pay" in event_type or "paid" in event_type:
+                await credit_paid_deposit_invoice(
+                    db=db,
+                    order_bot=order_bot,
+                    main_bot=bot,
+                    client_invoice_id=inv_client_id,
+                    external_invoice_id=inv_external_id,
+                    webhook_event_id=top_event_id,
+                )
+            elif inv_status in XROCKET_INVOICE_EXPIRED_STATUSES:
+                await mark_deposit_invoice_status(
+                    db=db,
+                    new_status="expired" if "expir" in inv_status else "cancelled",
+                    client_invoice_id=inv_client_id,
+                    external_invoice_id=inv_external_id,
+                )
+            return JSONResponse(status_code=200, content={"ok": True, "handled": "invoice"})
+
+        # Branch 2: xRocket Worker Auto-Payout Webhook
         data = body
         if isinstance(body.get("data"), dict):
             data = body["data"]
