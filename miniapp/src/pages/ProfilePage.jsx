@@ -36,6 +36,7 @@ import { formatShortDate, formatUsdt } from "../lib/time";
 import { RollingNumber } from "../components/RollingNumber";
 import { TikTokLogo } from "../components/BrandIcons";
 import { Icon3D } from "../components/Icon3D";
+import { AccountHealthCard } from "../components/AccountHealthCard";
 import { NotificationPrefsCard } from "../components/NotificationPrefsCard";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -406,6 +407,9 @@ export function ProfilePage({
           </p>
         </div>
       </motion.section>
+
+      {/* 1.25 Account Health & Active Telegram Retention Holds */}
+      <AccountHealthCard />
 
       {/* 1.5 Connected X (Twitter) Account Card */}
       {xTasksEnabled && (

@@ -1285,6 +1285,23 @@ async def cb_task_verify(
             await _render_tasks_screen(callback, db, bot, page=0)
             return
 
+        if str(result.get("platform") or "telegram").lower() == "telegram" and int(result.get("stay_hours") or 0) > 0:
+            try:
+                from retention_watcher_service import register_retention_watch
+
+                await register_retention_watch(
+                    db=db,
+                    user_id=user_id,
+                    task_id=task_id,
+                    client_order_id=result.get("client_order_id"),
+                    chat_id=str(result.get("chat_id") or ""),
+                    task_title=str(result.get("title") or ""),
+                    reward_usdt=result["reward"],
+                    retention_hours=int(result.get("stay_hours") or 24),
+                )
+            except Exception as exc:
+                logger.debug("register_retention_watch failed in bot handler for task %s: %s", task_id, exc)
+
         if user.get("primary_device_id"):
             try:
                 await db.record_task_device_claim(

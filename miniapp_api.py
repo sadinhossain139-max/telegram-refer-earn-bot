@@ -914,6 +914,29 @@ def create_miniapp_router(
             "streak": bool(user.get("notify_streak", True)),
         }
 
+        try:
+            max_w_val = max(1, int(await db.get_setting("antileave_max_warnings", "5")))
+        except Exception:
+            max_w_val = 5
+        try:
+            assert db.pool is not None
+            active_hold_count = int(
+                (
+                    await db.pool.fetchval(
+                        """
+                        SELECT COUNT(*)::INT FROM task_retention_watches
+                        WHERE user_id = $1 AND status = 'watching' AND expires_at > NOW()
+                        """,
+                        user_id,
+                    )
+                )
+                or 0
+            )
+        except Exception:
+            active_hold_count = 0
+
+        warn_cnt = int(user.get("warning_count") or user.get("warnings_count") or 0)
+
         return {
             "device_id": device_id,
             "user": _serialize_user(user),
@@ -921,7 +944,10 @@ def create_miniapp_router(
             "tm_balance": float(Decimal(user.get("tm_balance") or 0)),
             "streak": streak_status,
             "notification_prefs": notification_prefs,
-            "warnings": int(user.get("warnings_count", 0)),
+            "warnings": warn_cnt,
+            "warning_count": warn_cnt,
+            "max_warnings": max_w_val,
+            "active_hold_count": active_hold_count,
             "wallet_bep20": user.get("wallet_bep20"),
             "binance_uid": user.get("binance_uid"),
             "payment_methods": public_settings.get("payment_methods"),
@@ -1234,6 +1260,24 @@ def create_miniapp_router(
                     status_code=409,
                     content={"joined": True, "message": "Task already completed or no longer available."},
                 )
+
+            # 4a. Register Telegram Anti-Leave retention watch
+            if str(result.get("platform") or "telegram").lower() == "telegram" and int(result.get("stay_hours") or 0) > 0:
+                try:
+                    from retention_watcher_service import register_retention_watch
+
+                    await register_retention_watch(
+                        db=db,
+                        user_id=user_id,
+                        task_id=task_id,
+                        client_order_id=result.get("client_order_id"),
+                        chat_id=str(result.get("chat_id") or ""),
+                        task_title=str(result.get("title") or ""),
+                        reward_usdt=result["reward"],
+                        retention_hours=int(result.get("stay_hours") or 24),
+                    )
+                except Exception as exc:
+                    logger.debug("register_retention_watch failed for task %s: %s", task_id, exc)
 
             # 4b. Record persistent device claim lock for this task
             if device_id:
@@ -2211,6 +2255,27 @@ def create_miniapp_router(
                     await pubsub.aclose()
                 except Exception:
                     pass
+
+    # --------------------------------------------------------------
+    # Phase F-3: Weekly Sprint Leaderboard & Account Health
+    # --------------------------------------------------------------
+    @api_router.get("/sprint/leaderboard")
+    async def api_sprint_leaderboard(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        from sprint_service import get_sprint_leaderboard
+
+        user_id = int(user["user_id"])
+        return await get_sprint_leaderboard(db, viewer_user_id=user_id)
+
+    @api_router.get("/account-health")
+    async def api_account_health(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        from retention_watcher_service import get_user_account_health
+
+        user_id = int(user["user_id"])
+        return await get_user_account_health(db, user_id)
 
     root_router.include_router(api_router)
     return root_router

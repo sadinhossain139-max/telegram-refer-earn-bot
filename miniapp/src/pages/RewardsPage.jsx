@@ -30,6 +30,7 @@ import { DailyStreakCard } from "../components/DailyStreakCard";
 import { PromoCodeCard } from "../components/PromoCodeCard";
 import { TMShopTab } from "../components/TMShopTab";
 import { WatchEarnCard } from "../components/WatchEarnCard";
+import { WeeklySprintTab } from "../components/WeeklySprintTab";
 import { XBrandIcon } from "../components/XConnectModal";
 
 const SUB_TABS = [
@@ -130,6 +131,7 @@ export function RewardsPage({
   const [commLogsOpen, setCommLogsOpen] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
 
+  const [rankMode, setRankMode] = useState("sprint"); // 'sprint' | 'alltime'
   const [lbCategory, setLbCategory] = useState("earners");
   const [lbRefreshing, setLbRefreshing] = useState(false);
 
@@ -954,11 +956,47 @@ export function RewardsPage({
         </div>
       )}
 
-      {/* ================= SUB-TAB C: RANK (LEADERBOARD) ================= */}
+      {/* ================= SUB-TAB C: RANK (WEEKLY SPRINT + ALL-TIME) ================= */}
       {subTab === "rank" && (
-        <div className="space-y-4 pb-20">
-          {/* Leaderboard 3D Hero Banner */}
-          <section className="tm-hero-gradient p-4">
+        <div className="space-y-4">
+          {/* Weekly Sprint vs All-Time Mode Switcher */}
+          <div className="tm-segmented-bar p-1 grid grid-cols-2 gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                haptic("selection");
+                setRankMode("sprint");
+              }}
+              className={`py-2 px-2 rounded-xl text-[11.5px] font-extrabold transition-all ${
+                rankMode === "sprint"
+                  ? "tm-segmented-active text-[#05110E]"
+                  : "text-[var(--tm-text-secondary)]"
+              }`}
+            >
+              🏆 Weekly Sprint
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                haptic("selection");
+                setRankMode("alltime");
+              }}
+              className={`py-2 px-2 rounded-xl text-[11.5px] font-extrabold transition-all ${
+                rankMode === "alltime"
+                  ? "tm-segmented-active text-[#05110E]"
+                  : "text-[var(--tm-text-secondary)]"
+              }`}
+            >
+              👑 All-Time Hall
+            </button>
+          </div>
+
+          {rankMode === "sprint" ? (
+            <WeeklySprintTab />
+          ) : (
+            <div className="space-y-4 pb-20">
+              {/* Leaderboard 3D Hero Banner */}
+              <section className="tm-hero-gradient p-4">
             <div className="pointer-events-none absolute -top-10 -right-8 w-36 h-36 rounded-full bg-gold/20 blur-2xl" />
             <div className="relative z-10 flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1 space-y-1">
@@ -1183,6 +1221,8 @@ export function RewardsPage({
                   </button>
                 </div>
               </div>
+            </div>
+          )}
             </div>
           )}
         </div>

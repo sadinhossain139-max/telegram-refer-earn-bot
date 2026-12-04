@@ -125,6 +125,19 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "order_deposit_presets_csv": "5,10,25,50,100",
     "order_deposit_bonus_pct": "0",
     "order_invoice_expiry_minutes": "60",
+    # Phase F-3: Telegram Anti-Leave Watcher, Account Health & Weekly Sprint
+    "antileave_enabled": "true",
+    "antileave_check_interval_minutes": "60",
+    "antileave_max_warnings": "5",
+    "antileave_reopen_slot": "true",
+    "antileave_restrict_on_max": "true",
+    "sprint_enabled": "true",
+    "sprint_timezone": "UTC",
+    "sprint_auto_xrocket_payout": "true",
+    "sprint_min_ref_score": "3",
+    "sprint_min_miner_score": "5",
+    "sprint_ref_prizes_json": '{"1":{"type":"usdt","amount":3.0},"2":{"type":"usdt","amount":2.0},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}',
+    "sprint_miner_prizes_json": '{"1":{"type":"usdt","amount":2.5},"2":{"type":"usdt","amount":1.5},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}',
 }
 
 
@@ -177,6 +190,7 @@ class Database:
         await self.run_phase_bc1_migration()
         await self.run_phase_f1_migration()
         await self.run_phase_f2_migration()
+        await self.run_phase_f3_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -926,6 +940,102 @@ class Database:
             logger.info("Phase F-2 database migration verified.")
         except Exception as exc:
             logger.warning("Phase F-2 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_f3_migration(self) -> None:
+        """Safely apply Phase F-3 Anti-Leave Watcher, Account Health & Weekly Sprint schema."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS warning_count INT DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS max_warnings_reached_at TIMESTAMPTZ",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS clawback_total_usdt NUMERIC(14, 4) DEFAULT 0",
+            """
+            CREATE TABLE IF NOT EXISTS task_retention_watches (
+                id              BIGSERIAL PRIMARY KEY,
+                user_id         BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                task_id         BIGINT NOT NULL,
+                client_order_id BIGINT,
+                chat_id         TEXT NOT NULL,
+                task_title      TEXT,
+                reward_usdt     NUMERIC(14, 4) NOT NULL,
+                retention_hours INT NOT NULL DEFAULT 24,
+                joined_at       TIMESTAMPTZ DEFAULT NOW(),
+                expires_at      TIMESTAMPTZ NOT NULL,
+                last_checked_at TIMESTAMPTZ,
+                status          TEXT DEFAULT 'watching',
+                clawback_at     TIMESTAMPTZ,
+                UNIQUE (user_id, task_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_retention_watching ON task_retention_watches (status, expires_at, last_checked_at)",
+            """
+            CREATE TABLE IF NOT EXISTS user_warnings_log (
+                id            BIGSERIAL PRIMARY KEY,
+                user_id       BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                reason        TEXT NOT NULL,
+                task_id       BIGINT,
+                clawback_usdt NUMERIC(14, 4) DEFAULT 0,
+                note          TEXT,
+                pardoned      BOOLEAN DEFAULT FALSE,
+                created_at    TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_warnings_user_date ON user_warnings_log (user_id, created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS weekly_sprints (
+                id              BIGSERIAL PRIMARY KEY,
+                week_key        TEXT UNIQUE NOT NULL,
+                starts_at       TIMESTAMPTZ NOT NULL,
+                ends_at         TIMESTAMPTZ NOT NULL,
+                status          TEXT DEFAULT 'active',
+                total_usdt_paid NUMERIC(14, 4) DEFAULT 0,
+                total_tm_paid   NUMERIC(14, 2) DEFAULT 0,
+                finalized_at    TIMESTAMPTZ,
+                created_at      TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS weekly_sprint_winners (
+                id                 BIGSERIAL PRIMARY KEY,
+                sprint_id          BIGINT NOT NULL REFERENCES weekly_sprints(id) ON DELETE CASCADE,
+                category           TEXT NOT NULL,
+                rank               INT NOT NULL,
+                user_id            BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                score              INT NOT NULL,
+                prize_type         TEXT NOT NULL,
+                prize_amount       NUMERIC(14, 4) NOT NULL,
+                payout_method      TEXT,
+                payout_status      TEXT DEFAULT 'pending',
+                external_payout_id TEXT,
+                paid_at            TIMESTAMPTZ,
+                UNIQUE (sprint_id, category, rank),
+                UNIQUE (sprint_id, category, user_id)
+            )
+            """,
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('antileave_enabled', 'true'),
+                ('antileave_check_interval_minutes', '60'),
+                ('antileave_max_warnings', '5'),
+                ('antileave_reopen_slot', 'true'),
+                ('antileave_restrict_on_max', 'true'),
+                ('sprint_enabled', 'true'),
+                ('sprint_timezone', 'UTC'),
+                ('sprint_auto_xrocket_payout', 'true'),
+                ('sprint_min_ref_score', '3'),
+                ('sprint_min_miner_score', '5'),
+                ('sprint_ref_prizes_json', '{"1":{"type":"usdt","amount":3.0},"2":{"type":"usdt","amount":2.0},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}'),
+                ('sprint_miner_prizes_json', '{"1":{"type":"usdt","amount":2.5},"2":{"type":"usdt","amount":1.5},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase F-3 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase F-3 auto-migration skipped/failed: %s", exc)
 
     async def close(self) -> None:
         set_realtime_redis(None)

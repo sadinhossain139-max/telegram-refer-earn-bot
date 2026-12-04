@@ -25,6 +25,8 @@ from miniapp_api import BannedUserError, create_miniapp_router
 from monitor import monitor_router, run_leave_monitor_worker
 from order_api import create_order_router
 from order_bot import order_router
+from retention_watcher_service import run_antileave_watcher_loop
+from sprint_service import run_weekly_sprint_loop
 from streak_service import run_streak_reminder_scheduler
 from verify_web import create_verify_router
 
@@ -107,6 +109,8 @@ dp["order_bot"] = order_bot
 monitor_task: Optional[asyncio.Task] = None
 streak_reminder_task: Optional[asyncio.Task] = None
 broadcast_scheduler_task: Optional[asyncio.Task] = None
+antileave_watcher_task: Optional[asyncio.Task] = None
+weekly_sprint_task: Optional[asyncio.Task] = None
 validated_secret: Optional[str] = _validated_webhook_secret(config.webhook_secret)
 order_webhook_secret: Optional[str] = _derive_order_webhook_secret(validated_secret)
 
@@ -167,7 +171,7 @@ async def _register_order_chat_menu_button() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global monitor_task, streak_reminder_task, broadcast_scheduler_task
+    global monitor_task, streak_reminder_task, broadcast_scheduler_task, antileave_watcher_task, weekly_sprint_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
@@ -226,10 +230,18 @@ async def lifespan(_app: FastAPI):
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
     broadcast_scheduler_task = asyncio.create_task(run_broadcast_scheduler(bot, db))
+    antileave_watcher_task = asyncio.create_task(run_antileave_watcher_loop(bot, db))
+    weekly_sprint_task = asyncio.create_task(run_weekly_sprint_loop(bot, db))
     try:
         yield
     finally:
-        for bg_task in (monitor_task, streak_reminder_task, broadcast_scheduler_task):
+        for bg_task in (
+            monitor_task,
+            streak_reminder_task,
+            broadcast_scheduler_task,
+            antileave_watcher_task,
+            weekly_sprint_task,
+        ):
             if bg_task:
                 bg_task.cancel()
                 try:
@@ -239,6 +251,8 @@ async def lifespan(_app: FastAPI):
         monitor_task = None
         streak_reminder_task = None
         broadcast_scheduler_task = None
+        antileave_watcher_task = None
+        weekly_sprint_task = None
         # IMPORTANT: Do NOT call bot.delete_webhook() on shutdown.
         # On Render zero-downtime deploys, the old container shuts down AFTER the new
         # container starts, which would wipe the active webhook to "".
@@ -388,7 +402,7 @@ async def serve_verify_miniapp_root():
 
 
 async def run_polling() -> None:
-    global monitor_task, streak_reminder_task, broadcast_scheduler_task
+    global monitor_task, streak_reminder_task, broadcast_scheduler_task, antileave_watcher_task, weekly_sprint_task
     await db.connect()
     await db.warm_ip_seen_cache()
     _check_mini_app_url()
@@ -398,6 +412,8 @@ async def run_polling() -> None:
     monitor_task = asyncio.create_task(run_leave_monitor_worker(bot, db))
     streak_reminder_task = asyncio.create_task(run_streak_reminder_scheduler(bot, db))
     broadcast_scheduler_task = asyncio.create_task(run_broadcast_scheduler(bot, db))
+    antileave_watcher_task = asyncio.create_task(run_antileave_watcher_loop(bot, db))
+    weekly_sprint_task = asyncio.create_task(run_weekly_sprint_loop(bot, db))
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         if order_bot is not None and order_dp is not None:
@@ -411,7 +427,13 @@ async def run_polling() -> None:
             logger.info("Starting bot in local polling mode...")
             await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
-        for bg_task in (monitor_task, streak_reminder_task, broadcast_scheduler_task):
+        for bg_task in (
+            monitor_task,
+            streak_reminder_task,
+            broadcast_scheduler_task,
+            antileave_watcher_task,
+            weekly_sprint_task,
+        ):
             if bg_task:
                 bg_task.cancel()
                 try:
@@ -421,6 +443,8 @@ async def run_polling() -> None:
         monitor_task = None
         streak_reminder_task = None
         broadcast_scheduler_task = None
+        antileave_watcher_task = None
+        weekly_sprint_task = None
         await bot.session.close()
         if order_bot is not None:
             await order_bot.session.close()

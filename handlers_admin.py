@@ -182,6 +182,10 @@ class AdminStates(StatesGroup):
     # Phase F-2: Client Deposits & Wallets FSM states
     order_dep_edit_setting = State()
     order_dep_adjust_balance = State()
+    # Phase F-3: Anti-Leave & Weekly Sprint Hub FSM states
+    antileave_max_warnings_input = State()
+    sprint_edit_prizes = State()
+    sprint_edit_min_scores = State()
 
 
 # ------------------------------------------------------------------
@@ -319,6 +323,10 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             [
                 btn("TM Shop & Swap", callback_data="admin:tmshop", style="success", emoji_key="coin"),
                 btn("Promo Codes", callback_data="admin:promos", style="primary", emoji_key="gift"),
+            ],
+            [
+                btn("Weekly Sprint Hub", callback_data="admin:sprint", style="success", emoji_key="trophy"),
+                btn("Anti-Leave & Health", callback_data="admin:antileave", style="danger", emoji_key="shield"),
             ],
             [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
@@ -6548,6 +6556,16 @@ async def _render_antifraud_hub(message: Message, db: Database) -> None:
     rows.append(
         [
             btn(
+                "Anti-Leave & Health Hub",
+                callback_data="admin:antileave",
+                style="danger",
+                emoji_key="shield",
+            )
+        ]
+    )
+    rows.append(
+        [
+            btn(
                 f"Inspect Flagged Accounts ({stats['duplicate_users']})",
                 callback_data="admin:af:flagged:0",
                 style="primary",
@@ -9342,6 +9360,507 @@ async def msg_admin_order_dep_adjust_balance(
         reply_markup=kb,
         disable_web_page_preview=True,
     )
+
+
+# =============================================================================
+# Phase F-3A: Anti-Leave & Account Health Admin Hub (`admin:antileave`)
+# =============================================================================
+async def _build_antileave_hub_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    from retention_watcher_service import get_antileave_admin_stats
+
+    settings = await db.get_all_settings()
+    stats = await get_antileave_admin_stats(db)
+
+    enabled = str(settings.get("antileave_enabled", "true")).strip().lower() == "true"
+    reopen = str(settings.get("antileave_reopen_slot", "true")).strip().lower() == "true"
+    restrict = str(settings.get("antileave_restrict_on_max", "true")).strip().lower() == "true"
+    max_w = stats["max_warnings"]
+
+    text = (
+        f"{e('shield')} <b>Anti-Leave &amp; Account Health Hub</b>\n\n"
+        f"<blockquote>"
+        f"👁 <b>Active Retention Watches:</b> <code>{stats['active_watches']:,}</code>\n"
+        f"✅ <b>Passed (Last 24h):</b> <code>{stats['passed_24h']:,}</code>\n"
+        f"💸 <b>Early Leaves Clawed Back:</b> <code>{stats['clawed_back_total']:,}</code> "
+        f"(<code>${stats['clawed_back_usdt']:.4f} USDT</code>)\n"
+        f"🚫 <b>Restricted Users ({max_w}/{max_w} Warnings):</b> <code>{stats['restricted_users']:,}</code>\n"
+        f"🛡 <b>Bot-Removed Skipped (Safe):</b> <code>{stats['skipped_bot_removed']:,}</code>\n"
+        f"────────────────────\n"
+        f"⚡ <b>Watcher:</b> <b>{'ON' if enabled else 'OFF'}</b> | "
+        f"<b>Reopen Slot:</b> <b>{'ON' if reopen else 'OFF'}</b>\n"
+        f"🔒 <b>Restrict at Max:</b> <b>{'ON' if restrict else 'OFF'}</b> | "
+        f"<b>Max Warnings:</b> <code>{max_w}</code>"
+        f"</blockquote>\n\n"
+        f"Monitor Telegram channel hold timers, claw back early leavers, and pardon warned accounts:"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Anti-Leave Watcher: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:al:toggle:antileave_enabled",
+                    style="success" if enabled else "danger",
+                    emoji_key="shield",
+                ),
+                btn(
+                    f"Reopen Slot: {'ON' if reopen else 'OFF'}",
+                    callback_data="admin:al:toggle:antileave_reopen_slot",
+                    style="success" if reopen else "danger",
+                    emoji_key="refresh",
+                ),
+            ],
+            [
+                btn(
+                    f"Restrict at Max: {'ON' if restrict else 'OFF'}",
+                    callback_data="admin:al:toggle:antileave_restrict_on_max",
+                    style="success" if restrict else "danger",
+                    emoji_key="ban",
+                ),
+                btn(
+                    f"Max Warnings ({max_w})",
+                    callback_data="admin:al:max_warnings",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    "Run Watcher Scan Now ⚡",
+                    callback_data="admin:al:scan_now",
+                    style="primary",
+                    emoji_key="rocket",
+                ),
+                btn(
+                    "Warned Users & Pardon",
+                    callback_data="admin:al:warned",
+                    style="primary",
+                    emoji_key="users",
+                ),
+            ],
+            [
+                btn("Back to Anti-Fraud", callback_data="admin:af", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:antileave")
+async def cb_admin_antileave_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_antileave_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:al:toggle:"))
+async def cb_admin_al_toggle(callback: CallbackQuery, db: Database) -> None:
+    key = callback.data.split(":", 3)[-1]
+    if key not in ("antileave_enabled", "antileave_reopen_slot", "antileave_restrict_on_max"):
+        await callback.answer("Invalid setting.", show_alert=True)
+        return
+    cur = (await db.get_setting(key, "true")).strip().lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting(key, new_val)
+    if callback.message:
+        text, kb = await _build_antileave_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Updated to {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data == "admin:al:max_warnings")
+async def cb_admin_al_max_warnings(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.set_state(AdminStates.antileave_max_warnings_input)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Set 3", callback_data="admin:al:setmax:3", style="primary"),
+                btn("Set 5", callback_data="admin:al:setmax:5", style="success"),
+                btn("Set 7", callback_data="admin:al:setmax:7", style="primary"),
+            ],
+            [btn("Cancel", callback_data="admin:antileave", style="danger", emoji_key="back")],
+        ]
+    )
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('edit')} <b>Set Max Early-Leave Warnings</b>\n\n"
+            f"Tap a quick preset below or send any number from <code>1</code> to <code>20</code>:",
+            kb,
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:al:setmax:"))
+async def cb_admin_al_setmax_preset(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    val = callback.data.split(":")[-1]
+    if val.isdigit() and 1 <= int(val) <= 20:
+        await db.set_setting("antileave_max_warnings", val)
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_antileave_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Max warnings set to {val}.")
+
+
+@admin_router.message(AdminStates.antileave_max_warnings_input)
+async def msg_admin_al_max_warnings(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or not (1 <= int(raw) <= 20):
+        await message.answer("⚠️ Please send a whole number between <code>1</code> and <code>20</code>.")
+        return
+    await db.set_setting("antileave_max_warnings", raw)
+    await state.clear()
+    text, kb = await _build_antileave_hub_view(db)
+    await message.answer(
+        f"{e('check')} <b>Max warnings set to <code>{raw}</code>.</b>\n\n{text}",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+@admin_router.callback_query(F.data == "admin:al:scan_now")
+async def cb_admin_al_scan_now(
+    callback: CallbackQuery, db: Database, bot: Bot
+) -> None:
+    from retention_watcher_service import run_antileave_watcher_tick
+
+    await callback.answer("Running Anti-Leave watcher scan...", show_alert=False)
+    res = await run_antileave_watcher_tick(db, bot)
+    if callback.message:
+        text, kb = await _build_antileave_hub_view(db)
+        summary = (
+            f"⚡ <b>Scan Complete:</b> Checked <code>{res['checked']}</code> | "
+            f"Passed <code>{res['passed']}</code> | Clawed Back <code>{res['clawed_back']}</code> | "
+            f"Skipped <code>{res['skipped_bot_removed']}</code>\n\n"
+        )
+        await _safe_edit(callback.message, summary + text, kb)
+
+
+@admin_router.callback_query(F.data == "admin:al:warned")
+async def cb_admin_al_warned_list(callback: CallbackQuery, db: Database) -> None:
+    from retention_watcher_service import list_warned_users
+
+    if not callback.message:
+        return
+    users = await list_warned_users(db, limit=12)
+    max_w = int((await db.get_setting("antileave_max_warnings", "5")) or 5)
+    lines = [f"{e('users')} <b>Warned Users &amp; 1-Tap Pardon</b>\n"]
+    rows = []
+    if not users:
+        lines.append("<blockquote>No users currently have early-leave warnings.</blockquote>")
+    else:
+        for u in users:
+            uid = int(u["user_id"])
+            uname = (u.get("username") or "").strip().lstrip("@")
+            who = f"@{uname}" if uname else f"ID {uid}"
+            wc = int(u.get("warning_count") or 0)
+            cb_usdt = Decimal(u.get("clawback_total_usdt") or 0)
+            lines.append(
+                f"• <b>{escape(who)}</b> (<code>{uid}</code>) — "
+                f"<code>{wc}/{max_w}</code> warnings • Clawback: <code>${cb_usdt:.4f}</code>"
+            )
+            rows.append([
+                btn(
+                    f"Pardon {who} ({wc}/{max_w} → 0/{max_w})",
+                    callback_data=f"admin:al:pardon:{uid}",
+                    style="success",
+                    emoji_key="check",
+                )
+            ])
+    rows.append([btn("Back to Anti-Leave Hub", callback_data="admin:antileave", style="danger", emoji_key="back")])
+    await _safe_edit(callback.message, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:al:pardon:"))
+async def cb_admin_al_pardon(
+    callback: CallbackQuery, db: Database, bot: Bot
+) -> None:
+    from retention_watcher_service import pardon_user_warnings
+
+    if not callback.from_user:
+        return
+    uid_str = callback.data.split(":")[-1]
+    if not uid_str.isdigit():
+        await callback.answer("Invalid user.", show_alert=True)
+        return
+    uid = int(uid_str)
+    pardoned = await pardon_user_warnings(db, uid, callback.from_user.id)
+    if not pardoned:
+        await callback.answer("User not found.", show_alert=True)
+        return
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=(
+                f"{e('check')} <b>Account Health Restored!</b>\n\n"
+                f"An administrator has pardoned your account warnings (<code>0/5</code>). "
+                f"Please stay subscribed to task channels for the full hold period going forward."
+            ),
+        )
+    except Exception:
+        pass
+    await callback.answer("User pardoned & warnings reset to 0!")
+    await cb_admin_al_warned_list(callback, db)
+
+
+# =============================================================================
+# Phase F-3B: Weekly Referral & Miner Sprint Admin Hub (`admin:sprint`)
+# =============================================================================
+def _fmt_countdown(seconds: int) -> str:
+    sec = max(0, int(seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, _ = divmod(rem, 60)
+    return f"{days}d {hours}h {mins}m"
+
+
+async def _build_sprint_hub_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    from sprint_service import get_sprint_leaderboard
+
+    settings = await db.get_all_settings()
+    board = await get_sprint_leaderboard(db)
+
+    enabled = str(settings.get("sprint_enabled", "true")).strip().lower() == "true"
+    auto_xr = str(settings.get("sprint_auto_xrocket_payout", "true")).strip().lower() == "true"
+    cd = _fmt_countdown(board["seconds_remaining"])
+
+    top_ref_lines = (
+        "\n".join(
+            f"  #{r['rank']} {escape(r['display_name'])} — <code>{r['score']}</code> refs"
+            for r in board["referrers"][:3]
+        )
+        or "  <i>No organic referrals yet this week</i>"
+    )
+    top_miner_lines = (
+        "\n".join(
+            f"  #{m['rank']} {escape(m['display_name'])} — <code>{m['score']}</code> tasks"
+            for m in board["miners"][:3]
+        )
+        or "  <i>No task completions yet this week</i>"
+    )
+
+    text = (
+        f"🏆 <b>Weekly Referral &amp; Miner Sprint Hub</b>\n\n"
+        f"<blockquote>"
+        f"📅 <b>Active Week:</b> <code>{escape(board['week_key'])}</code>\n"
+        f"⏳ <b>Ends In:</b> <code>{cd}</code>\n"
+        f"🎁 <b>Weekly Prize Pool:</b> <code>${board['total_usdt_pool']:.2f} USDT</code> + "
+        f"<code>{board['total_tm_pool']:,} TM</code>\n"
+        f"⚡ <b>Sprint Status:</b> <b>{'ON' if enabled else 'OFF'}</b> | "
+        f"<b>Auto xRocket Pay:</b> <b>{'ON' if auto_xr else 'OFF'}</b>\n"
+        f"📏 <b>Min Qualifying:</b> <code>{board['min_ref_score']}</code> refs | "
+        f"<code>{board['min_miner_score']}</code> tasks\n"
+        f"────────────────────\n"
+        f"👥 <b>Top 3 Referrers:</b>\n{top_ref_lines}\n"
+        f"⛏️ <b>Top 3 Miners:</b>\n{top_miner_lines}"
+        f"</blockquote>"
+    )
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Weekly Sprint: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:sp:toggle:sprint_enabled",
+                    style="success" if enabled else "danger",
+                    emoji_key="trophy",
+                ),
+                btn(
+                    f"Auto xRocket Pay: {'ON' if auto_xr else 'OFF'}",
+                    callback_data="admin:sp:toggle:sprint_auto_xrocket_payout",
+                    style="success" if auto_xr else "danger",
+                    emoji_key="rocket",
+                ),
+            ],
+            [
+                btn(
+                    "Edit Referrer Prizes",
+                    callback_data="admin:sp:prizes:ref",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+                btn(
+                    "Edit Miner Prizes",
+                    callback_data="admin:sp:prizes:miner",
+                    style="primary",
+                    emoji_key="edit",
+                ),
+            ],
+            [
+                btn(
+                    "Set Min Qualifying Scores",
+                    callback_data="admin:sp:minscores",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+                btn(
+                    "View Past Sprint Winners",
+                    callback_data="admin:sp:past",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+            ],
+            [
+                btn("Refresh", callback_data="admin:sprint", style="primary", emoji_key="refresh"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:sprint")
+async def cb_admin_sprint_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_sprint_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:sp:toggle:"))
+async def cb_admin_sp_toggle(callback: CallbackQuery, db: Database) -> None:
+    key = callback.data.split(":", 3)[-1]
+    if key not in ("sprint_enabled", "sprint_auto_xrocket_payout"):
+        await callback.answer("Invalid setting.", show_alert=True)
+        return
+    cur = (await db.get_setting(key, "true")).strip().lower() == "true"
+    new_val = "false" if cur else "true"
+    await db.set_setting(key, new_val)
+    if callback.message:
+        text, kb = await _build_sprint_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Updated to {'ON' if new_val == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(F.data.startswith("admin:sp:prizes:"))
+async def cb_admin_sp_edit_prizes(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    cat = callback.data.split(":")[-1]
+    await state.set_state(AdminStates.sprint_edit_prizes)
+    await state.update_data(sprint_prize_cat=cat)
+
+    label = "Referrer Sprint" if cat == "ref" else "Miner Sprint"
+    prompt = (
+        f"{e('edit')} <b>Edit {label} Prizes (Ranks 1–10)</b>\n\n"
+        f"Send compact format:\n"
+        f"<code>1:3.0u,2:2.0u,3:1.0u,4-10:150tm</code>\n\n"
+        f"Use <code>u</code> for USDT and <code>tm</code> for TM Tokens."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Cancel", callback_data="admin:sprint", style="danger", emoji_key="back")]]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, prompt, kb)
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.sprint_edit_prizes)
+async def msg_admin_sp_edit_prizes(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    from sprint_service import parse_admin_prize_shortcut
+
+    data = await state.get_data()
+    cat = str(data.get("sprint_prize_cat") or "ref")
+    parsed = parse_admin_prize_shortcut(message.text or "")
+    if not parsed:
+        await message.answer(
+            "⚠️ Invalid format. Example:\n<code>1:3.0u,2:2.0u,3:1.0u,4-10:150tm</code>"
+        )
+        return
+
+    setting_key = "sprint_ref_prizes_json" if cat == "ref" else "sprint_miner_prizes_json"
+    await db.set_setting(setting_key, json.dumps(parsed, separators=(",", ":")))
+    await state.clear()
+    text, kb = await _build_sprint_hub_view(db)
+    await message.answer(
+        f"{e('check')} <b>Sprint prize table updated!</b>\n\n{text}",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+@admin_router.callback_query(F.data == "admin:sp:minscores")
+async def cb_admin_sp_minscores(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.set_state(AdminStates.sprint_edit_min_scores)
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Cancel", callback_data="admin:sprint", style="danger", emoji_key="back")]]
+    )
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            f"{e('settings')} <b>Set Min Qualifying Scores</b>\n\n"
+            f"Send two integers separated by space: <code>MIN_REFS MIN_TASKS</code>\n"
+            f"Example: <code>3 5</code>",
+            kb,
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.sprint_edit_min_scores)
+async def msg_admin_sp_minscores(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    parts = (message.text or "").replace(",", " ").split()
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        await message.answer("⚠️ Send two integers: <code>MIN_REFS MIN_TASKS</code> (e.g. <code>3 5</code>).")
+        return
+    r_min, m_min = max(1, int(parts[0])), max(1, int(parts[1]))
+    await db.set_setting("sprint_min_ref_score", str(r_min))
+    await db.set_setting("sprint_min_miner_score", str(m_min))
+    await state.clear()
+    text, kb = await _build_sprint_hub_view(db)
+    await message.answer(
+        f"{e('check')} <b>Min qualifying scores updated (<code>{r_min}</code> refs, <code>{m_min}</code> tasks).</b>\n\n{text}",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+@admin_router.callback_query(F.data == "admin:sp:past")
+async def cb_admin_sp_past(callback: CallbackQuery, db: Database) -> None:
+    from sprint_service import list_past_sprints
+
+    if not callback.message:
+        return
+    sprints = await list_past_sprints(db, limit=6)
+    lines = [f"🏆 <b>Past Completed Weekly Sprints</b>\n"]
+    if not sprints:
+        lines.append("<blockquote>No completed sprints yet. The current sprint will auto-settle Sunday 23:59 UTC.</blockquote>")
+    else:
+        blocks = []
+        for s in sprints:
+            blocks.append(
+                f"• <b>{escape(str(s['week_key']))}</b> — "
+                f"<code>{int(s.get('winner_count') or 0)}</code> winners • "
+                f"<code>${Decimal(s.get('total_usdt_paid') or 0):.2f} USDT</code> + "
+                f"<code>{int(Decimal(s.get('total_tm_paid') or 0)):,} TM</code>"
+            )
+        lines.append("<blockquote>" + "\n".join(blocks) + "</blockquote>")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Back to Sprint Hub", callback_data="admin:sprint", style="danger", emoji_key="back")]]
+    )
+    await _safe_edit(callback.message, "\n".join(lines), kb)
+    await callback.answer()
+
 
 
 

@@ -275,6 +275,14 @@ export const api = {
       body: JSON.stringify({ code: String(code || "").trim().toUpperCase() }),
     });
   },
+
+  getSprintLeaderboard() {
+    return request("/sprint/leaderboard", { method: "GET" });
+  },
+
+  getAccountHealth() {
+    return request("/account-health", { method: "GET" });
+  },
 };
 
 /**
