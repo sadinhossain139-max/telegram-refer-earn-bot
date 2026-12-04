@@ -9776,24 +9776,38 @@ async def msg_admin_sp_edit_prizes(
 ) -> None:
     from sprint_service import parse_admin_prize_shortcut
 
-    data = await state.get_data()
-    cat = str(data.get("sprint_prize_cat") or "ref")
-    parsed = parse_admin_prize_shortcut(message.text or "")
-    if not parsed:
-        await message.answer(
-            "⚠️ Invalid format. Example:\n<code>1:3.0u,2:2.0u,3:1.0u,4-10:150tm</code>"
-        )
-        return
+    try:
+        data = await state.get_data()
+        cat = str(data.get("sprint_prize_cat") or "ref")
+        parsed = parse_admin_prize_shortcut(message.text or "")
+        if not parsed:
+            await message.answer(
+                "⚠️ Invalid format. Example:\n<code>1:3.0u,2:2.0u,3:1.0u,4-10:150tm</code>"
+            )
+            return
 
-    setting_key = "sprint_ref_prizes_json" if cat == "ref" else "sprint_miner_prizes_json"
-    await db.set_setting(setting_key, json.dumps(parsed, separators=(",", ":")))
-    await state.clear()
-    text, kb = await _build_sprint_hub_view(db)
-    await message.answer(
-        f"{e('check')} <b>Sprint prize table updated!</b>\n\n{text}",
-        reply_markup=kb,
-        disable_web_page_preview=True,
-    )
+        setting_key = "sprint_ref_prizes_json" if cat == "ref" else "sprint_miner_prizes_json"
+        await db.set_setting(setting_key, json.dumps(parsed, separators=(",", ":")))
+        await db.invalidate_settings_cache()
+        await state.clear()
+
+        label = "Referrer Sprint" if cat == "ref" else "Miner Sprint"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Back to Weekly Sprint Hub", callback_data="admin:sprint", style="primary", emoji_key="trophy")]
+            ]
+        )
+        await message.answer(
+            f"{e('check')} <b>{label} prizes updated!</b>\n\n"
+            f"Saved <code>{len(parsed)}</code> rank prize(s) to <code>{setting_key}</code>.",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.exception("Failed to save sprint prizes: %s", exc)
+        await message.answer(
+            f"⚠️ Could not save sprint prizes: <code>{escape(str(exc)[:180])}</code>"
+        )
 
 
 @admin_router.callback_query(F.data == "admin:sp:minscores")

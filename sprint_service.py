@@ -106,8 +106,10 @@ def parse_admin_prize_shortcut(raw_text: str) -> Optional[dict[str, dict[str, An
     result: dict[str, dict[str, Any]] = {}
     for token in txt.replace("\n", ",").split(","):
         token = token.strip()
-        if not token or ":" not in token:
+        if not token:
             continue
+        if ":" not in token:
+            return None
         rank_part, prize_part = token.split(":", 1)
         rank_part = rank_part.strip()
         prize_part = prize_part.strip().lower()
