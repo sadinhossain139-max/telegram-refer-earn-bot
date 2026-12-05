@@ -951,6 +951,65 @@ export function RewardsPage({
                   })
                 )}
               </div>
+
+              {/* Invited Friends List */}
+              <section className="tm-glass-card p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[var(--tm-text-secondary)] flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Invited Friends ({(referrals?.recent || []).length})</span>
+                  </h3>
+                  <span className="text-[11px] font-bold text-emerald-400">
+                    {Number(referrals?.credited_referrals || 0)} / {Number(referrals?.total_referrals || 0)} Verified
+                  </span>
+                </div>
+
+                {(referrals?.recent || []).length === 0 ? (
+                  <p className="text-xs text-[var(--tm-text-secondary)] text-center py-3">
+                    No invited friends yet. Share your link above to start earning!
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {(referrals?.recent || []).map((ref, idx) => {
+                      let statusLabel = "Pending";
+                      let badgeCls =
+                        "bg-amber-400/15 border-amber-400/35 text-amber-400";
+                      if (ref.status === "Credited") {
+                        statusLabel = "Verified ✓";
+                        badgeCls =
+                          "bg-emerald-500/15 border-emerald-400/35 text-emerald-400";
+                      } else if (
+                        ref.status === "Duplicate Device" ||
+                        ref.status === "Duplicate IP"
+                      ) {
+                        statusLabel = "Duplicate Device — Skipped";
+                        badgeCls =
+                          "bg-rose-500/15 border-rose-400/35 text-rose-400";
+                      }
+                      return (
+                        <div
+                          key={`${ref.masked_name}-${idx}`}
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/15 border border-white/10"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[var(--tm-text-primary)] truncate">
+                              {ref.masked_name}
+                            </p>
+                            <p className="text-[10px] text-[var(--tm-text-secondary)]">
+                              {formatShortDate(ref.created_at)}
+                            </p>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-bold shrink-0 ${badgeCls}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             </>
           )}
         </div>

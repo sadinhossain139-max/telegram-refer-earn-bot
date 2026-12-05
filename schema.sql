@@ -832,6 +832,22 @@ INSERT INTO settings (key, value) VALUES
     ('sprint_miner_prizes_json', '{"1":{"type":"usdt","amount":2.5},"2":{"type":"usdt","amount":1.5},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Community & Social Links Settings (Admin-Managed Profile Links)
+-- ------------------------------------------------------------------
+INSERT INTO settings (key, value) VALUES
+    ('link_official_channel', ''),
+    ('link_task_channel', ''),
+    ('link_payouts_channel', ''),
+    ('link_community_group', ''),
+    ('link_support', ''),
+    ('link_youtube', ''),
+    ('link_twitter', ''),
+    ('link_tiktok', ''),
+    ('link_instagram', '')
+ON CONFLICT (key) DO NOTHING;
+
+
 
 
 

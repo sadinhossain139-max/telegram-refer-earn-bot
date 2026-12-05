@@ -187,6 +187,8 @@ class AdminStates(StatesGroup):
     antileave_max_warnings_input = State()
     sprint_edit_prizes = State()
     sprint_edit_min_scores = State()
+    # Community & Social Links Admin Hub
+    community_link_input = State()
 
 
 # ------------------------------------------------------------------
@@ -328,6 +330,9 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             [
                 btn("Weekly Sprint Hub", callback_data="admin:sprint", style="success", emoji_key="trophy"),
                 btn("Anti-Leave & Health", callback_data="admin:antileave", style="danger", emoji_key="shield"),
+            ],
+            [
+                btn("Community & Social Links", callback_data="admin:links", style="primary", emoji_key="channel"),
             ],
             [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
@@ -9875,6 +9880,178 @@ async def cb_admin_sp_past(callback: CallbackQuery, db: Database) -> None:
     )
     await _safe_edit(callback.message, "\n".join(lines), kb)
     await callback.answer()
+
+
+# =============================================================================
+# Community & Social Links Admin Hub (`admin:links`)
+# =============================================================================
+COMMUNITY_LINK_SPECS: list[tuple[str, str, bool]] = [
+    ("link_official_channel", "Official Channel", True),
+    ("link_task_channel", "Task Notice Channel", True),
+    ("link_payouts_channel", "Live Payouts Channel", True),
+    ("link_community_group", "Community Group", True),
+    ("link_support", "Support Contact", True),
+    ("link_youtube", "YouTube", False),
+    ("link_twitter", "X (Twitter)", False),
+    ("link_tiktok", "TikTok", False),
+    ("link_instagram", "Instagram", False),
+]
+COMMUNITY_LINK_MAP: dict[str, tuple[str, bool]] = {
+    k: (label, is_tg) for k, label, is_tg in COMMUNITY_LINK_SPECS
+}
+
+
+def _normalize_community_link(raw: str, is_telegram: bool) -> Optional[str]:
+    """Normalize @username -> https://t.me/username for Telegram links; validate https:// for social links."""
+    val = (raw or "").strip()
+    if not val or val.lower() in ("-", "clear", "none", "off", "remove"):
+        return ""
+    if is_telegram:
+        if val.startswith("@") and len(val) > 1 and " " not in val:
+            return f"https://t.me/{val.lstrip('@')}"
+        if val.lower().startswith("t.me/"):
+            return f"https://{val}"
+        if val.lower().startswith("https://t.me/") or val.lower().startswith("http://t.me/"):
+            return val.replace("http://", "https://", 1)
+        if val.lower().startswith("https://"):
+            return val
+        return None
+    # Social links: require https://
+    if val.lower().startswith("http://"):
+        val = "https://" + val[7:]
+    if val.lower().startswith("https://") and "." in val[8:] and " " not in val:
+        return val
+    return None
+
+
+async def _build_community_links_hub_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    lines = [f"🌐 <b>Community &amp; Social Links Hub</b>\n"]
+    preview_rows = []
+    for key, label, _is_tg in COMMUNITY_LINK_SPECS:
+        val = (settings.get(key) or "").strip()
+        if val:
+            short = val if len(val) <= 38 else val[:35] + "..."
+            preview_rows.append(f"✅ <b>{escape(label)}:</b> <code>{escape(short)}</code>")
+        else:
+            preview_rows.append(f"▫️ <b>{escape(label)}:</b> <i>Hidden (Not Set)</i>")
+
+    lines.append("<blockquote>" + "\n".join(preview_rows) + "</blockquote>\n")
+    lines.append("Tap any item below to set or clear its link in the Mini App Profile:")
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Official Channel", callback_data="admin:links:edit:link_official_channel", style="primary"),
+                btn("Task Notice Channel", callback_data="admin:links:edit:link_task_channel", style="primary"),
+            ],
+            [
+                btn("Live Payouts Channel", callback_data="admin:links:edit:link_payouts_channel", style="primary"),
+                btn("Community Group", callback_data="admin:links:edit:link_community_group", style="primary"),
+            ],
+            [
+                btn("Support Contact", callback_data="admin:links:edit:link_support", style="primary"),
+                btn("YouTube", callback_data="admin:links:edit:link_youtube", style="primary"),
+            ],
+            [
+                btn("X (Twitter)", callback_data="admin:links:edit:link_twitter", style="primary"),
+                btn("TikTok", callback_data="admin:links:edit:link_tiktok", style="primary"),
+            ],
+            [
+                btn("Instagram", callback_data="admin:links:edit:link_instagram", style="primary"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return "\n".join(lines), kb
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:links")
+async def cb_admin_community_links_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.clear()
+    if callback.message:
+        text, kb = await _build_community_links_hub_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data.startswith("admin:links:edit:"))
+async def cb_admin_community_link_edit(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    key = callback.data.split(":", 3)[-1]
+    spec = COMMUNITY_LINK_MAP.get(key)
+    if not spec:
+        await callback.answer("Unknown link setting.", show_alert=True)
+        return
+    label, is_tg = spec
+    cur_val = (await db.get_setting(key, "")).strip()
+
+    await state.set_state(AdminStates.community_link_input)
+    await state.update_data(edit_link_key=key)
+
+    hint = (
+        "Send a Telegram <code>@username</code> or <code>https://t.me/...</code> link."
+        if is_tg
+        else "Send a full <code>https://...</code> URL."
+    )
+    prompt = (
+        f"🌐 <b>Edit {escape(label)}</b>\n\n"
+        f"Current: <code>{escape(cur_val or 'Hidden (Not Set)')}</code>\n\n"
+        f"{hint}\n"
+        f"Send <code>-</code> or <code>clear</code> to hide this link from the Mini App."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[btn("Cancel", callback_data="admin:links", style="danger", emoji_key="back")]]
+    )
+    if callback.message:
+        await _safe_edit(callback.message, prompt, kb)
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.community_link_input)
+async def msg_admin_community_link_input(
+    message: Message, db: Database, state: FSMContext
+) -> None:
+    try:
+        data = await state.get_data()
+        key = str(data.get("edit_link_key") or "")
+        spec = COMMUNITY_LINK_MAP.get(key)
+        if not spec:
+            await state.clear()
+            return
+        label, is_tg = spec
+        normalized = _normalize_community_link(message.text or "", is_telegram=is_tg)
+        if normalized is None:
+            err_hint = (
+                "Use <code>@username</code> or <code>https://t.me/...</code> (or <code>clear</code>)."
+                if is_tg
+                else "Use a valid <code>https://...</code> URL (or <code>clear</code>)."
+            )
+            await message.answer(f"⚠️ Invalid URL format. {err_hint}")
+            return
+
+        await db.set_setting(key, normalized)
+        await db.invalidate_settings_cache()
+        await state.clear()
+
+        status_line = (
+            f"{e('check')} <b>{escape(label)} cleared (hidden).</b>"
+            if not normalized
+            else f"{e('check')} <b>{escape(label)} saved:</b> <code>{escape(normalized)}</code>"
+        )
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Back to Community Links", callback_data="admin:links", style="primary", emoji_key="channel")]
+            ]
+        )
+        await message.answer(status_line, reply_markup=kb, disable_web_page_preview=True)
+    except Exception as exc:
+        logger.exception("Failed saving community link: %s", exc)
+        await message.answer(f"⚠️ Could not save link: <code>{escape(str(exc)[:180])}</code>")
+
 
 
 

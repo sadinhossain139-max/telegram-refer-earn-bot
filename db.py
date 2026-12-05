@@ -138,6 +138,16 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "sprint_min_miner_score": "5",
     "sprint_ref_prizes_json": '{"1":{"type":"usdt","amount":3.0},"2":{"type":"usdt","amount":2.0},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}',
     "sprint_miner_prizes_json": '{"1":{"type":"usdt","amount":2.5},"2":{"type":"usdt","amount":1.5},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}',
+    # Community & Social Links (Admin-Managed Profile Links)
+    "link_official_channel": "",
+    "link_task_channel": "",
+    "link_payouts_channel": "",
+    "link_community_group": "",
+    "link_support": "",
+    "link_youtube": "",
+    "link_twitter": "",
+    "link_tiktok": "",
+    "link_instagram": "",
 }
 
 
@@ -1024,7 +1034,16 @@ class Database:
                 ('sprint_min_ref_score', '3'),
                 ('sprint_min_miner_score', '5'),
                 ('sprint_ref_prizes_json', '{"1":{"type":"usdt","amount":3.0},"2":{"type":"usdt","amount":2.0},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}'),
-                ('sprint_miner_prizes_json', '{"1":{"type":"usdt","amount":2.5},"2":{"type":"usdt","amount":1.5},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}')
+                ('sprint_miner_prizes_json', '{"1":{"type":"usdt","amount":2.5},"2":{"type":"usdt","amount":1.5},"3":{"type":"usdt","amount":1.0},"4":{"type":"tm","amount":250},"5":{"type":"tm","amount":200},"6":{"type":"tm","amount":150},"7":{"type":"tm","amount":150},"8":{"type":"tm","amount":100},"9":{"type":"tm","amount":100},"10":{"type":"tm","amount":100}}'),
+                ('link_official_channel', ''),
+                ('link_task_channel', ''),
+                ('link_payouts_channel', ''),
+                ('link_community_group', ''),
+                ('link_support', ''),
+                ('link_youtube', ''),
+                ('link_twitter', ''),
+                ('link_tiktok', ''),
+                ('link_instagram', '')
             ON CONFLICT (key) DO NOTHING
             """,
         ]
@@ -1215,20 +1234,18 @@ class Database:
         row = await self.pool.fetchrow(
             """
             SELECT
-                COUNT(*) FILTER (
-                    WHERE ip_verified = TRUE
-                      AND ip_is_duplicate = FALSE
-                      AND COALESCE(trust_status, 'organic') <> 'duplicate'
-                )::INT AS total_referrals,
+                COUNT(*)::INT AS raw_total,
                 COUNT(*) FILTER (WHERE referral_credited = TRUE)::INT AS credited_referrals
             FROM users
             WHERE referrer_id = $1
             """,
             user_id,
         )
+        raw_total = int(row["raw_total"] or 0) if row else 0
+        credited = int(row["credited_referrals"] or 0) if row else 0
         return {
-            "total_referrals": row["total_referrals"] if row else 0,
-            "credited_referrals": row["credited_referrals"] if row else 0,
+            "total_referrals": max(raw_total, credited),
+            "credited_referrals": credited,
         }
 
     # ------------------------------------------------------------------

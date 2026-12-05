@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from aiogram import Bot
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -509,9 +510,17 @@ def create_order_router(
         if not client:
             raise HTTPException(status_code=404, detail="Client not found")
 
-        base_url = (config.webhook_base_url or "").strip().rstrip("/")
-        if not base_url:
-            base_url = str(request.base_url).rstrip("/")
+        raw_origin = (config.webhook_url or "").strip()
+        parsed_origin = urlsplit(raw_origin) if raw_origin else None
+        if parsed_origin and parsed_origin.scheme and parsed_origin.netloc:
+            base_url = f"{parsed_origin.scheme}://{parsed_origin.netloc}"
+        else:
+            req_parsed = urlsplit(str(request.base_url))
+            base_url = (
+                f"{req_parsed.scheme}://{req_parsed.netloc}"
+                if req_parsed.scheme and req_parsed.netloc
+                else str(request.base_url).rstrip("/")
+            )
 
         res = await create_xrocket_deposit_invoice(
             db=db,

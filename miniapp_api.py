@@ -225,6 +225,7 @@ def _serialize_user(user: dict[str, Any]) -> dict[str, Any]:
         },
         "ip_verified": bool(user.get("ip_verified", False)),
         "ip_is_duplicate": bool(user.get("ip_is_duplicate", False)),
+        "trust_status": str(user.get("trust_status") or "organic").strip().lower(),
         "is_banned": bool(user.get("is_banned", False)),
         "created_at": _iso_utc(user.get("created_at")),
     }
@@ -403,18 +404,48 @@ def create_miniapp_router(
             tt_sync_days = 7
         pm_cfg = get_payment_methods_config(settings)
         xr_cfg = pm_cfg["xrocket"]
+        x_enabled = settings.get("x_tasks_enabled", "true").lower() == "true"
+        tt_enabled = settings.get("tt_tasks_enabled", "true").lower() == "true"
+
+        def _clean_link(key: str, fallback: str = "") -> str:
+            val = (settings.get(key) or "").strip()
+            return val if val else (fallback or "")
+
+        official_ch = _clean_link("link_official_channel")
+        task_link = _clean_link("link_task_channel", task_ch_url or "")
+        payouts_link = _clean_link("link_payouts_channel", payout_ch_url or "")
+
+        community_links = {
+            "official_channel": official_ch,
+            "task_channel": task_link,
+            "payouts_channel": payouts_link,
+            "community_group": _clean_link("link_community_group"),
+            "support": _clean_link("link_support"),
+            "youtube": _clean_link("link_youtube"),
+            "twitter": _clean_link("link_twitter"),
+            "tiktok": _clean_link("link_tiktok"),
+            "instagram": _clean_link("link_instagram"),
+        }
+        social_providers_config = {
+            "x_enabled": x_enabled,
+            "tiktok_enabled": tt_enabled,
+        }
+
         return {
             "ref_reward": float(Decimal(settings.get("ref_reward", "0.05"))),
             "ref_condition": settings.get("ref_condition", "BOTH").upper(),
             "min_withdraw": float(Decimal(settings.get("min_withdraw", "1.00"))),
             "max_warnings_ban": int(settings.get("max_warnings_ban", "3")),
             "ip_verify_enabled": settings.get("ip_verify_enabled", "true").lower() == "true",
-            "x_tasks_enabled": settings.get("x_tasks_enabled", "true").lower() == "true",
+            "x_tasks_enabled": x_enabled,
             "x_sync_interval_days": x_sync_days,
-            "tt_tasks_enabled": settings.get("tt_tasks_enabled", "true").lower() == "true",
+            "tt_tasks_enabled": tt_enabled,
             "tt_sync_interval_days": tt_sync_days,
-            "task_channel_url": task_ch_url,
-            "payout_channel_url": payout_ch_url,
+            "official_channel_url": official_ch,
+            "task_channel_url": task_link,
+            "payout_channel_url": payouts_link,
+            "community_links": community_links,
+            "social_providers_config": social_providers_config,
             "bot_username": bot_username,
             "payment_methods": pm_cfg,
             "xrocket_enabled": bool(xr_cfg["enabled"]),
@@ -876,8 +907,8 @@ def create_miniapp_router(
         for r in recent_refs:
             if r.get("referral_credited"):
                 status = "Credited"
-            elif r.get("ip_is_duplicate"):
-                status = "Duplicate IP"
+            elif r.get("ip_is_duplicate") or str(r.get("trust_status") or "").lower() == "duplicate":
+                status = "Duplicate Device"
             else:
                 status = "Pending"
             formatted_refs.append(
@@ -948,6 +979,9 @@ def create_miniapp_router(
             "warning_count": warn_cnt,
             "max_warnings": max_w_val,
             "active_hold_count": active_hold_count,
+            "community_links": public_settings.get("community_links", {}),
+            "official_channel_url": public_settings.get("official_channel_url", ""),
+            "social_providers_config": public_settings.get("social_providers_config", {}),
             "wallet_bep20": user.get("wallet_bep20"),
             "binance_uid": user.get("binance_uid"),
             "payment_methods": public_settings.get("payment_methods"),

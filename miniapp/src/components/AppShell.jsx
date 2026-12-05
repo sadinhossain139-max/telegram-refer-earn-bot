@@ -73,7 +73,7 @@ export function AppShell({
                   </span>
                 </div>
                 <p className="text-[10px] font-medium text-emerald-300/75 tracking-wide uppercase">
-                  USDT BEP-20 Rewards
+                  Instant USDT Rewards
                 </p>
               </div>
             </div>
