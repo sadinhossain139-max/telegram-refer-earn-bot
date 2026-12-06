@@ -41,6 +41,8 @@ const DEFAULT_PAYMENT_METHODS = {
     min_withdraw: 0.1,
     fee_type: "percent",
     fee_value: 0,
+    fee_pct: 0,
+    fee_fixed: 0,
     payout_mode: "auto_guarded",
     label: "xRocket Wallet",
     network_badge: "xRocket",
@@ -75,7 +77,22 @@ function shortWallet(addr) {
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
 }
 
+function formatCompactNumber(val, maxDecimals = 4) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n)) return "0";
+  return Number(n.toFixed(maxDecimals)).toString();
+}
+
 function formatMethodFeePill(cfg) {
+  if (cfg?.method === "xrocket") {
+    const pct = Math.max(0, Number(cfg?.fee_pct ?? cfg?.fee_value ?? 0));
+    const fixed = Math.max(0, Number(cfg?.fee_fixed ?? 0));
+    if (pct <= 0 && fixed <= 0) return "0 FEE";
+    const parts = [];
+    if (pct > 0) parts.push(`${formatCompactNumber(pct, 2)}%`);
+    if (fixed > 0) parts.push(`$${formatCompactNumber(fixed, 4)}`);
+    return `${parts.join(" + ")} FEE`;
+  }
   const fv = Number(cfg?.fee_value || 0);
   if (fv <= 0) return "0 FEE";
   if (String(cfg?.fee_type || "fixed").toLowerCase() === "percent") {
@@ -86,6 +103,12 @@ function formatMethodFeePill(cfg) {
 
 function computeFee(gross, cfg) {
   if (!Number.isFinite(gross) || gross <= 0 || !cfg) return 0;
+  if (cfg.method === "xrocket") {
+    const pct = Math.max(0, Number(cfg.fee_pct ?? cfg.fee_value ?? 0));
+    const fixed = Math.max(0, Number(cfg.fee_fixed ?? 0));
+    if (pct <= 0 && fixed <= 0) return 0;
+    return Number((((gross * pct) / 100) + fixed).toFixed(4));
+  }
   const fv = Number(cfg.fee_value || 0);
   if (fv <= 0) return 0;
   if (String(cfg.fee_type || "fixed").toLowerCase() === "percent") {
@@ -115,12 +138,19 @@ export function PayoutPage({
       settings?.xrocket_min_withdraw !== undefined
         ? Number(settings.xrocket_min_withdraw)
         : Number(xrSrc.min_withdraw ?? DEFAULT_PAYMENT_METHODS.xrocket.min_withdraw);
-    const xrFee =
+    const xrFeePct =
       settings?.xrocket_fee_pct !== undefined
         ? Number(settings.xrocket_fee_pct)
-        : Number(xrSrc.fee_value ?? 0);
+        : Number(xrSrc.fee_pct ?? xrSrc.fee_value ?? 0);
+    const xrFeeFixed =
+      settings?.xrocket_fee_fixed !== undefined
+        ? Number(settings.xrocket_fee_fixed)
+        : Number(xrSrc.fee_fixed ?? 0);
     const xrMode =
       settings?.xrocket_payout_mode || xrSrc.payout_mode || "auto_guarded";
+
+    const safePct = Number.isFinite(xrFeePct) && xrFeePct > 0 ? xrFeePct : 0;
+    const safeFixedFee = Number.isFinite(xrFeeFixed) && xrFeeFixed > 0 ? xrFeeFixed : 0;
 
     return {
       xrocket: {
@@ -129,7 +159,9 @@ export function PayoutPage({
         enabled: xrEnabled,
         min_withdraw: Number.isFinite(xrMin) ? xrMin : 0.1,
         fee_type: "percent",
-        fee_value: Number.isFinite(xrFee) ? xrFee : 0,
+        fee_value: safePct,
+        fee_pct: safePct,
+        fee_fixed: safeFixedFee,
         payout_mode: xrMode,
       },
       binance_uid: { ...DEFAULT_PAYMENT_METHODS.binance_uid, ...(src?.binance_uid || {}) },
@@ -515,7 +547,9 @@ export function PayoutPage({
             >
               {pmConfig.xrocket.enabled && (() => {
                 const active = selectedMethod === "xrocket";
-                const feeZero = Number(pmConfig.xrocket.fee_value || 0) <= 0;
+                const feeZero =
+                  Number(pmConfig.xrocket.fee_pct || 0) <= 0 &&
+                  Number(pmConfig.xrocket.fee_fixed || 0) <= 0;
                 const spanFull = enabledMethods.length === 3;
                 return (
                   <button
@@ -552,7 +586,13 @@ export function PayoutPage({
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-wide bg-mint/20 border border-mint/50 text-mint shadow-[0_0_12px_rgba(52,211,153,0.25)]">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[9px] font-extrabold tracking-wide ${
+                            feeZero
+                              ? "bg-mint/20 border border-mint/50 text-mint shadow-[0_0_12px_rgba(52,211,153,0.25)]"
+                              : "bg-gold/15 border border-gold/40 text-gold"
+                          }`}
+                        >
                           {feeZero ? "INSTANT • 0 FEE" : `INSTANT • ${formatMethodFeePill(pmConfig.xrocket)}`}
                         </span>
                       </div>
@@ -897,23 +937,23 @@ export function PayoutPage({
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Withdraw Amount:</span>
                   <span className="font-mono font-bold text-slate-200">
-                    ${safeFixed(parsedGross, 4)} USDT
+                    ${safeFixed(parsedGross, 4)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Fee:</span>
+                  <span className="text-slate-400">Payout Fee:</span>
                   {liveFee <= 0 ? (
                     <span className="font-mono font-extrabold text-mint">
                       FREE ($0.00)
                     </span>
                   ) : (
                     <span className="font-mono font-bold text-gold">
-                      -${safeFixed(liveFee, 4)} USDT
+                      -${safeFixed(liveFee, 4)}
                     </span>
                   )}
                 </div>
                 <div className="pt-2 border-t border-white/10 flex items-center justify-between">
-                  <span className="font-bold text-white">You Will Receive:</span>
+                  <span className="font-bold text-white">You Receive:</span>
                   <span className="font-mono text-sm font-extrabold text-mint">
                     ${safeFixed(liveNet, 4)} USDT
                   </span>
@@ -1106,6 +1146,13 @@ export function PayoutPage({
                       )}
                     </div>
                   </div>
+
+                  {/* Rejection Reason Note */}
+                  {w.status === "rejected" && w.reject_reason && (
+                    <div className="py-2 px-3 rounded-xl bg-red-500/10 border border-red-500/25 text-[11px] text-red-200">
+                      <span className="font-bold text-red-300">Reason:</span> {w.reject_reason}
+                    </div>
+                  )}
 
                   {/* Binance / xRocket Payout Ref (copyable) */}
                   {w.tx_hash && (isRowUid || isRowXrocket) && (

@@ -1,10 +1,12 @@
 import json
 import logging
+import math
 import time
 from datetime import datetime
 from decimal import Decimal
 from html import escape
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 import asyncpg
 from aiogram import Bot
@@ -117,7 +119,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "xrocket_min_withdraw": "0.10",
     "xrocket_max_auto_amount": "2.00",
     "xrocket_fee_pct": "0",
+    "xrocket_fee_fixed": "0",
     "xrocket_require_organic": "true",
+    "payout_stats_timezone": "UTC",
     # Phase F-2: Client Order xRocket Deposit & Balance Checkout
     "order_xrocket_deposit_enabled": "true",
     "order_min_deposit_usdt": "2.00",
@@ -201,6 +205,7 @@ class Database:
         await self.run_phase_f1_migration()
         await self.run_phase_f2_migration()
         await self.run_phase_f3_migration()
+        await self.run_phase_pc1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -1056,6 +1061,41 @@ class Database:
         except Exception as exc:
             logger.warning("Phase F-3 auto-migration skipped/failed: %s", exc)
 
+    async def run_phase_pc1_migration(self) -> None:
+        """Safely apply Phase PC-1 Admin Payout Command Center & xRocket Fee schema."""
+        assert self.pool is not None
+        statements = [
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS gross_amount NUMERIC(14, 4)",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(14, 4) DEFAULT 0",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS net_amount NUMERIC(14, 4)",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_by BIGINT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_by_name TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_mode TEXT DEFAULT 'manual'",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS reject_reason TEXT",
+            "ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ",
+            "UPDATE withdrawals SET gross_amount = amount WHERE gross_amount IS NULL",
+            "UPDATE withdrawals SET net_amount = GREATEST(0, COALESCE(gross_amount, amount) - COALESCE(fee_amount, 0)) WHERE net_amount IS NULL",
+            "UPDATE withdrawals SET processed_at = COALESCE(paid_at, created_at) WHERE processed_at IS NULL AND status IN ('paid', 'approved', 'rejected')",
+            "CREATE INDEX IF NOT EXISTS idx_withdrawals_status_created ON withdrawals (status, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_withdrawals_processed_by ON withdrawals (processed_by, status, processed_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_withdrawals_paid_date ON withdrawals (status, COALESCE(paid_at, processed_at, created_at) DESC)",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('xrocket_fee_pct', '0'),
+                ('xrocket_fee_fixed', '0'),
+                ('payout_stats_timezone', 'UTC')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase PC-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase PC-1 auto-migration skipped/failed: %s", exc)
+
     async def close(self) -> None:
         set_realtime_redis(None)
         if self.pool:
@@ -1825,12 +1865,13 @@ class Database:
         rows = await self.pool.fetch(
             """
             SELECT id, amount,
+                   COALESCE(gross_amount, amount) AS gross_amount,
                    COALESCE(payment_method, 'bep20') AS payment_method,
                    COALESCE(fee_amount, 0) AS fee_amount,
                    COALESCE(net_amount, amount) AS net_amount,
                    COALESCE(provider, 'manual') AS provider,
                    external_payout_id, client_payout_id,
-                   provider_status, provider_error,
+                   provider_status, provider_error, reject_reason,
                    wallet_bep20, status, tx_hash, created_at, processed_at, paid_at
             FROM withdrawals
             WHERE user_id = $1
@@ -1881,17 +1922,19 @@ class Database:
                 wd = await conn.fetchrow(
                     """
                     INSERT INTO withdrawals (
-                        user_id, amount, wallet_bep20, payment_method, fee_amount, net_amount,
+                        user_id, amount, gross_amount, wallet_bep20, payment_method, fee_amount, net_amount,
                         provider, client_payout_id, status
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
-                    RETURNING id, user_id, amount, wallet_bep20,
+                    VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, 'pending')
+                    RETURNING id, user_id, amount,
+                              COALESCE(gross_amount, amount) AS gross_amount,
+                              wallet_bep20,
                               COALESCE(payment_method, 'bep20') AS payment_method,
                               COALESCE(fee_amount, 0) AS fee_amount,
                               COALESCE(net_amount, amount) AS net_amount,
                               COALESCE(provider, 'manual') AS provider,
                               external_payout_id, client_payout_id,
-                              provider_status, provider_error,
+                              provider_status, provider_error, reject_reason,
                               status, tx_hash, created_at, processed_at, paid_at
                     """,
                     user_id,
@@ -1992,6 +2035,15 @@ class Database:
         )
         return dict(row) if row else None
 
+    @staticmethod
+    def _safe_tz_name(tz_name: Optional[str]) -> str:
+        raw = (tz_name or "UTC").strip() or "UTC"
+        try:
+            ZoneInfo(raw)
+            return raw
+        except Exception:
+            return "UTC"
+
     async def mark_withdrawal_paid_atomic(
         self,
         wd_id: int,
@@ -1999,6 +2051,9 @@ class Database:
         external_payout_id: Optional[str] = None,
         client_payout_id: Optional[str] = None,
         provider_status: str = "succeeded",
+        processed_by: Optional[int] = None,
+        processed_by_name: Optional[str] = None,
+        processed_mode: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Idempotently transition a pending/processing withdrawal to paid."""
         assert self.pool is not None
@@ -2012,6 +2067,9 @@ class Database:
                 provider_status = $5,
                 provider_error = NULL,
                 tx_hash = COALESCE(tx_hash, $3, $4),
+                processed_by = COALESCE($6, processed_by),
+                processed_by_name = COALESCE($7, processed_by_name),
+                processed_mode = COALESCE($8, processed_mode),
                 paid_at = NOW(),
                 processed_at = NOW()
             WHERE id = $1 AND status IN ('pending', 'processing')
@@ -2022,6 +2080,9 @@ class Database:
             external_payout_id,
             client_payout_id,
             provider_status,
+            processed_by,
+            processed_by_name,
+            processed_mode,
         )
         return dict(row) if row else None
 
@@ -2055,34 +2116,74 @@ class Database:
         wd_id: int,
         provider_status: Optional[str] = None,
         provider_error: Optional[str] = None,
+        reject_reason: Optional[str] = None,
+        processed_by: Optional[int] = None,
+        processed_by_name: Optional[str] = None,
+        processed_mode: str = "admin_reject",
     ) -> Optional[dict[str, Any]]:
-        """Atomically reject a pending/processing withdrawal and refund gross USDT to users.balance."""
+        """
+        Atomically lock withdrawal row (FOR UPDATE), verify pending/processing,
+        mark rejected with audit metadata, and refund COALESCE(gross_amount, amount) to users.balance.
+        Protected by acquire_lock + PostgreSQL FOR UPDATE so double-taps can NEVER double-refund.
+        """
         assert self.pool is not None
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                wd = await conn.fetchrow(
-                    """
-                    UPDATE withdrawals
-                    SET status = 'rejected',
-                        provider_status = COALESCE($2, provider_status),
-                        provider_error = COALESCE($3, provider_error),
-                        processed_at = NOW()
-                    WHERE id = $1 AND status IN ('pending', 'processing')
-                    RETURNING *
-                    """,
-                    wd_id,
-                    provider_status,
-                    (provider_error[:500] if provider_error else None),
-                )
-                if not wd:
-                    return None
+        lock_key = f"wd_reject:{wd_id}"
+        acquired = await self.acquire_lock(lock_key, ttl=15)
+        if not acquired:
+            return None
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    existing = await conn.fetchrow(
+                        "SELECT * FROM withdrawals WHERE id = $1 FOR UPDATE",
+                        wd_id,
+                    )
+                    if not existing or str(existing["status"] or "").lower() not in ("pending", "processing"):
+                        return None
 
-                new_balance = await conn.fetchval(
-                    "UPDATE users SET balance = balance + $2 WHERE user_id = $1 RETURNING balance",
-                    wd["user_id"],
-                    wd["amount"],
-                )
-                return {**dict(wd), "new_balance": Decimal(new_balance)}
+                    refund_amount = Decimal(
+                        existing["gross_amount"]
+                        if existing.get("gross_amount") is not None
+                        else existing["amount"]
+                    )
+                    reason_clean = (reject_reason or "").strip()[:500] or None
+                    wd = await conn.fetchrow(
+                        """
+                        UPDATE withdrawals
+                        SET status = 'rejected',
+                            reject_reason = COALESCE($2, reject_reason),
+                            processed_by = COALESCE($3, processed_by),
+                            processed_by_name = COALESCE($4, processed_by_name),
+                            processed_mode = COALESCE($5, processed_mode),
+                            provider_status = COALESCE($6, provider_status),
+                            provider_error = COALESCE($7, provider_error),
+                            processed_at = NOW()
+                        WHERE id = $1 AND status IN ('pending', 'processing')
+                        RETURNING *
+                        """,
+                        wd_id,
+                        reason_clean,
+                        processed_by,
+                        processed_by_name,
+                        processed_mode,
+                        provider_status,
+                        (provider_error[:500] if provider_error else None),
+                    )
+                    if not wd:
+                        return None
+
+                    new_balance = await conn.fetchval(
+                        "UPDATE users SET balance = balance + $2 WHERE user_id = $1 RETURNING balance",
+                        wd["user_id"],
+                        refund_amount,
+                    )
+                    return {
+                        **dict(wd),
+                        "new_balance": Decimal(new_balance),
+                        "refunded_amount": refund_amount,
+                    }
+        finally:
+            await self.release_lock(lock_key)
 
     async def get_pending_withdrawals(self) -> list[dict[str, Any]]:
         assert self.pool is not None
@@ -2099,26 +2200,450 @@ class Database:
         return [dict(r) for r in rows]
 
     async def approve_withdrawal_atomic(
-        self, wd_id: int, tx_hash: Optional[str] = None
+        self,
+        wd_id: int,
+        tx_hash: Optional[str] = None,
+        processed_by: Optional[int] = None,
+        processed_by_name: Optional[str] = None,
+        processed_mode: str = "admin_manual",
     ) -> Optional[dict[str, Any]]:
         assert self.pool is not None
+        lock_key = f"wd_approve:{wd_id}"
+        acquired = await self.acquire_lock(lock_key, ttl=15)
+        if not acquired:
+            return None
+        try:
+            row = await self.pool.fetchrow(
+                """
+                UPDATE withdrawals
+                SET status = 'paid',
+                    tx_hash = COALESCE($2, tx_hash),
+                    processed_by = COALESCE($3, processed_by),
+                    processed_by_name = COALESCE($4, processed_by_name),
+                    processed_mode = COALESCE($5, processed_mode),
+                    paid_at = NOW(),
+                    processed_at = NOW()
+                WHERE id = $1 AND status = 'pending'
+                RETURNING *
+                """,
+                wd_id,
+                tx_hash,
+                processed_by,
+                processed_by_name,
+                processed_mode,
+            )
+            return dict(row) if row else None
+        finally:
+            await self.release_lock(lock_key)
+
+    async def reject_withdrawal_atomic(
+        self,
+        wd_id: int,
+        reject_reason: Optional[str] = None,
+        processed_by: Optional[int] = None,
+        processed_by_name: Optional[str] = None,
+        processed_mode: str = "admin_reject",
+    ) -> Optional[dict[str, Any]]:
+        """Atomically reject pending withdrawal and refund USDT back to users.balance."""
+        return await self.reject_withdrawal_and_refund_atomic(
+            wd_id=wd_id,
+            reject_reason=reject_reason,
+            processed_by=processed_by,
+            processed_by_name=processed_by_name,
+            processed_mode=processed_mode,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase PC-1: Admin Payout Command Center Queries
+    # ------------------------------------------------------------------
+    async def query_withdrawals_paginated(
+        self,
+        status: str = "pending",
+        method: str = "all",
+        trust: str = "all",
+        days: int = 0,
+        search_query: Optional[str] = None,
+        page: int = 1,
+        per_page: int = 1,
+        tz_name: str = "UTC",
+    ) -> dict[str, Any]:
+        """Paginated withdrawal query with status, method, trust, date, and search filters."""
+        assert self.pool is not None
+        tz = self._safe_tz_name(tz_name)
+        st = (status or "pending").strip().lower()
+        m = (method or "all").strip().lower()
+        tr = (trust or "all").strip().lower()
+        per_p = max(1, min(int(per_page or 1), 50))
+        req_page = max(1, int(page or 1))
+
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if st == "pending":
+            clauses.append("w.status = 'pending'")
+        elif st == "paid":
+            clauses.append("w.status IN ('paid', 'approved')")
+        elif st == "processing":
+            clauses.append("w.status = 'processing'")
+        elif st == "rejected":
+            clauses.append("w.status = 'rejected'")
+
+        if m == "xrocket":
+            clauses.append("COALESCE(w.payment_method, 'bep20') = 'xrocket'")
+        elif m in ("binance", "binance_uid"):
+            clauses.append("COALESCE(w.payment_method, 'bep20') IN ('binance_uid', 'binance')")
+        elif m == "bep20":
+            clauses.append("COALESCE(w.payment_method, 'bep20') = 'bep20'")
+
+        if tr == "organic":
+            clauses.append("COALESCE(u.trust_status, 'organic') IN ('organic', 'whitelisted')")
+        elif tr in ("duplicate", "flagged"):
+            clauses.append("COALESCE(u.trust_status, 'organic') NOT IN ('organic', 'whitelisted')")
+
+        if int(days or 0) == 1:
+            params.append(tz)
+            p_tz = f"${len(params)}"
+            clauses.append(
+                f"DATE(COALESCE(w.paid_at, w.processed_at, w.created_at) AT TIME ZONE {p_tz}) = (NOW() AT TIME ZONE {p_tz})::DATE"
+            )
+        elif int(days or 0) > 1:
+            params.append(int(days))
+            p_days = f"${len(params)}"
+            clauses.append(
+                f"COALESCE(w.paid_at, w.processed_at, w.created_at) >= NOW() - ({p_days}::INT * INTERVAL '1 day')"
+            )
+
+        q_raw = (search_query or "").strip()
+        if q_raw:
+            q_clean = q_raw.lstrip("#@").strip()
+            params.append(f"%{q_clean}%")
+            p_like = f"${len(params)}"
+            if q_clean.isdigit():
+                params.append(int(q_clean))
+                p_num = f"${len(params)}"
+                clauses.append(
+                    f"(w.id = {p_num} OR w.user_id = {p_num} "
+                    f"OR COALESCE(u.username, '') ILIKE {p_like} "
+                    f"OR COALESCE(w.wallet_bep20, '') ILIKE {p_like} "
+                    f"OR COALESCE(w.external_payout_id, '') ILIKE {p_like} "
+                    f"OR COALESCE(w.tx_hash, '') ILIKE {p_like})"
+                )
+            else:
+                clauses.append(
+                    f"(COALESCE(u.username, '') ILIKE {p_like} "
+                    f"OR COALESCE(u.full_name, '') ILIKE {p_like} "
+                    f"OR COALESCE(w.wallet_bep20, '') ILIKE {p_like} "
+                    f"OR COALESCE(w.external_payout_id, '') ILIKE {p_like} "
+                    f"OR COALESCE(w.tx_hash, '') ILIKE {p_like})"
+                )
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        count_sql = f"""
+            SELECT COUNT(*)::INT
+            FROM withdrawals w
+            JOIN users u ON u.user_id = w.user_id
+            {where_sql}
+        """
+        total = int(await self.pool.fetchval(count_sql, *params) or 0)
+        total_pages = max(1, math.ceil(total / per_p)) if total > 0 else 0
+        safe_page = min(req_page, total_pages) if total_pages > 0 else 1
+        offset = (safe_page - 1) * per_p
+
+        order_sql = (
+            "ORDER BY w.created_at ASC, w.id ASC"
+            if st == "pending"
+            else "ORDER BY COALESCE(w.processed_at, w.paid_at, w.created_at) DESC, w.id DESC"
+        )
+
+        params_page = [*params, per_p, offset]
+        p_limit = f"${len(params) + 1}"
+        p_offset = f"${len(params) + 2}"
+        rows = await self.pool.fetch(
+            f"""
+            SELECT w.*,
+                   COALESCE(w.gross_amount, w.amount) AS gross_amount,
+                   COALESCE(w.fee_amount, 0) AS fee_amount,
+                   COALESCE(w.net_amount, w.amount) AS net_amount,
+                   u.username,
+                   u.full_name,
+                   COALESCE(u.trust_status, 'organic') AS trust_status,
+                   GREATEST(COALESCE(u.warning_count, 0), COALESCE(u.warnings_count, 0)) AS warning_count,
+                   u.balance,
+                   u.total_earned,
+                   (
+                       SELECT COUNT(*)::INT
+                       FROM withdrawals pw
+                       WHERE pw.user_id = w.user_id AND pw.status IN ('paid', 'approved')
+                   ) AS user_paid_count,
+                   (
+                       SELECT COALESCE(SUM(COALESCE(pw.net_amount, pw.amount)), 0)
+                       FROM withdrawals pw
+                       WHERE pw.user_id = w.user_id AND pw.status IN ('paid', 'approved')
+                   ) AS user_paid_sum
+            FROM withdrawals w
+            JOIN users u ON u.user_id = w.user_id
+            {where_sql}
+            {order_sql}
+            LIMIT {p_limit} OFFSET {p_offset}
+            """,
+            *params_page,
+        )
+        return {
+            "items": [dict(r) for r in rows],
+            "total": total,
+            "page": safe_page,
+            "total_pages": total_pages,
+        }
+
+    async def get_payout_financial_summary(self, tz_name: str = "UTC") -> dict[str, Any]:
+        """Compute Today, Yesterday, 7d, 30d, All-Time payout totals, method breakdowns, pending liability & rejections."""
+        assert self.pool is not None
+        tz = self._safe_tz_name(tz_name)
         row = await self.pool.fetchrow(
             """
-            UPDATE withdrawals
-            SET status = 'approved',
-                tx_hash = $2,
-                processed_at = NOW()
-            WHERE id = $1 AND status = 'pending'
-            RETURNING *
-            """,
-            wd_id,
-            tx_hash,
-        )
-        return dict(row) if row else None
+            WITH base AS (
+                SELECT
+                    status,
+                    COALESCE(payment_method, 'bep20') AS method,
+                    COALESCE(processed_mode, 'manual') AS pmode,
+                    COALESCE(gross_amount, amount, 0) AS gross_amt,
+                    COALESCE(fee_amount, 0) AS fee_amt,
+                    COALESCE(net_amount, amount, 0) AS net_amt,
+                    COALESCE(paid_at, processed_at, created_at) AS eff_ts,
+                    DATE(COALESCE(paid_at, processed_at, created_at) AT TIME ZONE $1) AS eff_day
+                FROM withdrawals
+            ),
+            now_ref AS (
+                SELECT (NOW() AT TIME ZONE $1)::DATE AS today_day
+            )
+            SELECT
+                (SELECT today_day::TEXT FROM now_ref) AS today_date,
 
-    async def reject_withdrawal_atomic(self, wd_id: int) -> Optional[dict[str, Any]]:
-        """Atomically reject pending withdrawal and refund USDT back to users.balance."""
-        return await self.reject_withdrawal_and_refund_atomic(wd_id)
+                -- Pending queue
+                COUNT(*) FILTER (WHERE status = 'pending')::INT AS pending_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status = 'pending'), 0) AS pending_gross_total,
+                COALESCE(SUM(net_amt) FILTER (WHERE status = 'pending'), 0) AS pending_net_total,
+
+                -- Rejected totals
+                COUNT(*) FILTER (WHERE status = 'rejected')::INT AS rejected_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status = 'rejected'), 0) AS rejected_refunded_total,
+
+                -- Today (paid)
+                COUNT(*) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref))::INT AS today_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref)), 0) AS today_gross,
+                COALESCE(SUM(fee_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref)), 0) AS today_fee,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref)), 0) AS today_net,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref) AND method = 'xrocket' AND pmode = 'auto_xrocket'), 0) AS today_xrocket_auto,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref) AND method = 'xrocket' AND pmode <> 'auto_xrocket'), 0) AS today_xrocket_admin,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref) AND method IN ('binance_uid', 'binance')), 0) AS today_binance,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day FROM now_ref) AND method = 'bep20'), 0) AS today_bep20,
+
+                -- Yesterday (paid)
+                COUNT(*) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day - 1 FROM now_ref))::INT AS yesterday_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day - 1 FROM now_ref)), 0) AS yesterday_gross,
+                COALESCE(SUM(fee_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day - 1 FROM now_ref)), 0) AS yesterday_fee,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_day = (SELECT today_day - 1 FROM now_ref)), 0) AS yesterday_net,
+
+                -- Last 7 days (paid)
+                COUNT(*) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '7 days')::INT AS d7_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '7 days'), 0) AS d7_gross,
+                COALESCE(SUM(fee_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '7 days'), 0) AS d7_fee,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '7 days'), 0) AS d7_net,
+
+                -- Last 30 days (paid)
+                COUNT(*) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '30 days')::INT AS d30_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '30 days'), 0) AS d30_gross,
+                COALESCE(SUM(fee_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '30 days'), 0) AS d30_fee,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND eff_ts >= NOW() - INTERVAL '30 days'), 0) AS d30_net,
+
+                -- All-Time (paid)
+                COUNT(*) FILTER (WHERE status IN ('paid', 'approved'))::INT AS all_count,
+                COALESCE(SUM(gross_amt) FILTER (WHERE status IN ('paid', 'approved')), 0) AS all_gross,
+                COALESCE(SUM(fee_amt) FILTER (WHERE status IN ('paid', 'approved')), 0) AS all_fee,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved')), 0) AS all_net,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND method = 'xrocket' AND pmode = 'auto_xrocket'), 0) AS all_xrocket_auto,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND method = 'xrocket' AND pmode <> 'auto_xrocket'), 0) AS all_xrocket_admin,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND method IN ('binance_uid', 'binance')), 0) AS all_binance,
+                COALESCE(SUM(net_amt) FILTER (WHERE status IN ('paid', 'approved') AND method = 'bep20'), 0) AS all_bep20
+            FROM base
+            """,
+            tz,
+        )
+        r = dict(row) if row else {}
+        return {
+            "timezone": tz,
+            "today_date": r.get("today_date") or "",
+            "pending_count": int(r.get("pending_count") or 0),
+            "pending_gross_total": float(r.get("pending_gross_total") or 0),
+            "pending_net_total": float(r.get("pending_net_total") or 0),
+            "rejected_count": int(r.get("rejected_count") or 0),
+            "rejected_refunded_total": float(r.get("rejected_refunded_total") or 0),
+            "today": {
+                "paid_count": int(r.get("today_count") or 0),
+                "gross_total": float(r.get("today_gross") or 0),
+                "fee_total": float(r.get("today_fee") or 0),
+                "net_paid_total": float(r.get("today_net") or 0),
+                "xrocket_auto": float(r.get("today_xrocket_auto") or 0),
+                "xrocket_admin": float(r.get("today_xrocket_admin") or 0),
+                "binance": float(r.get("today_binance") or 0),
+                "bep20": float(r.get("today_bep20") or 0),
+            },
+            "yesterday": {
+                "paid_count": int(r.get("yesterday_count") or 0),
+                "gross_total": float(r.get("yesterday_gross") or 0),
+                "fee_total": float(r.get("yesterday_fee") or 0),
+                "net_paid_total": float(r.get("yesterday_net") or 0),
+            },
+            "last_7d": {
+                "paid_count": int(r.get("d7_count") or 0),
+                "gross_total": float(r.get("d7_gross") or 0),
+                "fee_total": float(r.get("d7_fee") or 0),
+                "net_paid_total": float(r.get("d7_net") or 0),
+            },
+            "last_30d": {
+                "paid_count": int(r.get("d30_count") or 0),
+                "gross_total": float(r.get("d30_gross") or 0),
+                "fee_total": float(r.get("d30_fee") or 0),
+                "net_paid_total": float(r.get("d30_net") or 0),
+            },
+            "all_time": {
+                "paid_count": int(r.get("all_count") or 0),
+                "gross_total": float(r.get("all_gross") or 0),
+                "fee_total": float(r.get("all_fee") or 0),
+                "net_paid_total": float(r.get("all_net") or 0),
+                "xrocket_auto": float(r.get("all_xrocket_auto") or 0),
+                "xrocket_admin": float(r.get("all_xrocket_admin") or 0),
+                "binance": float(r.get("all_binance") or 0),
+                "bep20": float(r.get("all_bep20") or 0),
+            },
+        }
+
+    async def get_daily_payout_spend_paginated(
+        self,
+        tz_name: str = "UTC",
+        page: int = 1,
+        per_page: int = 7,
+    ) -> dict[str, Any]:
+        """Group paid withdrawals by local calendar date in tz_name, paginated newest-first."""
+        assert self.pool is not None
+        tz = self._safe_tz_name(tz_name)
+        per_p = max(1, min(int(per_page or 7), 31))
+        req_page = max(1, int(page or 1))
+
+        total_days = int(
+            await self.pool.fetchval(
+                """
+                SELECT COUNT(DISTINCT DATE(COALESCE(paid_at, processed_at, created_at) AT TIME ZONE $1))::INT
+                FROM withdrawals
+                WHERE status IN ('paid', 'approved')
+                """,
+                tz,
+            )
+            or 0
+        )
+        total_pages = max(1, math.ceil(total_days / per_p)) if total_days > 0 else 0
+        safe_page = min(req_page, total_pages) if total_pages > 0 else 1
+        offset = (safe_page - 1) * per_p
+
+        rows = await self.pool.fetch(
+            """
+            SELECT
+                DATE(COALESCE(paid_at, processed_at, created_at) AT TIME ZONE $1) AS day,
+                COUNT(*)::INT AS count,
+                COALESCE(SUM(COALESCE(gross_amount, amount, 0)), 0) AS gross_usdt,
+                COALESCE(SUM(COALESCE(fee_amount, 0)), 0) AS fee_usdt,
+                COALESCE(SUM(COALESCE(net_amount, amount, 0)), 0) AS net_usdt,
+                COALESCE(SUM(COALESCE(net_amount, amount, 0)) FILTER (WHERE COALESCE(payment_method, 'bep20') = 'xrocket'), 0) AS xrocket_net,
+                COALESCE(SUM(COALESCE(net_amount, amount, 0)) FILTER (WHERE COALESCE(payment_method, 'bep20') <> 'xrocket'), 0) AS manual_net
+            FROM withdrawals
+            WHERE status IN ('paid', 'approved')
+            GROUP BY 1
+            ORDER BY 1 DESC
+            LIMIT $2 OFFSET $3
+            """,
+            tz,
+            per_p,
+            offset,
+        )
+        return {
+            "timezone": tz,
+            "items": [
+                {
+                    "day": str(r["day"]),
+                    "count": int(r["count"]),
+                    "gross_usdt": float(r["gross_usdt"] or 0),
+                    "fee_usdt": float(r["fee_usdt"] or 0),
+                    "net_usdt": float(r["net_usdt"] or 0),
+                    "xrocket_net": float(r["xrocket_net"] or 0),
+                    "manual_net": float(r["manual_net"] or 0),
+                }
+                for r in rows
+            ],
+            "total_days": total_days,
+            "page": safe_page,
+            "total_pages": total_pages,
+        }
+
+    async def get_admin_payout_audit_stats(
+        self,
+        days: int = 0,
+        tz_name: str = "UTC",
+    ) -> list[dict[str, Any]]:
+        """Group processed (paid/approved/rejected) payouts by admin (plus Auto-System)."""
+        assert self.pool is not None
+        tz = self._safe_tz_name(tz_name)
+        params: list[Any] = []
+        time_clause = ""
+        if int(days or 0) == 1:
+            params.append(tz)
+            time_clause = (
+                "AND DATE(COALESCE(processed_at, paid_at, created_at) AT TIME ZONE $1) = "
+                "(NOW() AT TIME ZONE $1)::DATE"
+            )
+        elif int(days or 0) > 1:
+            params.append(int(days))
+            time_clause = (
+                "AND COALESCE(processed_at, paid_at, created_at) >= NOW() - ($1::INT * INTERVAL '1 day')"
+            )
+
+        rows = await self.pool.fetch(
+            f"""
+            SELECT
+                COALESCE(processed_by, 0) AS admin_id,
+                COALESCE(
+                    NULLIF(TRIM(processed_by_name), ''),
+                    CASE
+                        WHEN COALESCE(processed_by, 0) = 0 THEN 'Auto-System'
+                        ELSE 'Admin #' || processed_by::TEXT
+                    END
+                ) AS admin_name,
+                COUNT(*) FILTER (WHERE status IN ('paid', 'approved'))::INT AS approved_count,
+                COALESCE(SUM(COALESCE(net_amount, amount, 0)) FILTER (WHERE status IN ('paid', 'approved')), 0) AS approved_net_usdt,
+                COALESCE(SUM(COALESCE(gross_amount, amount, 0)) FILTER (WHERE status IN ('paid', 'approved')), 0) AS approved_gross_usdt,
+                COUNT(*) FILTER (WHERE status = 'rejected')::INT AS rejected_count,
+                COALESCE(SUM(COALESCE(gross_amount, amount, 0)) FILTER (WHERE status = 'rejected'), 0) AS rejected_usdt,
+                MAX(COALESCE(processed_at, paid_at, created_at)) AS last_action_at
+            FROM withdrawals
+            WHERE status IN ('paid', 'approved', 'rejected')
+            {time_clause}
+            GROUP BY 1, 2
+            ORDER BY approved_count DESC, rejected_count DESC, last_action_at DESC
+            """,
+            *params,
+        )
+        return [
+            {
+                "admin_id": int(r["admin_id"]),
+                "admin_name": str(r["admin_name"]),
+                "approved_count": int(r["approved_count"] or 0),
+                "approved_net_usdt": float(r["approved_net_usdt"] or 0),
+                "approved_gross_usdt": float(r["approved_gross_usdt"] or 0),
+                "rejected_count": int(r["rejected_count"] or 0),
+                "rejected_usdt": float(r["rejected_usdt"] or 0),
+                "last_action_at": r["last_action_at"],
+            }
+            for r in rows
+        ]
 
     # ------------------------------------------------------------------
     # Admin Panel Queries (Phase 3)

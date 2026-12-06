@@ -285,7 +285,7 @@ def _serialize_monitored_task(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _serialize_withdrawal(w: dict[str, Any]) -> dict[str, Any]:
-    gross = Decimal(w["amount"])
+    gross = Decimal(w["gross_amount"] if w.get("gross_amount") is not None else w["amount"])
     fee = Decimal(w.get("fee_amount") or 0)
     net = Decimal(w["net_amount"]) if w.get("net_amount") is not None else (gross - fee)
     dest = w.get("wallet_bep20") or ""
@@ -297,8 +297,10 @@ def _serialize_withdrawal(w: dict[str, Any]) -> dict[str, Any]:
         "client_payout_id": w.get("client_payout_id"),
         "provider_status": w.get("provider_status"),
         "amount": float(gross),
+        "gross_amount": float(gross),
         "fee_amount": float(fee),
         "net_amount": float(net),
+        "reject_reason": w.get("reject_reason"),
         "wallet_address": dest,
         "wallet_bep20": dest,
         "status": w["status"],
@@ -450,7 +452,8 @@ def create_miniapp_router(
             "payment_methods": pm_cfg,
             "xrocket_enabled": bool(xr_cfg["enabled"]),
             "xrocket_min_withdraw": float(xr_cfg["min_withdraw"]),
-            "xrocket_fee_pct": float(xr_cfg["fee_value"]),
+            "xrocket_fee_pct": float(xr_cfg.get("fee_pct", xr_cfg["fee_value"])),
+            "xrocket_fee_fixed": float(xr_cfg.get("fee_fixed", 0.0)),
             "xrocket_payout_mode": str(xr_cfg.get("payout_mode") or "auto_guarded"),
             "tm_shop_enabled": settings.get("tm_shop_enabled", "true").lower() == "true",
             "miniapp_force_join_enabled": settings.get("miniapp_force_join_enabled", "true").lower() == "true",
@@ -2157,6 +2160,9 @@ def create_miniapp_router(
                         external_payout_id=external_payout_id,
                         client_payout_id=client_payout_id,
                         provider_status=raw_status,
+                        processed_by=0,
+                        processed_by_name="Auto-System",
+                        processed_mode="auto_xrocket",
                     )
                     if updated:
                         await notify_user_xrocket_paid(db, bot, updated)
@@ -2169,6 +2175,10 @@ def create_miniapp_router(
                         wd_id=wd_id,
                         provider_status=raw_status,
                         provider_error=err_reason,
+                        reject_reason=err_reason,
+                        processed_by=0,
+                        processed_by_name="Auto-System",
+                        processed_mode="webhook_refund",
                     )
                     if refunded:
                         await notify_user_xrocket_refunded(bot, refunded, reason=err_reason)

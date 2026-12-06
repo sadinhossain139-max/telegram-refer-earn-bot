@@ -17,6 +17,7 @@ from channels import post_payout_proof
 from config import config
 from db import Database
 from emojis import btn, e
+from payments_service import calculate_withdrawal_fee
 from realtime import publish_user_event
 
 logger = logging.getLogger(__name__)
@@ -120,6 +121,7 @@ async def get_xrocket_settings(db: Database) -> dict[str, str]:
         "min_withdraw": str(all_settings.get("xrocket_min_withdraw", "0.10")).strip() or "0.10",
         "max_auto_amount": str(all_settings.get("xrocket_max_auto_amount", "2.00")).strip() or "2.00",
         "fee_pct": str(all_settings.get("xrocket_fee_pct", "0")).strip() or "0",
+        "fee_fixed": str(all_settings.get("xrocket_fee_fixed", "0")).strip() or "0",
         "require_organic": str(all_settings.get("xrocket_require_organic", "true")).strip().lower(),
     }
 
@@ -418,13 +420,14 @@ async def notify_user_xrocket_paid(
     net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
     ext_id = (wd.get("external_payout_id") or wd.get("tx_hash") or "").strip()
 
+    fee_line = f"{e('spark')} <b>Fee:</b> <code>${fee:.4f} USDT</code>\n" if fee > 0 else ""
     lines = [
         f"{e('success')} <b>Instant Payout Sent via xRocket!</b>\n",
         f"<blockquote>"
         f"{e('rocket')} <b>Method:</b> <b>xRocket Wallet (Instant)</b>\n"
         f"{e('usdt')} <b>Requested:</b> <code>${gross:.4f} USDT</code>\n"
-        f"{e('spark')} <b>Fee:</b> <code>${fee:.4f} USDT</code>\n"
-        f"{e('money_bag')} <b>Net Received:</b> <code>${net:.4f} USDT</code>\n"
+        f"{fee_line}"
+        f"{e('money_bag')} <b>Net Paid:</b> <code>${net:.4f} USDT</code>\n"
         f"{e('user')} <b>Recipient:</b> <code>Telegram ID {user_id}</code>",
     ]
     if ext_id:
@@ -587,6 +590,8 @@ async def execute_xrocket_payout(
     bot: Bot,
     withdrawal_id: int,
     force_admin: bool = False,
+    admin_id: Optional[int] = None,
+    admin_name: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Execute an idempotent xRocket Pay API payout for a withdrawal row.
@@ -643,10 +648,18 @@ async def execute_xrocket_payout(
             return {"ok": False, "status": "pending", "error": err}
 
         client_payout_id = (wd.get("client_payout_id") or "").strip() or f"tm_wd_{withdrawal_id}"
-        gross = Decimal(wd["amount"])
+        gross = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
         fee = Decimal(wd.get("fee_amount") or 0)
         net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
+        if net <= 0:
+            err = "Net payout amount must be greater than $0.00."
+            await db.record_withdrawal_provider_error(withdrawal_id, err, provider_status="invalid_amount")
+            return {"ok": False, "status": "pending", "error": err}
         amount_str = f"{float(net):.6f}".rstrip("0").rstrip(".") or "0"
+
+        audit_by = admin_id if force_admin else 0
+        audit_name = (admin_name or f"Admin #{admin_id}") if force_admin else "Auto-System"
+        audit_mode = "admin_xrocket" if force_admin else "auto_xrocket"
 
         payload = {
             "clientPayoutId": client_payout_id,
@@ -743,6 +756,9 @@ async def execute_xrocket_payout(
                 external_payout_id=ext_id,
                 client_payout_id=client_payout_id,
                 provider_status=raw_status or "succeeded",
+                processed_by=audit_by,
+                processed_by_name=audit_name,
+                processed_mode=audit_mode,
             )
             if updated:
                 await notify_user_xrocket_paid(db, bot, updated)

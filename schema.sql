@@ -847,6 +847,45 @@ INSERT INTO settings (key, value) VALUES
     ('link_instagram', '')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase PC-1 Migration: Admin Payout Command Center & xRocket Fees
+-- ------------------------------------------------------------------
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS gross_amount NUMERIC(14, 4);
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS fee_amount NUMERIC(14, 4) DEFAULT 0;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS net_amount NUMERIC(14, 4);
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_by BIGINT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_by_name TEXT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_mode TEXT DEFAULT 'manual';
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS reject_reason TEXT;
+ALTER TABLE withdrawals ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ;
+
+UPDATE withdrawals
+SET gross_amount = amount
+WHERE gross_amount IS NULL;
+
+UPDATE withdrawals
+SET net_amount = GREATEST(0, COALESCE(gross_amount, amount) - COALESCE(fee_amount, 0))
+WHERE net_amount IS NULL;
+
+UPDATE withdrawals
+SET processed_at = COALESCE(paid_at, created_at)
+WHERE processed_at IS NULL AND status IN ('paid', 'approved', 'rejected');
+
+CREATE INDEX IF NOT EXISTS idx_withdrawals_status_created
+    ON withdrawals (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_withdrawals_processed_by
+    ON withdrawals (processed_by, status, processed_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_withdrawals_paid_date
+    ON withdrawals (status, COALESCE(paid_at, processed_at, created_at) DESC);
+
+INSERT INTO settings (key, value) VALUES
+    ('xrocket_fee_pct', '0'),
+    ('xrocket_fee_fixed', '0'),
+    ('payout_stats_timezone', 'UTC')
+ON CONFLICT (key) DO NOTHING;
+
 
 
 

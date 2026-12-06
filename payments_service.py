@@ -38,6 +38,7 @@ def get_payment_methods_config(settings: dict[str, str]) -> dict[str, dict[str, 
         _to_decimal(settings.get("xrocket_min_withdraw", "0.10"), "0.10"),
     )
     xr_fee_pct = max(Decimal("0"), _to_decimal(settings.get("xrocket_fee_pct", "0"), "0"))
+    xr_fee_fixed = max(Decimal("0"), _to_decimal(settings.get("xrocket_fee_fixed", "0"), "0"))
     xr_mode = str(settings.get("xrocket_payout_mode", "auto_guarded")).strip().lower()
     if xr_mode not in ("auto_guarded", "manual_approve"):
         xr_mode = "auto_guarded"
@@ -69,6 +70,8 @@ def get_payment_methods_config(settings: dict[str, str]) -> dict[str, dict[str, 
             "min_withdraw": float(xr_min),
             "fee_type": "percent",
             "fee_value": float(xr_fee_pct),
+            "fee_pct": float(xr_fee_pct),
+            "fee_fixed": float(xr_fee_fixed),
             "payout_mode": xr_mode,
             "label": "xRocket Wallet",
             "network_badge": "xRocket",
@@ -126,6 +129,49 @@ def validate_destination(method: str, destination: str) -> tuple[bool, str]:
     return False, "Unsupported payment method. Choose 'xrocket', 'binance_uid', or 'bep20'."
 
 
+def calculate_withdrawal_fee(amount: float, method: str, settings: dict[str, Any]) -> dict[str, float]:
+    """
+    Shared withdrawal fee calculator supporting xRocket (% + fixed flat fee)
+    as well as Binance UID and BEP-20 fee rules.
+    """
+    m = normalize_payment_method(method)
+    gross = round(max(0.0, float(amount or 0.0)), 4)
+
+    if m == "xrocket":
+        pct = max(0.0, float(_to_decimal(settings.get("xrocket_fee_pct", "0"), "0")))
+        fixed = max(0.0, float(_to_decimal(settings.get("xrocket_fee_fixed", "0"), "0")))
+        fee = round((gross * pct / 100.0) + fixed, 4)
+        net = round(gross - fee, 4)
+        return {
+            "gross_amount": gross,
+            "fee_amount": fee,
+            "net_amount": net,
+            "fee_pct": pct,
+            "fee_fixed": fixed,
+        }
+
+    cfg_all = get_payment_methods_config(settings)
+    cfg = cfg_all.get(m) or cfg_all["bep20"]
+    fee_type = str(cfg.get("fee_type") or "fixed").lower()
+    fee_val = max(0.0, float(cfg.get("fee_value") or 0.0))
+    if fee_type == "percent":
+        pct = fee_val
+        fixed = 0.0
+        fee = round(gross * pct / 100.0, 4)
+    else:
+        pct = 0.0
+        fixed = fee_val
+        fee = round(fixed, 4)
+    net = round(gross - fee, 4)
+    return {
+        "gross_amount": gross,
+        "fee_amount": fee,
+        "net_amount": net,
+        "fee_pct": pct,
+        "fee_fixed": fixed,
+    }
+
+
 def calculate_payout_breakdown(
     method: str,
     gross_amount: Decimal,
@@ -157,7 +203,13 @@ def calculate_payout_breakdown(
             f"Minimum withdrawal for {cfg['label']} is ${min_wd:.2f} USDT."
         )
 
-    if fee_type == "percent":
+    if m == "xrocket":
+        xr_pct = _to_decimal(cfg.get("fee_pct", fee_val), "0")
+        xr_fixed = _to_decimal(cfg.get("fee_fixed", "0"), "0")
+        fee_amount = ((gross * xr_pct / Decimal("100")) + xr_fixed).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+    elif fee_type == "percent":
         fee_amount = (gross * fee_val / Decimal("100")).quantize(
             Decimal("0.0001"), rounding=ROUND_HALF_UP
         )
@@ -167,7 +219,7 @@ def calculate_payout_breakdown(
     net_amount = (gross - fee_amount).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
     if net_amount <= 0:
-        raise ValueError("Amount must be greater than the withdrawal fee.")
+        raise ValueError("Withdrawal amount must be greater than the network/payout fee.")
 
     return {
         "method": m,

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
@@ -189,6 +190,13 @@ class AdminStates(StatesGroup):
     sprint_edit_min_scores = State()
     # Community & Social Links Admin Hub
     community_link_input = State()
+    # Phase PC-1: Admin Payout Command Center FSM states
+    pq_jump_page = State()
+    pq_search_query = State()
+    wd_reject_reason = State()
+    xr_fee_pct = State()
+    xr_fee_fixed = State()
+    payout_stats_tz = State()
 
 
 # ------------------------------------------------------------------
@@ -291,8 +299,8 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
         inline_keyboard=[
             [
                 btn(
-                    f"Pending Withdrawals ({pending_count})",
-                    callback_data="admin:wd:page:0",
+                    f"Payout Command Center ({pending_count})",
+                    callback_data="admin:payouts",
                     style="success",
                     emoji_key="withdraw",
                 ),
@@ -377,25 +385,449 @@ async def cb_admin_dashboard(
 
 
 # ------------------------------------------------------------------
-# Withdrawal Approval & Rejection
+# Admin Payout Command Center (Phase PC-1)
 # ------------------------------------------------------------------
+_REJECT_PRESETS: dict[str, str] = {
+    "dup": "Duplicate / Multi-Account",
+    "left": "Left Task Channel Early",
+    "wallet": "Invalid Wallet / UID",
+    "bot": "Suspicious / Bot Activity",
+}
+
+_PQ_STATUS_CYCLE = ["pending", "paid", "processing", "rejected", "all"]
+_PQ_METHOD_CYCLE = ["all", "xrocket", "binance_uid", "bep20"]
+_PQ_TRUST_CYCLE = ["all", "organic", "duplicate"]
+_PQ_DAYS_CYCLE = [0, 1, 7, 30]
+
+_PQ_DEFAULT_FILTER: dict[str, Any] = {
+    "status": "pending",
+    "method": "all",
+    "trust": "all",
+    "days": 0,
+    "search": "",
+    "page": 1,
+}
+
+
+def _admin_label(user_obj: Any) -> str:
+    if not user_obj:
+        return "Admin"
+    uname = getattr(user_obj, "username", None)
+    if uname:
+        return f"@{uname}"
+    fname = getattr(user_obj, "first_name", None) or getattr(user_obj, "full_name", None)
+    if fname:
+        return str(fname)[:64]
+    uid = getattr(user_obj, "id", None)
+    return f"Admin #{uid}" if uid else "Admin"
+
+
+def _fmt_ts(dt: Any, tz_name: str = "UTC") -> str:
+    if not dt:
+        return "N/A"
+    if isinstance(dt, datetime):
+        try:
+            d = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return d.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            return dt.strftime("%Y-%m-%d %H:%M")
+    return str(dt)[:16]
+
+
+async def _get_pq_filter(state: FSMContext) -> dict[str, Any]:
+    data = await state.get_data()
+    raw = data.get("pq_filter")
+    if not isinstance(raw, dict):
+        return dict(_PQ_DEFAULT_FILTER)
+    merged = dict(_PQ_DEFAULT_FILTER)
+    merged.update(raw)
+    return merged
+
+
+async def _save_pq_filter(state: FSMContext, pq: dict[str, Any]) -> None:
+    await state.update_data(pq_filter=pq)
+
+
+async def _get_payout_tz(db: Database) -> str:
+    raw = (await db.get_setting("payout_stats_timezone", "UTC") or "UTC").strip()
+    try:
+        ZoneInfo(raw)
+        return raw
+    except Exception:
+        return "UTC"
+
+
+async def _build_payout_hub(
+    db: Database, extra_banner: Optional[str] = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    tz_name = db._safe_tz_name(settings.get("payout_stats_timezone", "UTC"))
+    summary = await db.get_payout_financial_summary(tz_name=tz_name)
+
+    try:
+        fee_pct = Decimal(str(settings.get("xrocket_fee_pct", "0")).strip() or "0")
+    except Exception:
+        fee_pct = Decimal("0")
+    try:
+        fee_fixed = Decimal(str(settings.get("xrocket_fee_fixed", "0")).strip() or "0")
+    except Exception:
+        fee_fixed = Decimal("0")
+
+    today = summary["today"]
+    all_t = summary["all_time"]
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+
+    text = (
+        f"{e('withdraw')} <b>Admin Payout Command Center</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"⏳ <b>Pending Queue:</b> <b>{summary['pending_count']}</b> requests "
+        f"(<code>${summary['pending_gross_total']:.4f} USDT</code>)\n"
+        f"💸 <b>Paid Today ({escape(summary['today_date'])}):</b> <b>{today['paid_count']}</b> payouts | "
+        f"<code>${today['net_paid_total']:.4f}</code> Net "
+        f"(<code>${today['fee_total']:.4f}</code> fees)\n"
+        f"📊 <b>Paid All-Time:</b> <b>{all_t['paid_count']}</b> payouts | "
+        f"<code>${all_t['net_paid_total']:.4f}</code> Net\n"
+        f"⚡ <b>xRocket Fee:</b> <code>{fee_pct:g}% + ${fee_fixed:.4f}</code> | "
+        f"<b>TZ:</b> <code>{escape(tz_name)}</code>"
+        f"</blockquote>"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Review Pending ({summary['pending_count']})",
+                    callback_data="admin:pq:open:pending",
+                    style="success",
+                    emoji_key="template",
+                ),
+                btn(
+                    "All Payouts (1-by-1)",
+                    callback_data="admin:pq:open:all",
+                    style="primary",
+                    emoji_key="withdraw",
+                ),
+            ],
+            [
+                btn(
+                    "Search Payout",
+                    callback_data="admin:pq:search",
+                    style="primary",
+                    emoji_key="copy",
+                ),
+                btn(
+                    "Daily Spend & Totals",
+                    callback_data="admin:payouts:stats",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+            ],
+            [
+                btn(
+                    "Admin Audit Report",
+                    callback_data="admin:payouts:audit:0",
+                    style="primary",
+                    emoji_key="shield",
+                ),
+                btn(
+                    "xRocket Fee & Settings",
+                    callback_data="admin:payouts:settings",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+            ],
+            [
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+async def _render_pq_card(
+    db: Database,
+    pq: dict[str, Any],
+    extra_banner: Optional[str] = None,
+) -> tuple[str, InlineKeyboardMarkup, dict[str, Any]]:
+    tz_name = await _get_payout_tz(db)
+    res = await db.query_withdrawals_paginated(
+        status=str(pq.get("status", "pending")),
+        method=str(pq.get("method", "all")),
+        trust=str(pq.get("trust", "all")),
+        days=int(pq.get("days", 0) or 0),
+        search_query=str(pq.get("search", "") or "") or None,
+        page=int(pq.get("page", 1) or 1),
+        per_page=1,
+        tz_name=tz_name,
+    )
+    items = res["items"]
+    total = int(res["total"])
+    page = int(res["page"])
+    total_pages = int(res["total_pages"])
+    pq_updated = {**pq, "page": page}
+
+    st_labels = {
+        "pending": "Pending",
+        "paid": "Paid",
+        "processing": "Processing",
+        "rejected": "Rejected",
+        "all": "All",
+    }
+    m_labels = {
+        "all": "All",
+        "xrocket": "xRocket",
+        "binance_uid": "Binance",
+        "bep20": "BEP-20",
+    }
+    tr_labels = {
+        "all": "All",
+        "organic": "Organic",
+        "duplicate": "Flagged",
+    }
+    d_labels = {0: "All", 1: "Today", 7: "7d", 30: "30d"}
+
+    cur_st = st_labels.get(str(pq_updated.get("status", "pending")), "Pending")
+    cur_m = m_labels.get(str(pq_updated.get("method", "all")), "All")
+    cur_tr = tr_labels.get(str(pq_updated.get("trust", "all")), "All")
+    cur_d = d_labels.get(int(pq_updated.get("days", 0) or 0), "All")
+    search_q = str(pq_updated.get("search", "") or "").strip()
+
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+    search_line = f"🔍 <b>Search:</b> <code>{escape(search_q)}</code>\n" if search_q else ""
+
+    rows: list[list[Any]] = []
+
+    if not items:
+        text = (
+            f"{e('withdraw')} <b>Payout Queue • 0 Results</b>\n\n"
+            f"{banner_block}"
+            f"<blockquote>"
+            f"{search_line}"
+            f"<b>Filters:</b> Status: <code>{cur_st}</code> | Method: <code>{cur_m}</code> | "
+            f"Trust: <code>{cur_tr}</code> | Time: <code>{cur_d}</code>\n\n"
+            f"{e('verified')} No withdrawals match the active filters."
+            f"</blockquote>"
+        )
+    else:
+        wd = items[0]
+        wd_id = int(wd["id"])
+        wd_status = str(wd.get("status") or "pending").lower()
+        status_badge_map = {
+            "pending": "⏳ PENDING",
+            "paid": "✅ PAID",
+            "approved": "✅ PAID",
+            "processing": "⚙️ PROCESSING",
+            "rejected": "❌ REJECTED",
+        }
+        status_badge = status_badge_map.get(wd_status, wd_status.upper())
+
+        uname = f"@{wd['username']}" if wd.get("username") else "N/A"
+        fname = str(wd.get("full_name") or "User")
+        trust_raw = str(wd.get("trust_status") or "organic").lower()
+        trust_badge = (
+            "🟢 Organic"
+            if trust_raw in ("organic", "whitelisted")
+            else f"🟡 {escape(trust_raw.title())}"
+        )
+        warnings_n = int(wd.get("warning_count") or 0)
+        prior_cnt = int(wd.get("user_paid_count") or 0)
+        prior_sum = float(wd.get("user_paid_sum") or 0)
+
+        method = normalize_payment_method(wd.get("payment_method") or "bep20")
+        is_xrocket = method == "xrocket"
+        is_uid = method == "binance_uid"
+        gross = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
+        fee = Decimal(wd.get("fee_amount") or 0)
+        net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
+        method_label = (
+            "xRocket Wallet ⚡"
+            if is_xrocket
+            else ("Binance Pay (UID)" if is_uid else "USDT (BEP-20)")
+        )
+        dest_label = "Telegram ID" if is_xrocket else ("Binance UID" if is_uid else "BEP-20 Address")
+        copy_label = "Copy TG ID" if is_xrocket else ("Copy Binance UID" if is_uid else "Copy BEP-20")
+        req_ts = _fmt_ts(wd.get("created_at"), tz_name)
+
+        processed_block = ""
+        if wd_status != "pending":
+            p_by = str(wd.get("processed_by_name") or "").strip() or (
+                "Auto-System" if not wd.get("processed_by") else f"Admin #{wd.get('processed_by')}"
+            )
+            p_mode = str(wd.get("processed_mode") or "manual")
+            p_at = _fmt_ts(wd.get("processed_at") or wd.get("paid_at"), tz_name)
+            extra_lines = [
+                f"\n<b>Processed by:</b> <b>{escape(p_by)}</b> (<code>{escape(p_mode)}</code>)",
+                f"<b>Processed at:</b> <code>{escape(p_at)}</code>",
+            ]
+            if wd_status == "rejected" and wd.get("reject_reason"):
+                extra_lines.append(
+                    f"<b>Reject Reason:</b> <code>{escape(str(wd['reject_reason'])[:240])}</code>"
+                )
+            ext_ref = wd.get("external_payout_id") or wd.get("tx_hash")
+            if ext_ref:
+                extra_lines.append(f"<b>Ref / Tx:</b> <code>{escape(str(ext_ref)[:120])}</code>")
+            processed_block = "\n".join(extra_lines)
+        elif wd.get("provider_error"):
+            processed_block = (
+                f"\n{e('warning')} <b>Last Note:</b> "
+                f"<code>{escape(str(wd['provider_error'])[:180])}</code>"
+            )
+
+        text = (
+            f"💸 <b>Payout Request #{wd_id} • Page {page} / {total_pages}</b>\n"
+            f"<b>Status:</b> {status_badge}"
+            + (f"  |  🔍 <code>{escape(search_q)}</code>" if search_q else "")
+            + f"\n\n{banner_block}"
+            f"<blockquote>"
+            f"{e('user')} <b>User:</b> {escape(fname)} ({escape(uname)}) • <code>{wd['user_id']}</code>\n"
+            f"{e('shield')} <b>Trust:</b> {trust_badge} | <b>Health:</b> <code>{warnings_n}/5 Warnings</code>\n"
+            f"<b>History:</b> Prior Paid: <b>{prior_cnt}</b> payouts / <code>${prior_sum:.4f}</code> | "
+            f"Bal: <code>${Decimal(wd['balance']):.4f}</code>\n"
+            f"────────────────────\n"
+            f"{e('usdt')} <b>Gross:</b> <code>${gross:.4f}</code> | <b>Fee:</b> <code>${fee:.4f}</code>\n"
+            f"{e('money_bag')} <b>Net to Send:</b> <code>${net:.4f} USDT</code>\n"
+            f"────────────────────\n"
+            f"{e('bsc')} <b>Method:</b> <b>{escape(method_label)}</b>\n"
+            f"<b>{dest_label}:</b> <code>{escape(str(wd['wallet_bep20']))}</code>\n"
+            f"{e('clock')} <b>Requested:</b> <code>{escape(req_ts)}</code>"
+            f"{processed_block}"
+            f"</blockquote>"
+        )
+
+        rows.append([btn(copy_label, copy_text=str(wd["wallet_bep20"]), style="primary", emoji_key="copy")])
+
+        if wd_status == "pending":
+            if is_xrocket:
+                rows.append(
+                    [
+                        btn(
+                            "Pay via xRocket ⚡",
+                            callback_data=f"wd_xrocket_pay:{wd_id}",
+                            style="success",
+                            emoji_key="bolt",
+                        ),
+                        btn(
+                            "Mark Manual Paid ✅",
+                            callback_data=f"wd_approve_notx:{wd_id}",
+                            style="primary",
+                            emoji_key="check",
+                        ),
+                    ]
+                )
+            elif is_uid:
+                rows.append(
+                    [
+                        btn(
+                            "Mark Paid ✅",
+                            callback_data=f"wd_approve_notx:{wd_id}",
+                            style="success",
+                            emoji_key="check",
+                        ),
+                        btn(
+                            "Paid + Order ID",
+                            callback_data=f"wd_approve:{wd_id}",
+                            style="primary",
+                            emoji_key="tx_hash",
+                        ),
+                    ]
+                )
+            else:
+                rows.append(
+                    [
+                        btn(
+                            "Mark Paid ✅",
+                            callback_data=f"wd_approve_notx:{wd_id}",
+                            style="success",
+                            emoji_key="check",
+                        ),
+                        btn(
+                            "Paid + TxHash",
+                            callback_data=f"wd_approve:{wd_id}",
+                            style="primary",
+                            emoji_key="tx_hash",
+                        ),
+                    ]
+                )
+            rows.append(
+                [
+                    btn(
+                        "Reject & Refund ❌",
+                        callback_data=f"wd_reject:{wd_id}",
+                        style="danger",
+                        emoji_key="error",
+                    )
+                ]
+            )
+
+    # Filter Controls (2 compact rows of 1-tap cyclers)
+    rows.append(
+        [
+            btn(f"Status: {cur_st}", callback_data="admin:pq:cycle:status", style="primary"),
+            btn(f"Method: {cur_m}", callback_data="admin:pq:cycle:method", style="primary"),
+        ]
+    )
+    rows.append(
+        [
+            btn(f"Trust: {cur_tr}", callback_data="admin:pq:cycle:trust", style="primary"),
+            btn(f"Time: {cur_d}", callback_data="admin:pq:cycle:days", style="primary"),
+        ]
+    )
+
+    # 1-by-1 Pager Row
+    if total > 0:
+        prev_p = total_pages if page <= 1 else page - 1
+        next_p = 1 if page >= total_pages else page + 1
+        rows.append(
+            [
+                btn("◀ Prev", callback_data=f"admin:pq:page:{prev_p}", style="primary"),
+                btn(f"📄 {page} / {total_pages}", callback_data="admin:pq:jump", style="primary"),
+                btn("Next ▶", callback_data=f"admin:pq:page:{next_p}", style="primary"),
+            ]
+        )
+
+    # Bottom Row
+    bottom_row = []
+    if search_q:
+        bottom_row.append(btn("Clear Search ✖", callback_data="admin:pq:clear_search", style="danger"))
+    else:
+        bottom_row.append(btn("Search 🔍", callback_data="admin:pq:search", style="primary"))
+    bottom_row.append(btn("Refresh 🔄", callback_data="admin:pq:refresh", style="primary"))
+    bottom_row.append(btn("Payout Hub", callback_data="admin:payouts", style="danger", emoji_key="back"))
+    rows.append(bottom_row)
+
+    return text, InlineKeyboardMarkup(inline_keyboard=rows), pq_updated
+
+
 async def _finalize_withdrawal_approval(
-    bot: Bot, db: Database, wd_id: int, tx_hash: Optional[str]
+    bot: Bot,
+    db: Database,
+    wd_id: int,
+    tx_hash: Optional[str],
+    admin_id: Optional[int] = None,
+    admin_name: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    wd = await db.approve_withdrawal_atomic(wd_id=wd_id, tx_hash=tx_hash)
+    wd = await db.approve_withdrawal_atomic(
+        wd_id=wd_id,
+        tx_hash=tx_hash,
+        processed_by=admin_id,
+        processed_by_name=admin_name,
+        processed_mode="admin_manual",
+    )
     if not wd:
         return None
 
-    gross_amount = Decimal(wd["amount"])
+    gross_amount = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
     fee_amount = Decimal(wd.get("fee_amount") or 0)
     net_amount = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross_amount - fee_amount)
     method = normalize_payment_method(wd.get("payment_method") or "bep20")
     is_uid = method == "binance_uid"
+    is_xr = method == "xrocket"
     method_title = format_method_title(method, fee_amount)
-    dest_label = "Binance UID" if is_uid else "BEP-20 Address"
-    wallet = escape(wd["wallet_bep20"])
+    dest_label = "Telegram ID" if is_xr else ("Binance UID" if is_uid else "BEP-20 Address")
+    wallet = escape(str(wd["wallet_bep20"]))
     tx_clean = tx_hash.strip() if tx_hash else None
-    tx_url = f"https://bscscan.com/tx/{tx_clean}" if (tx_clean and not is_uid) else None
+    tx_url = f"https://bscscan.com/tx/{tx_clean}" if (tx_clean and not is_uid and not is_xr) else None
     ref_label = "Transfer / Order ID" if is_uid else "TxHash"
 
     # Notify user
@@ -425,7 +857,7 @@ async def _finalize_withdrawal_approval(
     except Exception as exc:
         logger.debug("Could not notify user %s about approved withdrawal: %s", wd["user_id"], exc)
 
-    # Post rich Live Payout Proof to Payout Channel (Phase 5 + Phase P-1)
+    # Post rich Live Payout Proof to Payout Channel
     user_row = await db.get_user(wd["user_id"])
     await post_payout_proof(
         bot=bot,
@@ -446,7 +878,7 @@ async def _finalize_withdrawal_approval(
             "withdrawal_updated",
             {
                 "id": wd["id"],
-                "status": "approved",
+                "status": "paid",
                 "payment_method": method,
                 "net_amount": float(net_amount),
                 "tx_hash": tx_clean,
@@ -470,7 +902,7 @@ async def _finalize_withdrawal_approval(
                 "masked_user": masked_user,
                 "amount": float(net_amount),
                 "payment_method": method,
-                "tx_hash": tx_clean if not is_uid else None,
+                "tx_hash": tx_clean if (not is_uid and not is_xr) else None,
                 "created_at": created_iso,
             },
         )
@@ -480,7 +912,294 @@ async def _finalize_withdrawal_approval(
     return wd
 
 
-@admin_router.callback_query(F.data.startswith("wd_approve:"))
+async def _execute_withdrawal_rejection(
+    bot: Bot,
+    db: Database,
+    wd_id: int,
+    reason: str,
+    admin_id: int,
+    admin_name: str,
+) -> Optional[dict[str, Any]]:
+    reason_clean = (reason or "Rejected by Admin").strip()[:500]
+    wd = await db.reject_withdrawal_and_refund_atomic(
+        wd_id=wd_id,
+        reject_reason=reason_clean,
+        processed_by=admin_id,
+        processed_by_name=admin_name,
+        processed_mode="admin_reject",
+    )
+    if not wd:
+        return None
+
+    gross_amount = Decimal(
+        wd["refunded_amount"]
+        if wd.get("refunded_amount") is not None
+        else (wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
+    )
+    new_balance = Decimal(wd["new_balance"])
+    method = normalize_payment_method(wd.get("payment_method") or "bep20")
+    method_label = (
+        "xRocket Wallet"
+        if method == "xrocket"
+        else ("Binance Pay (UID)" if method == "binance_uid" else "USDT (BEP-20)")
+    )
+
+    try:
+        await bot.send_message(
+            chat_id=wd["user_id"],
+            text=(
+                f"<b>❌ Withdrawal Request #{wd_id} Rejected</b>\n"
+                f"<blockquote>\n"
+                f"💰 <b>Refunded to Vault:</b> <code>+${gross_amount:.4f} USDT</code>\n"
+                f"🌐 <b>Method:</b> {escape(method_label)}\n"
+                f"📝 <b>Reason:</b> {escape(reason_clean)}\n"
+                f"</blockquote>\n"
+                f"<i>Your full balance has been safely returned to your Task Mine vault.</i>"
+            ),
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        logger.debug("Could not notify user %s about rejected withdrawal #%s: %s", wd["user_id"], wd_id, exc)
+
+    try:
+        await publish_user_event(
+            int(wd["user_id"]),
+            "withdrawal_updated",
+            {
+                "id": int(wd["id"]),
+                "status": "rejected",
+                "reject_reason": reason_clean,
+                "tx_hash": None,
+                "balance": float(new_balance),
+            },
+        )
+        await publish_user_event(
+            int(wd["user_id"]),
+            "balance_updated",
+            {
+                "balance": float(new_balance),
+                "reason": "withdrawal_rejected",
+                "amount": float(gross_amount),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Could not publish rejected withdrawal realtime event: %s", exc)
+
+    return wd
+
+
+# --- A. Payout Command Center Home ---
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:payouts")
+async def cb_admin_payout_hub(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if callback.message:
+        text, kb = await _build_payout_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+# --- B. 1-by-1 Paginated Queue + Filters ---
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:wd:page:"))
+async def cb_admin_wd_queue_alias(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    raw_p = callback.data.split(":")[-1]
+    page_num = (int(raw_p) + 1) if raw_p.isdigit() else 1
+    pq = {**_PQ_DEFAULT_FILTER, "status": "pending", "page": max(1, page_num)}
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:pq:open:"))
+async def cb_admin_pq_open(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    mode = callback.data.split(":")[-1]
+    pq = dict(_PQ_DEFAULT_FILTER)
+    pq["status"] = "pending" if mode == "pending" else "all"
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:pq:page:"))
+async def cb_admin_pq_page(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    raw_p = callback.data.split(":")[-1]
+    pq = await _get_pq_filter(state)
+    pq["page"] = int(raw_p) if raw_p.isdigit() and int(raw_p) > 0 else 1
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:pq:cycle:"))
+async def cb_admin_pq_cycle(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    field = callback.data.split(":")[-1]
+    pq = await _get_pq_filter(state)
+    if field == "status":
+        cur = str(pq.get("status", "pending"))
+        idx = _PQ_STATUS_CYCLE.index(cur) if cur in _PQ_STATUS_CYCLE else 0
+        pq["status"] = _PQ_STATUS_CYCLE[(idx + 1) % len(_PQ_STATUS_CYCLE)]
+    elif field == "method":
+        cur = str(pq.get("method", "all"))
+        idx = _PQ_METHOD_CYCLE.index(cur) if cur in _PQ_METHOD_CYCLE else 0
+        pq["method"] = _PQ_METHOD_CYCLE[(idx + 1) % len(_PQ_METHOD_CYCLE)]
+    elif field == "trust":
+        cur = str(pq.get("trust", "all"))
+        idx = _PQ_TRUST_CYCLE.index(cur) if cur in _PQ_TRUST_CYCLE else 0
+        pq["trust"] = _PQ_TRUST_CYCLE[(idx + 1) % len(_PQ_TRUST_CYCLE)]
+    elif field == "days":
+        cur = int(pq.get("days", 0) or 0)
+        idx = _PQ_DAYS_CYCLE.index(cur) if cur in _PQ_DAYS_CYCLE else 0
+        pq["days"] = _PQ_DAYS_CYCLE[(idx + 1) % len(_PQ_DAYS_CYCLE)]
+    pq["page"] = 1
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:pq:refresh")
+async def cb_admin_pq_refresh(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    pq = await _get_pq_filter(state)
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer("Refreshed.")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:pq:clear_search")
+async def cb_admin_pq_clear_search(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    pq = await _get_pq_filter(state)
+    pq["search"] = ""
+    pq["page"] = 1
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer("Search cleared.")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:pq:jump")
+async def cb_admin_pq_jump(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.pq_jump_page)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"📄 <b>Jump to Page #</b>\n\n"
+                f"<blockquote>Send the page number you want to jump to (e.g. <code>5</code>):</blockquote>"
+            ),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:pq:refresh", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.pq_jump_page)
+async def msg_admin_pq_jump(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit() or int(raw) < 1:
+        await message.answer(
+            f"{e('warning')} Please send a valid positive page number (e.g. <code>3</code>).",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:pq:refresh", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+        return
+    pq = await _get_pq_filter(state)
+    pq["page"] = int(raw)
+    await state.set_state(None)
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# --- E. Search Payout ---
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:pq:search")
+async def cb_admin_pq_search(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.pq_search_query)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"🔍 <b>Search Payouts</b>\n\n"
+                f"<blockquote>Send Withdrawal <code>#ID</code>, <code>User ID</code>, "
+                f"<code>@username</code>, <code>Wallet address</code>, or <code>xRocket Payout ID</code> to search:</blockquote>"
+            ),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:payouts", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.pq_search_query)
+async def msg_admin_pq_search(message: Message, db: Database, state: FSMContext) -> None:
+    q = (message.text or "").strip()
+    if not q:
+        await message.answer(
+            f"{e('warning')} Please enter a search query.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:payouts", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+        return
+    pq = await _get_pq_filter(state)
+    pq["status"] = "all"
+    pq["method"] = "all"
+    pq["trust"] = "all"
+    pq["days"] = 0
+    pq["search"] = q[:120]
+    pq["page"] = 1
+    await state.set_state(None)
+    text, kb, pq_saved = await _render_pq_card(db, pq)
+    await _save_pq_filter(state, pq_saved)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# --- D. Manual Approve Recording ---
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("wd_approve:"))
 async def cb_wd_approve_start(
     callback: CallbackQuery, db: Database, state: FSMContext
 ) -> None:
@@ -499,7 +1218,7 @@ async def cb_wd_approve_start(
 
     method = normalize_payment_method(wd.get("payment_method") or "bep20")
     is_uid = method == "binance_uid"
-    gross_amount = Decimal(wd["amount"])
+    gross_amount = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
     fee_amount = Decimal(wd.get("fee_amount") or 0)
     net_amount = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross_amount - fee_amount)
     method_title = format_method_title(method, fee_amount)
@@ -520,54 +1239,53 @@ async def cb_wd_approve_start(
         f"{e('usdt')} <b>Gross:</b> <code>${gross_amount:.4f}</code> | "
         f"<b>Fee:</b> <code>${fee_amount:.4f}</code>\n"
         f"{e('money_bag')} <b>Net to Send:</b> <code>${net_amount:.4f} USDT</code>\n"
-        f"{e('withdraw')} <b>{dest_label}:</b> <code>{escape(wd['wallet_bep20'])}</code>"
+        f"{e('withdraw')} <b>{dest_label}:</b> <code>{escape(str(wd['wallet_bep20']))}</code>"
         f"</blockquote>\n\n"
         f"{prompt_line}"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
             [btn(instant_btn_label, callback_data=f"wd_approve_notx:{wd_id}", style="success", emoji_key="success")],
-            [btn("Cancel", callback_data="admin:wd:page:0", style="danger", emoji_key="back")],
+            [btn("Cancel", callback_data="admin:pq:refresh", style="danger", emoji_key="back")],
         ]
     )
     await _safe_edit(callback.message, text, markup)
     await callback.answer()
 
 
-@admin_router.callback_query(F.data.startswith("wd_approve_notx:"))
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("wd_approve_notx:"))
 async def cb_wd_approve_notx(
     callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
 ) -> None:
-    await state.clear()
+    await state.set_state(None)
     if not callback.message:
         return
-    wd_id = int(callback.data.split(":")[-1])
-    wd = await _finalize_withdrawal_approval(bot, db, wd_id, tx_hash=None)
+    raw_id = callback.data.split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid withdrawal ID.", show_alert=True)
+        return
+    wd_id = int(raw_id)
+    admin_id = callback.from_user.id if callback.from_user else None
+    admin_name = _admin_label(callback.from_user)
+
+    wd = await _finalize_withdrawal_approval(
+        bot, db, wd_id, tx_hash=None, admin_id=admin_id, admin_name=admin_name
+    )
     if not wd:
         await callback.answer("Withdrawal already processed.", show_alert=True)
         return
 
-    gross = Decimal(wd["amount"])
+    gross = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
     fee = Decimal(wd.get("fee_amount") or 0)
     net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
-    method_title = format_method_title(wd.get("payment_method") or "bep20", fee)
-    text = (
-        f"{e('success')} <b>Withdrawal #{wd_id} Approved!</b>\n\n"
-        f"<blockquote>"
-        f"Method: <b>{escape(method_title)}</b>\n"
-        f"Net Paid: <code>${net:.4f} USDT</code> (Gross: <code>${gross:.4f}</code>)\n"
-        f"User <code>{wd['user_id']}</code> has been notified."
-        f"</blockquote>"
+    banner = (
+        f"{e('success')} <b>Withdrawal #{wd_id} Marked Paid!</b> "
+        f"(<code>${net:.4f} USDT</code> by <b>{escape(admin_name)}</b>)"
     )
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
-                btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-            ]
-        ]
-    )
-    await _safe_edit(callback.message, text, markup)
+    pq = await _get_pq_filter(state)
+    text, kb, pq_saved = await _render_pq_card(db, pq, extra_banner=banner)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
     await callback.answer("Withdrawal approved!")
 
 
@@ -577,50 +1295,43 @@ async def msg_wd_tx_hash(
 ) -> None:
     data = await state.get_data()
     wd_id = data.get("wd_id")
-    wd_method = normalize_payment_method(data.get("wd_method") or "bep20")
     tx_hash = (message.text or "").strip()
-    if not tx_hash:
-        await message.answer("Please paste a valid reference / TxHash.", reply_markup=_cancel_kb("admin:wd:page:0"))
+    if not tx_hash or not wd_id:
+        await message.answer(
+            "Please paste a valid reference / TxHash.",
+            reply_markup=_cancel_kb("admin:pq:refresh"),
+        )
         return
 
-    await state.clear()
-    wd = await _finalize_withdrawal_approval(bot, db, int(wd_id), tx_hash=tx_hash)
+    await state.set_state(None)
+    admin_id = message.from_user.id if message.from_user else None
+    admin_name = _admin_label(message.from_user)
+    wd = await _finalize_withdrawal_approval(
+        bot, db, int(wd_id), tx_hash=tx_hash, admin_id=admin_id, admin_name=admin_name
+    )
     if not wd:
-        await message.answer("Withdrawal was already processed.", reply_markup=_cancel_kb("admin:wd:page:0"))
+        await message.answer("Withdrawal was already processed.", reply_markup=_cancel_kb("admin:pq:refresh"))
         return
 
-    method = normalize_payment_method(wd.get("payment_method") or wd_method)
-    is_uid = method == "binance_uid"
-    gross = Decimal(wd["amount"])
+    gross = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
     fee = Decimal(wd.get("fee_amount") or 0)
     net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
-    ref_label = "Transfer / Order ID" if is_uid else "TxHash"
-
-    kb_rows = []
-    if not is_uid:
-        kb_rows.append([btn("View on BscScan", url=f"https://bscscan.com/tx/{tx_hash}", style="primary", emoji_key="bsc")])
-    kb_rows.append(
-        [
-            btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
-            btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-        ]
+    banner = (
+        f"{e('success')} <b>Withdrawal #{wd_id} Approved!</b> "
+        f"(<code>${net:.4f} USDT</code> | Ref: <code>{escape(tx_hash[:24])}</code>)"
     )
-    await message.answer(
-        f"{e('success')} <b>Withdrawal #{wd_id} Approved!</b>\n\n"
-        f"<blockquote>"
-        f"Net Paid: <code>${net:.4f} USDT</code> (Gross: <code>${gross:.4f}</code>)\n"
-        f"{ref_label}: <code>{escape(tx_hash)}</code>"
-        f"</blockquote>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
-        disable_web_page_preview=True,
-    )
+    pq = await _get_pq_filter(state)
+    text, kb, pq_saved = await _render_pq_card(db, pq, extra_banner=banner)
+    await _save_pq_filter(state, pq_saved)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
 
 
-@admin_router.callback_query(F.data.startswith("wd_reject:"))
-async def cb_wd_reject(
-    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
+# --- C. Reject & Refund Flow with Preset or Custom Reason ---
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("wd_reject:"))
+async def cb_wd_reject_prompt(
+    callback: CallbackQuery, db: Database, state: FSMContext
 ) -> None:
-    await state.clear()
+    await state.set_state(None)
     if not callback.message:
         return
     raw_id = callback.data.split(":")[-1]
@@ -629,178 +1340,584 @@ async def cb_wd_reject(
         return
 
     wd_id = int(raw_id)
-    wd = await db.reject_withdrawal_atomic(wd_id)
-    if not wd:
+    wd = await db.get_withdrawal_by_id(wd_id)
+    if not wd or str(wd.get("status") or "").lower() not in ("pending", "processing"):
         await callback.answer("This withdrawal has already been processed.", show_alert=True)
         return
 
-    amount = Decimal(wd["amount"])
-    new_balance = Decimal(wd["new_balance"])
-    try:
-        await bot.send_message(
-            chat_id=wd["user_id"],
-            text=(
-                f"{e('error')} <b>Withdrawal #{wd_id} Rejected</b>\n\n"
-                f"<blockquote>Your withdrawal request of <code>${amount:.4f} USDT</code> was rejected "
-                f"and refunded to your balance.\n"
-                f"{e('wallet')} <b>Current Balance:</b> <code>${new_balance:.4f} USDT</code></blockquote>"
-            ),
-        )
-    except Exception as exc:
-        logger.debug("Could not notify user %s about rejected withdrawal: %s", wd["user_id"], exc)
-
-    try:
-        await publish_user_event(
-            wd["user_id"],
-            "withdrawal_updated",
-            {
-                "id": wd["id"],
-                "status": "rejected",
-                "tx_hash": None,
-                "balance": float(new_balance),
-            },
-        )
-    except Exception as exc:
-        logger.debug("Could not publish rejected withdrawal realtime event: %s", exc)
-
+    gross = Decimal(wd["gross_amount"] if wd.get("gross_amount") is not None else wd["amount"])
+    uname = f"@{wd['username']}" if wd.get("username") else f"ID {wd['user_id']}"
     text = (
-        f"{e('error')} <b>Withdrawal #{wd_id} Rejected &amp; Refunded</b>\n\n"
-        f"<blockquote>Refunded <code>${amount:.4f} USDT</code> to user <code>{wd['user_id']}</code>.</blockquote>"
+        f"❌ <b>Reject &amp; Refund Withdrawal #{wd_id}</b>\n\n"
+        f"<blockquote>"
+        f"{e('user')} <b>User:</b> {escape(uname)} (<code>{wd['user_id']}</code>)\n"
+        f"💰 <b>Full Refund Amount:</b> <code>+${gross:.4f} USDT</code>\n"
+        f"</blockquote>\n\n"
+        f"Select a <b>1-tap Preset Reason</b> or write a custom message to send to the user:"
     )
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
-                btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back"),
-            ]
+                btn("Duplicate / Multi-Account", callback_data=f"wd_reject_preset:{wd_id}:dup", style="danger"),
+                btn("Left Task Channel Early", callback_data=f"wd_reject_preset:{wd_id}:left", style="danger"),
+            ],
+            [
+                btn("Invalid Wallet / UID", callback_data=f"wd_reject_preset:{wd_id}:wallet", style="danger"),
+                btn("Suspicious / Bot Activity", callback_data=f"wd_reject_preset:{wd_id}:bot", style="danger"),
+            ],
+            [
+                btn("✍️ Write Custom Reason", callback_data=f"wd_reject_custom:{wd_id}", style="primary"),
+            ],
+            [
+                btn("Cancel", callback_data="admin:pq:refresh", style="danger", emoji_key="back"),
+            ],
         ]
     )
     await _safe_edit(callback.message, text, markup)
-    await callback.answer("Rejected and refunded.")
+    await callback.answer()
 
 
-# ------------------------------------------------------------------
-# Pending Withdrawals Queue (Paginated)
-# ------------------------------------------------------------------
-@admin_router.callback_query(F.data.startswith("admin:wd:page:"))
-async def cb_admin_wd_queue(
-    callback: CallbackQuery, db: Database, state: FSMContext
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("wd_reject_preset:"))
+async def cb_wd_reject_preset(
+    callback: CallbackQuery, db: Database, bot: Bot, state: FSMContext
 ) -> None:
-    await state.clear()
+    await state.set_state(None)
     if not callback.message:
         return
+    parts = callback.data.split(":")
+    if len(parts) < 3 or not parts[1].isdigit():
+        await callback.answer("Invalid request.", show_alert=True)
+        return
+    wd_id = int(parts[1])
+    code = parts[2]
+    reason = _REJECT_PRESETS.get(code, "Rejected by Admin")
+    admin_id = callback.from_user.id if callback.from_user else 0
+    admin_name = _admin_label(callback.from_user)
 
-    pending = await db.get_pending_withdrawals()
-    if not pending:
-        text = (
-            f"{e('withdraw')} <b>Pending Withdrawals</b>\n\n"
-            f"<blockquote>{e('verified')} No pending withdrawal requests right now.</blockquote>"
-        )
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    btn("xRocket Auto-Payout", callback_data="admin:xrocket", style="success", emoji_key="rocket"),
-                ],
-                [
-                    btn("Refresh", callback_data="admin:wd:page:0", style="primary", emoji_key="refresh"),
-                    btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
-                ],
-            ]
-        )
-        await _safe_edit(callback.message, text, markup)
-        await callback.answer()
+    wd = await _execute_withdrawal_rejection(bot, db, wd_id, reason, admin_id, admin_name)
+    if not wd:
+        await callback.answer("Already processed or locked.", show_alert=True)
         return
 
-    raw_page = callback.data.split(":")[-1]
-    idx = (int(raw_page) if raw_page.isdigit() else 0) % len(pending)
-    wd = pending[idx]
-    uname = f"@{wd['username']}" if wd.get("username") else "N/A"
-    method = normalize_payment_method(wd.get("payment_method") or "bep20")
-    is_uid = method == "binance_uid"
-    is_xrocket = method == "xrocket"
-    gross = Decimal(wd["amount"])
-    fee = Decimal(wd.get("fee_amount") or 0)
-    net = Decimal(wd["net_amount"]) if wd.get("net_amount") is not None else (gross - fee)
-    method_title = format_method_title(method, fee)
-    dest_label = "Telegram ID" if is_xrocket else ("Binance UID" if is_uid else "BEP-20 Address")
-    copy_label = "Copy Telegram ID" if is_xrocket else ("Copy Binance UID" if is_uid else "Copy BEP-20 Address")
-    trust_line = ""
-    err_line = ""
-    if is_xrocket:
-        trust = str(wd.get("trust_status") or "organic")
-        trust_line = f"{e('shield')} <b>Trust Status:</b> <code>{escape(trust)}</code>\n"
-        if wd.get("provider_error"):
-            err_line = f"\n{e('warning')} <b>Last xRocket Note:</b> <code>{escape(str(wd['provider_error'])[:180])}</code>"
+    refunded = Decimal(wd.get("refunded_amount") or wd["amount"])
+    banner = (
+        f"❌ <b>Withdrawal #{wd_id} Rejected &amp; Refunded</b> "
+        f"(<code>+${refunded:.4f} USDT</code> • <i>{escape(reason)}</i>)"
+    )
+    pq = await _get_pq_filter(state)
+    text, kb, pq_saved = await _render_pq_card(db, pq, extra_banner=banner)
+    await _save_pq_filter(state, pq_saved)
+    await _safe_edit(callback.message, text, kb)
+    await callback.answer("Rejected and refunded!")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("wd_reject_custom:"))
+async def cb_wd_reject_custom(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    if not callback.message:
+        return
+    raw_id = callback.data.split(":")[-1]
+    if not raw_id.isdigit():
+        await callback.answer("Invalid withdrawal ID.", show_alert=True)
+        return
+    wd_id = int(raw_id)
+    wd = await db.get_withdrawal_by_id(wd_id)
+    if not wd or str(wd.get("status") or "").lower() not in ("pending", "processing"):
+        await callback.answer("This withdrawal has already been processed.", show_alert=True)
+        return
+
+    await state.set_state(AdminStates.wd_reject_reason)
+    await state.update_data(reject_wd_id=wd_id)
+    await _safe_edit(
+        callback.message,
+        (
+            f"✍️ <b>Custom Rejection Reason for #{wd_id}</b>\n\n"
+            f"<blockquote>Type the exact reason message to send to user <code>{wd['user_id']}</code>.\n"
+            f"Their full gross amount will be atomically refunded.</blockquote>"
+        ),
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [btn("Cancel", callback_data="admin:pq:refresh", style="danger", emoji_key="back")]
+            ]
+        ),
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.wd_reject_reason)
+async def msg_wd_reject_reason(
+    message: Message, db: Database, bot: Bot, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    wd_id = data.get("reject_wd_id")
+    reason = (message.text or "").strip()
+    if not reason or not wd_id:
+        await message.answer(
+            f"{e('warning')} Please enter a non-empty rejection reason.",
+            reply_markup=_cancel_kb("admin:pq:refresh"),
+        )
+        return
+
+    await state.set_state(None)
+    admin_id = message.from_user.id if message.from_user else 0
+    admin_name = _admin_label(message.from_user)
+    wd = await _execute_withdrawal_rejection(bot, db, int(wd_id), reason, admin_id, admin_name)
+    if not wd:
+        await message.answer("This withdrawal was already processed.", reply_markup=_cancel_kb("admin:pq:refresh"))
+        return
+
+    refunded = Decimal(wd.get("refunded_amount") or wd["amount"])
+    banner = (
+        f"❌ <b>Withdrawal #{wd_id} Rejected &amp; Refunded</b> "
+        f"(<code>+${refunded:.4f} USDT</code> • <i>{escape(reason[:80])}</i>)"
+    )
+    pq = await _get_pq_filter(state)
+    text, kb, pq_saved = await _render_pq_card(db, pq, extra_banner=banner)
+    await _save_pq_filter(state, pq_saved)
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# --- F. Daily Spend & Financial Analytics Dashboard ---
+async def _build_payout_stats_view(
+    db: Database, extra_banner: Optional[str] = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    tz_name = await _get_payout_tz(db)
+    s = await db.get_payout_financial_summary(tz_name=tz_name)
+    td = s["today"]
+    yd = s["yesterday"]
+    d7 = s["last_7d"]
+    d30 = s["last_30d"]
+    at = s["all_time"]
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
 
     text = (
-        f"{e('withdraw')} <b>Pending Withdrawal #{wd['id']}</b>\n\n"
+        f"📊 <b>Daily Spend &amp; Financial Analytics</b>\n"
+        f"<i>Timezone:</i> <code>{escape(tz_name)}</code>\n\n"
+        f"{banner_block}"
         f"<blockquote>"
-        f"{e('user')} <b>User:</b> {escape(wd.get('full_name') or 'User')} ({escape(uname)})\n"
-        f"<b>User ID:</b> <code>{wd['user_id']}</code>\n"
-        f"{trust_line}"
-        f"<b>Balance:</b> <code>${Decimal(wd['balance']):.4f}</code> | "
-        f"<b>Earned:</b> <code>${Decimal(wd['total_earned']):.4f}</code>\n"
-        f"{e('warning')} <b>Warnings:</b> <b>{wd['warnings_count']}</b>\n"
-        f"{e('bsc')} <b>Method:</b> <b>{escape(method_title)}</b>\n"
-        f"{e('usdt')} <b>Gross:</b> <code>${gross:.4f}</code> | <b>Fee:</b> <code>${fee:.4f}</code>\n"
-        f"{e('money_bag')} <b>Net to Send:</b> <code>${net:.4f} USDT</code>\n"
-        f"<b>{dest_label}:</b>\n<code>{escape(wd['wallet_bep20'])}</code>"
-        f"{err_line}"
+        f"📅 <b>Today ({escape(s['today_date'])}):</b> <b>{td['paid_count']}</b> paid\n"
+        f"• Gross: <code>${td['gross_total']:.4f}</code> | Fees: <code>${td['fee_total']:.4f}</code> | "
+        f"<b>Net Paid:</b> <code>${td['net_paid_total']:.4f}</code>\n"
+        f"• ⚡ xRocket Auto: <code>${td['xrocket_auto']:.4f}</code> | "
+        f"xRocket Admin: <code>${td['xrocket_admin']:.4f}</code>\n"
+        f"• 🟡 Binance: <code>${td['binance']:.4f}</code> | "
+        f"🌐 BEP-20: <code>${td['bep20']:.4f}</code>\n"
+        f"────────────────────\n"
+        f"📆 <b>Yesterday:</b> <b>{yd['paid_count']}</b> | <code>${yd['net_paid_total']:.4f}</code> Net "
+        f"(<code>${yd['fee_total']:.4f}</code> fees)\n"
+        f"🗓 <b>Last 7 Days:</b> <b>{d7['paid_count']}</b> | <code>${d7['net_paid_total']:.4f}</code> Net "
+        f"(<code>${d7['fee_total']:.4f}</code> fees)\n"
+        f"🗓 <b>Last 30 Days:</b> <b>{d30['paid_count']}</b> | <code>${d30['net_paid_total']:.4f}</code> Net "
+        f"(<code>${d30['fee_total']:.4f}</code> fees)\n"
+        f"🏆 <b>All-Time:</b> <b>{at['paid_count']}</b> | <code>${at['net_paid_total']:.4f}</code> Net "
+        f"(<code>${at['fee_total']:.4f}</code> fees saved)\n"
+        f"────────────────────\n"
+        f"⏳ <b>Pending Liability:</b> <b>{s['pending_count']}</b> reqs • "
+        f"<code>${s['pending_gross_total']:.4f}</code> Gross (<code>${s['pending_net_total']:.4f}</code> Net)\n"
+        f"❌ <b>Rejected Refunded:</b> <b>{s['rejected_count']}</b> reqs • "
+        f"<code>${s['rejected_refunded_total']:.4f}</code>"
         f"</blockquote>"
     )
-
-    rows = [
-        [btn(copy_label, copy_text=wd["wallet_bep20"], style="primary", emoji_key="copy")],
-    ]
-    if is_xrocket:
-        rows.append(
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
             [
                 btn(
-                    "Pay Now via xRocket ⚡",
-                    callback_data=f"wd_xrocket_pay:{wd['id']}",
+                    "Check Live xRocket Wallet Balance 💰",
+                    callback_data="admin:payouts:xr_bal",
                     style="success",
-                    emoji_key="rocket",
-                )
-            ]
-        )
-        rows.append(
+                    emoji_key="money_bag",
+                ),
+            ],
             [
-                btn("Manual Paid", callback_data=f"wd_approve_notx:{wd['id']}", style="primary", emoji_key="success"),
-                btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
-            ]
-        )
-    elif is_uid:
-        rows.append(
+                btn(
+                    "Day-by-Day Spend History 📅",
+                    callback_data="admin:payouts:daily:1",
+                    style="primary",
+                    emoji_key="chart",
+                ),
+            ],
             [
-                btn("1-Tap Instant Approve", callback_data=f"wd_approve_notx:{wd['id']}", style="success", emoji_key="success"),
-                btn("Approve + Order ID", callback_data=f"wd_approve:{wd['id']}", style="primary", emoji_key="tx_hash"),
-            ]
-        )
-        rows.append([btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error")])
-    else:
-        rows.append(
-            [
-                btn("Approve & Send TxHash", callback_data=f"wd_approve:{wd['id']}", style="success", emoji_key="success"),
-                btn("Reject & Refund", callback_data=f"wd_reject:{wd['id']}", style="danger", emoji_key="error"),
-            ]
-        )
-    if len(pending) > 1:
-        rows.append(
-            [
-                btn("Prev", callback_data=f"admin:wd:page:{(idx - 1) % len(pending)}", style="primary", emoji_key="prev"),
-                btn(f"Page {idx + 1}/{len(pending)}", callback_data="noop", style="primary"),
-                btn("Next", callback_data=f"admin:wd:page:{(idx + 1) % len(pending)}", style="primary", emoji_key="next"),
-            ]
-        )
-    rows.append(
-        [
-            btn("xRocket Hub", callback_data="admin:xrocket", style="primary", emoji_key="rocket"),
-            btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+                btn("Refresh 🔄", callback_data="admin:payouts:stats", style="primary"),
+                btn("Back to Payout Hub", callback_data="admin:payouts", style="danger", emoji_key="back"),
+            ],
         ]
     )
+    return text, markup
 
-    await _safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=rows))
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:payouts:stats")
+async def cb_admin_payout_stats(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if callback.message:
+        text, kb = await _build_payout_stats_view(db)
+        await _safe_edit(callback.message, text, kb)
     await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:payouts:xr_bal")
+async def cb_admin_payout_xr_bal(callback: CallbackQuery, db: Database) -> None:
+    await callback.answer("Checking live xRocket wallet balance...")
+    res = await check_xrocket_connection(db)
+    if res.get("ok"):
+        balances = res.get("balances") or {}
+        usdt_bal = balances.get("USDT", 0.0)
+        banner = (
+            f"{e('success')} <b>Live xRocket Wallet:</b> "
+            f"<code>${usdt_bal:.4f} USDT</code> ({escape(str(res.get('app_name') or 'xRocket'))})"
+        )
+    else:
+        banner = f"{e('error')} <b>xRocket Balance Check Failed:</b> <code>{escape(str(res.get('error') or 'Unknown'))}</code>"
+    if callback.message:
+        text, kb = await _build_payout_stats_view(db, extra_banner=banner)
+        await _safe_edit(callback.message, text, kb)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:payouts:daily:"))
+async def cb_admin_payout_daily(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    raw_p = callback.data.split(":")[-1]
+    req_p = int(raw_p) if raw_p.isdigit() and int(raw_p) > 0 else 1
+    tz_name = await _get_payout_tz(db)
+    data = await db.get_daily_payout_spend_paginated(tz_name=tz_name, page=req_p, per_page=7)
+    items = data["items"]
+    page = data["page"]
+    total_pages = data["total_pages"]
+
+    if not items:
+        body = "No paid withdrawal history recorded yet."
+    else:
+        lines = []
+        for d in items:
+            lines.append(
+                f"📅 <b>{escape(d['day'])}</b> — <b>{d['count']}</b> paid\n"
+                f"   Gross <code>${d['gross_usdt']:.4f}</code> | Fee <code>${d['fee_usdt']:.4f}</code> | "
+                f"<b>Net</b> <code>${d['net_usdt']:.4f}</code>\n"
+                f"   <i>xRocket: ${d['xrocket_net']:.4f} • Manual: ${d['manual_net']:.4f}</i>"
+            )
+        body = "\n".join(lines)
+
+    text = (
+        f"📅 <b>Day-by-Day Spend History</b> "
+        f"(Page {page} / {max(1, total_pages)})\n"
+        f"<i>Timezone:</i> <code>{escape(tz_name)}</code> • <i>Total Active Days:</i> <b>{data['total_days']}</b>\n\n"
+        f"<blockquote>{body}</blockquote>"
+    )
+    kb_rows = []
+    if total_pages > 1:
+        prev_p = total_pages if page <= 1 else page - 1
+        next_p = 1 if page >= total_pages else page + 1
+        kb_rows.append(
+            [
+                btn("◀ Prev Week", callback_data=f"admin:payouts:daily:{prev_p}", style="primary"),
+                btn(f"Page {page} / {total_pages}", callback_data="noop", style="primary"),
+                btn("Next Week ▶", callback_data=f"admin:payouts:daily:{next_p}", style="primary"),
+            ]
+        )
+    kb_rows.append(
+        [
+            btn("Spend Summary 📊", callback_data="admin:payouts:stats", style="primary"),
+            btn("Payout Hub", callback_data="admin:payouts", style="danger", emoji_key="back"),
+        ]
+    )
+    await _safe_edit(callback.message, text, InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await callback.answer()
+
+
+# --- G. Admin Approval Audit Report ---
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:payouts:audit:"))
+async def cb_admin_payout_audit(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if not callback.message:
+        return
+    raw_d = callback.data.split(":")[-1]
+    days = int(raw_d) if raw_d.isdigit() else 0
+    tz_name = await _get_payout_tz(db)
+    stats = await db.get_admin_payout_audit_stats(days=days, tz_name=tz_name)
+    period_label = {1: "Today", 7: "Last 7 Days", 30: "Last 30 Days", 0: "All-Time"}.get(days, "All-Time")
+
+    if not stats:
+        body = "No processed payouts recorded for this period."
+    else:
+        lines = []
+        for row in stats[:20]:
+            is_auto = row["admin_id"] == 0
+            who = f"⚡ <b>{escape(row['admin_name'])}</b>" if is_auto else (
+                f"👮 <b>{escape(row['admin_name'])}</b> (<code>{row['admin_id']}</code>)"
+            )
+            last_ts = _fmt_ts(row["last_action_at"], tz_name)
+            lines.append(
+                f"{who}\n"
+                f"   ✅ Approved: <b>{row['approved_count']}</b> (<code>${row['approved_net_usdt']:.4f}</code> Net)\n"
+                f"   ❌ Rejected: <b>{row['rejected_count']}</b> (<code>${row['rejected_usdt']:.4f}</code> Refunded)\n"
+                f"   🕒 Last Action: <code>{escape(last_ts)}</code>"
+            )
+        body = "\n\n".join(lines)
+
+    text = (
+        f"👮 <b>Admin Approval Audit Report — {period_label}</b>\n"
+        f"<i>Timezone:</i> <code>{escape(tz_name)}</code>\n\n"
+        f"<blockquote>{body}</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Today", callback_data="admin:payouts:audit:1", style="success" if days == 1 else "primary"),
+                btn("7 Days", callback_data="admin:payouts:audit:7", style="success" if days == 7 else "primary"),
+                btn("30 Days", callback_data="admin:payouts:audit:30", style="success" if days == 30 else "primary"),
+                btn("All-Time", callback_data="admin:payouts:audit:0", style="success" if days == 0 else "primary"),
+            ],
+            [
+                btn("Back to Payout Hub", callback_data="admin:payouts", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    await _safe_edit(callback.message, text, markup)
+    await callback.answer()
+
+
+# --- H. xRocket Fee & Stats Timezone Controls ---
+async def _build_payout_settings_view(
+    db: Database, extra_banner: Optional[str] = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    tz_name = db._safe_tz_name(settings.get("payout_stats_timezone", "UTC"))
+    try:
+        fee_pct = Decimal(str(settings.get("xrocket_fee_pct", "0")).strip() or "0")
+    except Exception:
+        fee_pct = Decimal("0")
+    try:
+        fee_fixed = Decimal(str(settings.get("xrocket_fee_fixed", "0")).strip() or "0")
+    except Exception:
+        fee_fixed = Decimal("0")
+
+    sample_gross = Decimal("1.00")
+    sample_fee = ((sample_gross * fee_pct / Decimal("100")) + fee_fixed).quantize(Decimal("0.0001"))
+    sample_net = max(Decimal("0"), sample_gross - sample_fee)
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+
+    text = (
+        f"⚙️ <b>xRocket Payout Fees &amp; Analytics Settings</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"⚡ <b>xRocket Percentage Fee:</b> <code>{fee_pct:g}%</code>\n"
+        f"💵 <b>xRocket Flat Fixed Fee:</b> <code>${fee_fixed:.4f} USDT</code>\n"
+        f"🧮 <b>Example ($1.00 withdrawal):</b> Fee <code>${sample_fee:.4f}</code> → User gets <code>${sample_net:.4f} USDT</code>\n"
+        f"🌍 <b>Stats Timezone:</b> <code>{escape(tz_name)}</code>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Set xRocket Fee %", callback_data="admin:xr:set_fee_pct", style="primary", emoji_key="settings"),
+                btn("Set xRocket Flat Fee ($)", callback_data="admin:xr:set_fee_fixed", style="primary", emoji_key="usdt"),
+            ],
+            [
+                btn("Set Stats Timezone 🌍", callback_data="admin:payouts:tz", style="primary", emoji_key="clock"),
+                btn("xRocket Auto-Payout Hub", callback_data="admin:xrocket", style="success", emoji_key="rocket"),
+            ],
+            [
+                btn("Back to Payout Hub", callback_data="admin:payouts", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:payouts:settings")
+async def cb_admin_payout_settings(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    if callback.message:
+        text, kb = await _build_payout_settings_view(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:xr:set_fee_pct")
+async def cb_admin_xr_set_fee_pct(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.xr_fee_pct)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"⚡ <b>Set xRocket Percentage Fee (%)</b>\n\n"
+                f"<blockquote>Enter percentage fee (0 to 50), e.g. <code>0</code>, <code>1.5</code>, <code>2</code>, or <code>5</code>:</blockquote>"
+            ),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:payouts:settings", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_fee_pct)
+async def msg_admin_xr_fee_pct(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").replace("%", "").strip()
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < Decimal("0") or val > Decimal("50"):
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer(
+            f"{e('warning')} Enter a valid percentage between <code>0</code> and <code>50</code>.",
+            reply_markup=_cancel_kb("admin:payouts:settings"),
+        )
+        return
+
+    val_str = f"{val.normalize():f}"
+    await db.set_setting("xrocket_fee_pct", val_str)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "payments"})
+    await state.set_state(None)
+    text, kb = await _build_payout_settings_view(
+        db, extra_banner=f"{e('success')} xRocket Percentage Fee updated to <code>{val:g}%</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:xr:set_fee_fixed")
+async def cb_admin_xr_set_fee_fixed(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.xr_fee_fixed)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"💵 <b>Set xRocket Flat Fixed Fee (USDT)</b>\n\n"
+                f"<blockquote>Enter fixed USDT fee per xRocket payout, e.g. <code>0</code>, <code>0.005</code>, or <code>0.01</code>:</blockquote>"
+            ),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:payouts:settings", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.xr_fee_fixed)
+async def msg_admin_xr_fee_fixed(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").replace("$", "").strip()
+    try:
+        val = Decimal(raw)
+        if not val.is_finite() or val < Decimal("0") or val > Decimal("100"):
+            raise ValueError()
+    except (InvalidOperation, ValueError):
+        await message.answer(
+            f"{e('warning')} Enter a valid non-negative USDT amount (e.g. <code>0.005</code>).",
+            reply_markup=_cancel_kb("admin:payouts:settings"),
+        )
+        return
+
+    val_str = f"{val:.4f}".rstrip("0").rstrip(".") or "0"
+    await db.set_setting("xrocket_fee_fixed", val_str)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "payments"})
+    await state.set_state(None)
+    text, kb = await _build_payout_settings_view(
+        db, extra_banner=f"{e('success')} xRocket Flat Fee updated to <code>${val:.4f} USDT</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:payouts:tz")
+async def cb_admin_payout_tz_menu(
+    callback: CallbackQuery, db: Database, state: FSMContext
+) -> None:
+    await state.set_state(None)
+    cur_tz = await _get_payout_tz(db)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"🌍 <b>Payout Analytics Timezone</b>\n\n"
+                f"<blockquote>Current Timezone: <code>{escape(cur_tz)}</code>\n"
+                f"Used for <b>Today's Spend</b> and <b>Day-by-Day</b> grouping.</blockquote>"
+            ),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        btn("UTC", callback_data="admin:payouts:tz_set:UTC", style="success" if cur_tz == "UTC" else "primary"),
+                        btn("Asia/Dhaka (+06)", callback_data="admin:payouts:tz_set:Asia/Dhaka", style="success" if cur_tz == "Asia/Dhaka" else "primary"),
+                    ],
+                    [
+                        btn("✍️ Custom IANA Timezone", callback_data="admin:payouts:tz_custom", style="primary"),
+                    ],
+                    [
+                        btn("Back", callback_data="admin:payouts:settings", style="danger", emoji_key="back"),
+                    ],
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:payouts:tz_set:"))
+async def cb_admin_payout_tz_quick(callback: CallbackQuery, db: Database) -> None:
+    tz_val = callback.data.split(":", 3)[-1].strip()
+    try:
+        ZoneInfo(tz_val)
+    except Exception:
+        await callback.answer("Invalid timezone.", show_alert=True)
+        return
+    await db.set_setting("payout_stats_timezone", tz_val)
+    await db.invalidate_settings_cache()
+    if callback.message:
+        text, kb = await _build_payout_settings_view(
+            db, extra_banner=f"{e('success')} Stats Timezone set to <code>{escape(tz_val)}</code>."
+        )
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Timezone set to {tz_val}")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:payouts:tz_custom")
+async def cb_admin_payout_tz_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.payout_stats_tz)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            (
+                f"🌍 <b>Enter Custom IANA Timezone</b>\n\n"
+                f"<blockquote>Examples: <code>UTC</code>, <code>Asia/Dhaka</code>, <code>Asia/Kolkata</code>, <code>America/New_York</code>, <code>Europe/London</code></blockquote>"
+            ),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [btn("Cancel", callback_data="admin:payouts:tz", style="danger", emoji_key="back")]
+                ]
+            ),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.payout_stats_tz)
+async def msg_admin_payout_tz_custom(message: Message, db: Database, state: FSMContext) -> None:
+    tz_val = (message.text or "").strip()
+    try:
+        ZoneInfo(tz_val)
+    except Exception:
+        await message.answer(
+            f"{e('warning')} Invalid IANA timezone <code>{escape(tz_val)}</code>. Try e.g. <code>UTC</code> or <code>Asia/Dhaka</code>.",
+            reply_markup=_cancel_kb("admin:payouts:tz"),
+        )
+        return
+    await db.set_setting("payout_stats_timezone", tz_val)
+    await db.invalidate_settings_cache()
+    await state.set_state(None)
+    text, kb = await _build_payout_settings_view(
+        db, extra_banner=f"{e('success')} Stats Timezone updated to <code>{escape(tz_val)}</code>."
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
 
 
 # ------------------------------------------------------------------
@@ -7825,6 +8942,10 @@ async def _build_xrocket_hub(
         fee_pct = Decimal(cfg["fee_pct"])
     except Exception:
         fee_pct = Decimal("0")
+    try:
+        fee_fixed = Decimal(cfg.get("fee_fixed", "0"))
+    except Exception:
+        fee_fixed = Decimal("0")
 
     mode_display = (
         f"Instant Auto (Organic ≤ ${max_cap:.2f})"
@@ -7842,8 +8963,8 @@ async def _build_xrocket_hub(
         f"<b>API Key:</b> <code>{escape(api_key_masked)}</code>\n"
         f"<b>Payout Mode:</b> <b>{escape(mode_display)}</b>\n"
         f"<b>Min Withdraw:</b> <code>${min_wd:.2f}</code> | "
-        f"<b>Auto-Payout Max Cap:</b> <code>${max_cap:.2f}</code> | "
-        f"<b>Fee:</b> <code>{fee_pct:g}%</code>\n"
+        f"<b>Auto-Payout Max Cap:</b> <code>${max_cap:.2f}</code>\n"
+        f"<b>xRocket Fee:</b> <code>{fee_pct:g}% + ${fee_fixed:.4f}</code>\n"
         f"<b>Organic-Only Auto Guard:</b> <b>{'ON' if require_organic else 'OFF'}</b>\n"
         f"<b>API Base URL:</b> <code>{escape(cfg['api_base_url'])}</code>\n"
         f"<b>Webhook URL:</b> <code>{escape(webhook_url)}</code>\n"
@@ -7897,6 +9018,20 @@ async def _build_xrocket_hub(
             ],
             [
                 btn(
+                    "Set xRocket Fee %",
+                    callback_data="admin:xr:set_fee_pct",
+                    style="primary",
+                    emoji_key="settings",
+                ),
+                btn(
+                    "Set xRocket Flat Fee ($)",
+                    callback_data="admin:xr:set_fee_fixed",
+                    style="primary",
+                    emoji_key="usdt",
+                ),
+            ],
+            [
+                btn(
                     f"Organic Auto Guard: {'ON' if require_organic else 'OFF'}",
                     callback_data="admin:xr:toggle_organic",
                     style="success" if require_organic else "danger",
@@ -7911,10 +9046,24 @@ async def _build_xrocket_hub(
             ],
             [
                 btn(
+                    "Set Stats Timezone 🌍",
+                    callback_data="admin:payouts:tz",
+                    style="primary",
+                    emoji_key="clock",
+                ),
+                btn(
                     "Edit API Base URL",
                     callback_data="admin:xr:set_base_url",
                     style="primary",
                     emoji_key="settings",
+                ),
+            ],
+            [
+                btn(
+                    "Payout Hub",
+                    callback_data="admin:payouts",
+                    style="primary",
+                    emoji_key="withdraw",
                 ),
                 btn(
                     "Back to Admin",
@@ -8304,9 +9453,9 @@ async def msg_admin_xr_base_url(
     await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
 
 
-@admin_router.callback_query(F.data.startswith("wd_xrocket_pay:"))
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("wd_xrocket_pay:"))
 async def cb_wd_xrocket_pay(
-    callback: CallbackQuery, bot: Bot, db: Database
+    callback: CallbackQuery, bot: Bot, db: Database, state: FSMContext
 ) -> None:
     raw_id = callback.data.split(":", 1)[1]
     if not raw_id.isdigit():
@@ -8315,46 +9464,40 @@ async def cb_wd_xrocket_pay(
     wd_id = int(raw_id)
     await callback.answer("Sending payout via xRocket Pay API...")
 
-    res = await execute_xrocket_payout(db, bot, wd_id, force_admin=True)
+    admin_id = callback.from_user.id if callback.from_user else None
+    admin_name = _admin_label(callback.from_user)
+    res = await execute_xrocket_payout(
+        db,
+        bot,
+        wd_id,
+        force_admin=True,
+        admin_id=admin_id,
+        admin_name=admin_name,
+    )
     status = res.get("status")
     if res.get("ok") and status in ("paid", "approved"):
         ext_id = res.get("external_payout_id") or res.get("client_payout_id") or "N/A"
-        text = (
-            f"{e('success')} <b>Withdrawal #{wd_id} Paid via xRocket!</b>\n\n"
-            f"<blockquote>"
-            f"<b>Status:</b> <b>Paid Successfully</b>\n"
-            f"<b>Reference:</b> <code>{escape(str(ext_id))}</code>"
-            f"</blockquote>"
+        banner = (
+            f"{e('success')} <b>Withdrawal #{wd_id} Paid via xRocket!</b> "
+            f"(Ref: <code>{escape(str(ext_id))}</code> • by <b>{escape(admin_name)}</b>)"
         )
     elif res.get("ok") and status == "processing":
         ext_id = res.get("external_payout_id") or res.get("client_payout_id") or "N/A"
-        text = (
-            f"{e('clock')} <b>Withdrawal #{wd_id} Processing on xRocket</b>\n\n"
-            f"<blockquote>"
-            f"<b>Status:</b> <b>Processing</b> (awaiting webhook confirmation)\n"
-            f"<b>Reference:</b> <code>{escape(str(ext_id))}</code>"
-            f"</blockquote>"
+        banner = (
+            f"{e('clock')} <b>Withdrawal #{wd_id} Processing on xRocket</b> "
+            f"(Ref: <code>{escape(str(ext_id))}</code>)"
         )
     else:
         err = str(res.get("error") or "Unknown error")
-        text = (
-            f"{e('error')} <b>xRocket Payout #{wd_id} Failed</b>\n\n"
-            f"<blockquote>"
-            f"<b>Status:</b> Kept <b>pending</b> (no funds lost)\n"
-            f"<b>Error:</b> <code>{escape(err)}</code>"
-            f"</blockquote>"
+        banner = (
+            f"{e('error')} <b>xRocket Payout #{wd_id} Failed</b> (kept pending): "
+            f"<code>{escape(err[:160])}</code>"
         )
 
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                btn("Pending Queue", callback_data="admin:wd:page:0", style="primary", emoji_key="withdraw"),
-                btn("xRocket Hub", callback_data="admin:xrocket", style="success", emoji_key="rocket"),
-            ],
-            [btn("Admin Panel", callback_data="menu:admin", style="danger", emoji_key="back")],
-        ]
-    )
     if callback.message:
+        pq = await _get_pq_filter(state)
+        text, kb, pq_saved = await _render_pq_card(db, pq, extra_banner=banner)
+        await _save_pq_filter(state, pq_saved)
         await _safe_edit(callback.message, text, kb)
 
 
