@@ -3,6 +3,7 @@ import hmac
 import logging
 import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from html import escape
@@ -293,35 +294,102 @@ def verify_xrocket_webhook_signature(
 ) -> bool:
     """
     Verify xRocket Pay webhook HMAC-SHA256 signature using constant-time comparison.
-    Checks `X-Rocket-Pay-Signature`, `Rocket-Pay-Signature`, and `Signature` headers
-    (case-insensitive) against:
-      1) custom_secret.encode() (if configured), AND
-      2) hashlib.sha256(api_key.encode()).digest() (xRocket Pay standard signing key).
+
+    Supports:
+      1) Current Pay API v1 (`Signature` + `Signature-Timestamp` [ms or s] + `Signature-Version`):
+         HMAC-SHA256(webhook_secret, f"{raw_timestamp}.".encode("utf-8") + raw_body)
+      2) Legacy Pay API (`Rocket-Pay-Signature` / `X-Rocket-Pay-Signature`):
+         HMAC-SHA256(SHA256(api_key), raw_body)
     """
     if not raw_body:
+        logger.warning("xRocket webhook verify failed: empty_body")
         return False
 
     lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
-    provided = (
-        lowered.get("x-rocket-pay-signature")
-        or lowered.get("rocket-pay-signature")
-        or lowered.get("signature")
+    sig_hdr = lowered.get("signature", "").strip()
+    ts_hdr = lowered.get("signature-timestamp", "").strip()
+    sig_version = lowered.get("signature-version", "").strip() or "unspecified"
+    legacy_sig = (
+        lowered.get("rocket-pay-signature")
+        or lowered.get("x-rocket-pay-signature")
         or ""
     ).strip()
-    if not provided:
+
+    sig_header_names = sorted(
+        k for k in lowered.keys() if "sign" in k or "rocket" in k or "timestamp" in k
+    )
+
+    if not sig_hdr and not legacy_sig:
+        logger.warning(
+            "xRocket webhook verify failed: missing_headers | headers_seen=%s",
+            sig_header_names,
+        )
         return False
 
-    if provided.lower().startswith("sha256="):
-        provided = provided[7:].strip()
-    provided_lower = provided.lower()
+    # Branch 1: Current xRocket Pay API v1 (Signature + Signature-Timestamp)
+    if sig_hdr and ts_hdr:
+        webhook_secret = (custom_secret or "").strip()
+        if not webhook_secret:
+            logger.warning(
+                "xRocket webhook verify failed: empty_webhook_secret | headers_seen=%s | sig_version=%s",
+                sig_header_names,
+                sig_version,
+            )
+            return False
+
+        try:
+            ts_raw = int(ts_hdr)
+        except ValueError:
+            logger.warning(
+                "xRocket webhook verify failed: invalid_timestamp | headers_seen=%s | sig_version=%s",
+                sig_header_names,
+                sig_version,
+            )
+            return False
+
+        ts_seconds = ts_raw / 1000.0 if ts_raw > 10_000_000_000 else float(ts_raw)
+        drift = abs(time.time() - ts_seconds)
+        if drift > 600.0:
+            logger.warning(
+                "xRocket webhook verify failed: timestamp_drift_sec=%.1f | headers_seen=%s | sig_version=%s",
+                drift,
+                sig_header_names,
+                sig_version,
+            )
+            return False
+
+        provided_v1 = sig_hdr[7:].strip() if sig_hdr.lower().startswith("sha256=") else sig_hdr
+        signed_payload = f"{ts_hdr}.".encode("utf-8") + raw_body
+        expected_hex = hmac.new(
+            webhook_secret.encode("utf-8"), signed_payload, hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(expected_hex.lower(), provided_v1.lower()):
+            return True
+
+        logger.warning(
+            "xRocket webhook verify failed: hmac_mismatch | headers_seen=%s | sig_version=%s",
+            sig_header_names,
+            sig_version,
+        )
+        return False
+
+    # Branch 2: Legacy Rocket-Pay-Signature fallback (or Signature without timestamp)
+    legacy_provided = legacy_sig or sig_hdr
+    if legacy_provided.lower().startswith("sha256="):
+        legacy_provided = legacy_provided[7:].strip()
+    provided_lower = legacy_provided.lower()
 
     candidate_keys: list[bytes] = []
-    if (custom_secret or "").strip():
-        candidate_keys.append(custom_secret.strip().encode("utf-8"))
     if (api_key or "").strip():
         candidate_keys.append(hashlib.sha256(api_key.strip().encode("utf-8")).digest())
+    if (custom_secret or "").strip():
+        candidate_keys.append(custom_secret.strip().encode("utf-8"))
 
     if not candidate_keys:
+        logger.warning(
+            "xRocket webhook verify failed: empty_api_key_and_secret | headers_seen=%s",
+            sig_header_names,
+        )
         return False
 
     for key_bytes in candidate_keys:
@@ -329,6 +397,11 @@ def verify_xrocket_webhook_signature(
         if hmac.compare_digest(expected, provided_lower):
             return True
 
+    logger.warning(
+        "xRocket webhook verify failed: hmac_mismatch | headers_seen=%s | sig_version=%s",
+        sig_header_names,
+        sig_version,
+    )
     return False
 
 
