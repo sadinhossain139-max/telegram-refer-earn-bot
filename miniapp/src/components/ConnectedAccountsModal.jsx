@@ -262,6 +262,10 @@ export function ConnectedAccountsModal({
             )}
           </div>
 
+          <p className="text-[10.5px] text-[var(--tm-text-secondary)] leading-snug">
+            Profile must be Public (and set Following List to Everyone for Follow tasks).
+          </p>
+
           {tiktokAccount && (
             <>
               <div className="grid grid-cols-3 gap-2 pt-1 border-t border-white/10">

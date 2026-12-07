@@ -1435,7 +1435,7 @@ def create_miniapp_router(
 
                 assert tt_account is not None
                 try:
-                    verified, fail_msg = await verify_tiktok_task_action(tt_account, task)
+                    verified, fail_msg = await verify_tiktok_task_action(tt_account, task, db=db)
                 except TikTokServiceError as exc:
                     return JSONResponse(
                         status_code=exc.status_code,
@@ -2053,11 +2053,7 @@ def create_miniapp_router(
     ) -> JSONResponse:
         user_id = int(user["user_id"])
         try:
-            ttl_sec = int(await db.get_setting("social_bind_ttl_seconds", "900") or 900)
-            sess = await rls.get_or_create_bind_session(db, "tiktok", user_id, body.username, ttl_seconds=ttl_sec)
             res = await start_tiktok_connect(db, user_id, body.username)
-            res["code"] = sess["code"]
-            res["expires_in_seconds"] = sess["expires_in_seconds"]
             res["verify_cooldown_seconds"] = await rls.get_bind_verify_cooldown(db, "tiktok", user_id)
             return JSONResponse(status_code=200, content=res)
         except TikTokServiceError as exc:
@@ -2071,31 +2067,17 @@ def create_miniapp_router(
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
         user_id = int(user["user_id"])
-        cd_rem = await rls.get_bind_verify_cooldown(db, "tiktok", user_id)
-        if cd_rem > 0:
-            return JSONResponse(
-                status_code=429,
-                content={
-                    "ok": False,
-                    "error": "rate_limited",
-                    "retry_after_seconds": cd_rem,
-                    "message": f"Please wait {cd_rem}s before retrying TikTok verification.",
-                },
-            )
         try:
             account = await verify_tiktok_connect(db, user_id)
-            await rls.clear_bind_session(db, "tiktok", user_id)
             await evaluate_adv_referral_qualification(db, user_id, bot)
             return JSONResponse(
                 status_code=200,
                 content={"ok": True, "tiktok_account": account},
             )
         except TikTokServiceError as exc:
-            cd_sec = int(await db.get_setting("social_bind_verify_cooldown_seconds", "60") or 60)
-            fail_info = await rls.record_bind_verify_failure(db, "tiktok", user_id, cd_sec)
             return JSONResponse(
                 status_code=exc.status_code,
-                content={"ok": False, "message": exc.message, "retry_after_seconds": fail_info["retry_after_seconds"], **exc.extra},
+                content={"ok": False, "message": exc.message, **exc.extra},
             )
 
     @api_router.post("/tiktok/sync")

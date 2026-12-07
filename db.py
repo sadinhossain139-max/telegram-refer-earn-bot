@@ -131,6 +131,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "social_bind_verify_cooldown_seconds": "60",
     "task_submit_countdown_seconds": "30",
     "task_fail_cooldown_seconds": "120",
+    # Phase TT-2: ScrapeCreators TikTok Provider
+    "scrapecreators_api_key": "",
+    "tiktok_provider": "scrapecreators",
+    "tiktok_min_followers": "0",
     # Phase F-2: Client Order xRocket Deposit & Balance Checkout
     "order_xrocket_deposit_enabled": "true",
     "order_min_deposit_usdt": "2.00",
@@ -1142,9 +1146,13 @@ class Database:
                 ('social_bind_ttl_seconds', '900'),
                 ('social_bind_verify_cooldown_seconds', '60'),
                 ('task_submit_countdown_seconds', '30'),
-                ('task_fail_cooldown_seconds', '120')
+                ('task_fail_cooldown_seconds', '120'),
+                ('scrapecreators_api_key', ''),
+                ('tiktok_provider', 'scrapecreators'),
+                ('tiktok_min_followers', '0')
             ON CONFLICT (key) DO NOTHING
             """,
+            "UPDATE settings SET value = 'scrapecreators' WHERE key = 'tiktok_provider'",
         ]
         try:
             async with self.pool.acquire() as conn:
@@ -1226,6 +1234,11 @@ class Database:
     async def count_instagram_accounts(self) -> int:
         assert self.pool is not None
         val = await self.pool.fetchval("SELECT COUNT(*)::INT FROM user_instagram_accounts")
+        return int(val or 0)
+
+    async def count_tiktok_accounts(self) -> int:
+        assert self.pool is not None
+        val = await self.pool.fetchval("SELECT COUNT(*)::INT FROM user_tiktok_accounts")
         return int(val or 0)
 
     async def set_task_ig_media_pk(self, task_id: int, media_pk: str) -> None:

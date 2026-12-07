@@ -207,6 +207,9 @@ class AdminStates(StatesGroup):
     ig_task_reward = State()
     ig_task_keyword = State()
     ig_task_max_users = State()
+    # Phase TT-2: ScrapeCreators TikTok Hub FSM states
+    tt_api_key = State()
+    tt_min_followers = State()
 
 
 # ------------------------------------------------------------------
@@ -3445,11 +3448,7 @@ async def _render_settings(message: Message, db: Database) -> None:
     ip_on = s.get("ip_verify_enabled", "true").lower() == "true"
     x_on = s.get("x_tasks_enabled", "true").lower() == "true"
     tt_on = s.get("tt_tasks_enabled", "true").lower() == "true"
-    tt_provider_label = (
-        "socially + tiktok-private-api"
-        if config.tiktok_profile_source == "socially"
-        else "tiktok-private-api"
-    )
+    tt_provider_label = (s.get("tiktok_provider") or "scrapecreators").strip() or "scrapecreators"
     task_ch = s.get("task_channel", "").strip() or "Not set"
     payout_ch = s.get("payout_channel_id", "").strip() or "Not set"
 
@@ -3498,6 +3497,12 @@ async def _render_settings(message: Message, db: Database) -> None:
                     callback_data="admin:toggle_tt_tasks",
                     style="success" if tt_on else "danger",
                     emoji_key="fire",
+                ),
+                btn(
+                    "TikTok Settings (ScrapeCreators)",
+                    callback_data="admin:tt",
+                    style="primary",
+                    emoji_key="settings",
                 ),
             ],
             [
@@ -11571,6 +11576,158 @@ async def msg_admin_igtask_max_users(message: Message, db: Database, state: FSMC
     text, kb = await _build_ig_hub(
         db, extra_banner=f"{e('success')} Created Instagram task <b>#{row['id']}</b>!"
     )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# ==================================================================
+# Phase TT-2: TikTok Settings Hub (ScrapeCreators)
+# ==================================================================
+async def _build_tiktok_hub(
+    db: Database,
+    extra_banner: Optional[str] = None,
+    credits_display: Optional[str] = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    enabled = str(settings.get("tt_tasks_enabled", "true")).strip().lower() == "true"
+    api_key = (settings.get("scrapecreators_api_key") or "").strip() or os.getenv("SCRAPECREATORS_API_KEY", "").strip()
+    min_fol = int(settings.get("tiktok_min_followers", "0") or 0)
+    linked_cnt = await db.count_tiktok_accounts()
+
+    status_disp = f"{e('status_on')} ON" if enabled else f"{e('status_off')} OFF"
+    key_disp = f"Set ✓ (<code>...{escape(api_key[-4:])}</code>)" if api_key else "Not Set"
+    credits_line = (
+        f"<b>ScrapeCreators Credits:</b> <code>{escape(credits_display)}</code>\n"
+        if credits_display is not None
+        else "<b>ScrapeCreators Credits:</b> <i>Tap Check Credits below (0 credits)</i>\n"
+    )
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+
+    text = (
+        f"🎵 <b>TikTok Settings Hub (ScrapeCreators)</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"<b>Status:</b> <b>{status_disp}</b>\n"
+        f"<b>Provider:</b> <code>ScrapeCreators</code>\n"
+        f"<b>API Key:</b> {key_disp}\n"
+        f"{credits_line}"
+        f"<b>Min Followers:</b> <code>{min_fol}</code> | "
+        f"<b>Linked TikTok Accounts:</b> <b>{linked_cnt}</b>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"TikTok: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:tt:toggle",
+                    style="success" if enabled else "danger",
+                ),
+                btn("Set ScrapeCreators Key 🔑", callback_data="admin:tt:set_key", style="primary"),
+            ],
+            [
+                btn("Check Credits & Test API ⚡", callback_data="admin:tt:check_credits", style="success"),
+                btn("Min Followers", callback_data="admin:tt:set_min_fol", style="primary"),
+            ],
+            [
+                btn("Back", callback_data="admin:settings", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:tt")
+async def cb_admin_tt_hub(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.set_state(None)
+    if callback.message:
+        text, kb = await _build_tiktok_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:tt:toggle")
+async def cb_admin_tt_toggle(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("tt_tasks_enabled", "true")).lower() == "true"
+    nxt = "false" if cur else "true"
+    await db.set_setting("tt_tasks_enabled", nxt)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "tiktok"})
+    if callback.message:
+        text, kb = await _build_tiktok_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"TikTok turned {'ON' if nxt == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:tt:check_credits")
+async def cb_admin_tt_check_credits(callback: CallbackQuery, db: Database) -> None:
+    await callback.answer("Checking ScrapeCreators credit balance...")
+    from tiktok_service import get_scrapecreators_credit_balance
+
+    api_key = (await db.get_setting("scrapecreators_api_key", "") or "").strip() or os.getenv("SCRAPECREATORS_API_KEY", "").strip()
+    res = await get_scrapecreators_credit_balance(api_key)
+    if res.get("ok"):
+        credits_str = f"{int(res['credits']):,} credits"
+        banner = f"{e('success')} <b>ScrapeCreators Connected!</b> Balance: <code>{credits_str}</code>"
+    else:
+        credits_str = "Error"
+        banner = f"{e('error')} <b>ScrapeCreators Check Failed:</b> <code>{escape(str(res.get('error')))}</code>"
+    if callback.message:
+        text, kb = await _build_tiktok_hub(db, extra_banner=banner, credits_display=credits_str)
+        await _safe_edit(callback.message, text, kb)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:tt:set_key")
+async def cb_admin_tt_set_key(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.tt_api_key)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            "🔑 <b>Set ScrapeCreators API Key</b>\n\n<blockquote>Paste your ScrapeCreators <code>x-api-key</code> below. Your message will be immediately deleted for security.</blockquote>",
+            _cancel_kb("admin:tt"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_api_key)
+async def msg_admin_tt_key(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not raw:
+        await message.answer("Please send a valid ScrapeCreators API key.", reply_markup=_cancel_kb("admin:tt"))
+        return
+    await db.set_setting("scrapecreators_api_key", "" if raw.lower() == "clear" else raw)
+    await db.set_setting("tiktok_provider", "scrapecreators")
+    await db.invalidate_settings_cache()
+    await state.set_state(None)
+    text, kb = await _build_tiktok_hub(db, extra_banner=f"{e('success')} ScrapeCreators API Key saved securely.")
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:tt:set_min_fol")
+async def cb_admin_tt_min_fol(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.tt_min_followers)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            "👥 <b>Set TikTok Min Followers</b>\n\n<blockquote>Enter minimum followers required to bind TikTok (e.g. <code>0</code> or <code>50</code>):</blockquote>",
+            _cancel_kb("admin:tt"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.tt_min_followers)
+async def msg_admin_tt_min_fol(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("Enter a valid non-negative integer.", reply_markup=_cancel_kb("admin:tt"))
+        return
+    await db.set_setting("tiktok_min_followers", raw)
+    await db.invalidate_settings_cache()
+    await state.set_state(None)
+    text, kb = await _build_tiktok_hub(db, extra_banner=f"{e('success')} TikTok Min Followers set to <code>{raw}</code>.")
     await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
 
 

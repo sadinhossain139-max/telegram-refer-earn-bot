@@ -925,6 +925,19 @@ INSERT INTO settings (key, value) VALUES
     ('task_fail_cooldown_seconds', '120')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase TT-2 Migration: ScrapeCreators TikTok Provider
+-- ------------------------------------------------------------------
+INSERT INTO settings (key, value) VALUES
+    ('scrapecreators_api_key', ''),
+    ('tiktok_provider', 'scrapecreators'),
+    ('tiktok_min_followers', '0')
+ON CONFLICT (key) DO NOTHING;
+
+UPDATE settings
+SET value = 'scrapecreators'
+WHERE key = 'tiktok_provider';
+
 
 
 
