@@ -197,6 +197,16 @@ class AdminStates(StatesGroup):
     xr_fee_pct = State()
     xr_fee_fixed = State()
     payout_stats_tz = State()
+    # Phase G-1: Instagram (HikerAPI) & Rate Limits FSM states
+    ig_api_key = State()
+    ig_min_followers = State()
+    ig_min_posts = State()
+    rl_custom_value = State()
+    ig_task_target = State()
+    ig_task_title = State()
+    ig_task_reward = State()
+    ig_task_keyword = State()
+    ig_task_max_users = State()
 
 
 # ------------------------------------------------------------------
@@ -341,6 +351,10 @@ async def _build_admin_dashboard(db: Database) -> tuple[str, InlineKeyboardMarku
             ],
             [
                 btn("Community & Social Links", callback_data="admin:links", style="primary", emoji_key="channel"),
+            ],
+            [
+                btn("Instagram (HikerAPI) 📸", callback_data="admin:ig", style="primary", emoji_key="sparkles"),
+                btn("Rate Limits & Timers ⏱", callback_data="admin:ratelimits", style="primary", emoji_key="clock"),
             ],
             [
                 btn("Settings & Channels", callback_data="admin:settings", style="primary", emoji_key="settings"),
@@ -11194,6 +11208,370 @@ async def msg_admin_community_link_input(
     except Exception as exc:
         logger.exception("Failed saving community link: %s", exc)
         await message.answer(f"⚠️ Could not save link: <code>{escape(str(exc)[:180])}</code>")
+
+
+# ==================================================================
+# Phase G-1: Instagram (HikerAPI) Hub, Rate Limits & Timers, IG Tasks
+# ==================================================================
+async def _build_ig_hub(
+    db: Database, extra_banner: Optional[str] = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    settings = await db.get_all_settings()
+    enabled = str(settings.get("instagram_enabled", "false")).strip().lower() == "true"
+    api_key = (settings.get("hikerapi_api_key") or "").strip()
+    min_fol = int(settings.get("instagram_min_followers", "0") or 0)
+    min_posts = int(settings.get("instagram_min_posts", "0") or 0)
+    linked_cnt = await db.count_instagram_accounts()
+
+    status_disp = f"{e('status_on')} ON" if enabled else f"{e('status_off')} OFF"
+    key_disp = f"Set ✓ (<code>{escape(api_key[-4:])}</code>)" if api_key else "Not Set"
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+
+    text = (
+        f"📸 <b>Instagram (HikerAPI) Hub</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"<b>Status:</b> <b>{status_disp}</b>\n"
+        f"<b>HikerAPI Key:</b> {key_disp}\n"
+        f"<b>Min Followers:</b> <code>{min_fol}</code> | <b>Min Posts:</b> <code>{min_posts}</code>\n"
+        f"<b>Linked IG Accounts:</b> <b>{linked_cnt}</b>"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn(
+                    f"Instagram: {'ON' if enabled else 'OFF'}",
+                    callback_data="admin:ig:toggle",
+                    style="success" if enabled else "danger",
+                ),
+                btn("Set HikerAPI Key 🔑", callback_data="admin:ig:set_key", style="primary"),
+            ],
+            [
+                btn("Min Followers", callback_data="admin:ig:set_min_fol", style="primary"),
+                btn("Min Posts", callback_data="admin:ig:set_min_posts", style="primary"),
+            ],
+            [
+                btn("Create IG Follow 📸", callback_data="admin:igtask:new:ig_follow", style="success"),
+                btn("Create IG Comment 💬", callback_data="admin:igtask:new:ig_comment", style="success"),
+            ],
+            [
+                btn("Test HikerAPI Connection ⚡", callback_data="admin:ig:test", style="success"),
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ig")
+async def cb_admin_ig_hub(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.set_state(None)
+    if callback.message:
+        text, kb = await _build_ig_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ig:toggle")
+async def cb_admin_ig_toggle(callback: CallbackQuery, db: Database) -> None:
+    cur = (await db.get_setting("instagram_enabled", "false")).lower() == "true"
+    api_key = (await db.get_setting("hikerapi_api_key", "") or "").strip()
+    if not cur and not api_key:
+        await callback.answer("Set your HikerAPI Key first before enabling Instagram!", show_alert=True)
+        return
+    nxt = "false" if cur else "true"
+    await db.set_setting("instagram_enabled", nxt)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "instagram"})
+    if callback.message:
+        text, kb = await _build_ig_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer(f"Instagram turned {'ON' if nxt == 'true' else 'OFF'}.")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ig:test")
+async def cb_admin_ig_test(callback: CallbackQuery, db: Database) -> None:
+    await callback.answer("Testing HikerAPI connection...")
+    from instagram_service import test_hikerapi_connection
+
+    api_key = (await db.get_setting("hikerapi_api_key", "") or "").strip()
+    res = await test_hikerapi_connection(api_key)
+    if res.get("ok"):
+        banner = f"{e('success')} <b>HikerAPI Connected!</b> ({res['latency_ms']}ms • @{res['sample_username']})"
+    else:
+        banner = f"{e('error')} <b>HikerAPI Test Failed:</b> <code>{escape(str(res.get('error')))}</code>"
+    if callback.message:
+        text, kb = await _build_ig_hub(db, extra_banner=banner)
+        await _safe_edit(callback.message, text, kb)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ig:set_key")
+async def cb_admin_ig_set_key(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.ig_api_key)
+    if callback.message:
+        await _safe_edit(
+            callback.message,
+            "🔑 <b>Set HikerAPI Key</b>\n\n<blockquote>Paste your HikerAPI <code>x-access-key</code> below. Your message will be deleted for security.</blockquote>",
+            _cancel_kb("admin:ig"),
+        )
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.ig_api_key)
+async def msg_admin_ig_key(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not raw:
+        await message.answer("Please send a valid HikerAPI key.", reply_markup=_cancel_kb("admin:ig"))
+        return
+    await db.set_setting("hikerapi_api_key", "" if raw.lower() == "clear" else raw)
+    await db.invalidate_settings_cache()
+    await state.set_state(None)
+    text, kb = await _build_ig_hub(db, extra_banner=f"{e('success')} HikerAPI Key updated.")
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ig:set_min_fol")
+async def cb_admin_ig_min_fol(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.ig_min_followers)
+    if callback.message:
+        await _safe_edit(callback.message, "👥 <b>Set Instagram Min Followers</b>\n\n<blockquote>Enter minimum followers (e.g. <code>0</code> or <code>50</code>):</blockquote>", _cancel_kb("admin:ig"))
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.ig_min_followers)
+async def msg_admin_ig_min_fol(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("Enter a valid non-negative integer.", reply_markup=_cancel_kb("admin:ig"))
+        return
+    await db.set_setting("instagram_min_followers", raw)
+    await db.invalidate_settings_cache()
+    await state.set_state(None)
+    text, kb = await _build_ig_hub(db, extra_banner=f"{e('success')} Min Followers set to <code>{raw}</code>.")
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ig:set_min_posts")
+async def cb_admin_ig_min_posts(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.ig_min_posts)
+    if callback.message:
+        await _safe_edit(callback.message, "🖼 <b>Set Instagram Min Posts</b>\n\n<blockquote>Enter minimum posts (e.g. <code>0</code> or <code>3</code>):</blockquote>", _cancel_kb("admin:ig"))
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.ig_min_posts)
+async def msg_admin_ig_min_posts(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("Enter a valid non-negative integer.", reply_markup=_cancel_kb("admin:ig"))
+        return
+    await db.set_setting("instagram_min_posts", raw)
+    await db.invalidate_settings_cache()
+    await state.set_state(None)
+    text, kb = await _build_ig_hub(db, extra_banner=f"{e('success')} Min Posts set to <code>{raw}</code>.")
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# --- B. Rate Limits & Task Timers Hub ---
+async def _build_ratelimits_hub(
+    db: Database, extra_banner: Optional[str] = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    s = await db.get_all_settings()
+    bind_ttl = int(s.get("social_bind_ttl_seconds", "900") or 900)
+    bind_cd = int(s.get("social_bind_verify_cooldown_seconds", "60") or 60)
+    task_cd = int(s.get("task_submit_countdown_seconds", "30") or 30)
+    fail_cd = int(s.get("task_fail_cooldown_seconds", "120") or 120)
+    banner_block = f"{extra_banner}\n\n" if extra_banner else ""
+
+    text = (
+        f"⏱ <b>Rate Limits &amp; Task Timers Hub</b>\n\n"
+        f"{banner_block}"
+        f"<blockquote>"
+        f"🔑 <b>Bind Code TTL:</b> <code>{bind_ttl}s</code> ({bind_ttl // 60}m)\n"
+        f"🛡 <b>Bind Verify Cooldown:</b> <code>{bind_cd}s</code>\n"
+        f"⏳ <b>Task Start Countdown:</b> <code>{task_cd}s</code>\n"
+        f"🔒 <b>Task Fail Retry Cooldown:</b> <code>{fail_cd}s</code> ({fail_cd // 60}m)"
+        f"</blockquote>"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                btn("Bind TTL: 15m", callback_data="admin:rl:set:social_bind_ttl_seconds:900", style="success" if bind_ttl == 900 else "primary"),
+                btn("30m", callback_data="admin:rl:set:social_bind_ttl_seconds:1800", style="success" if bind_ttl == 1800 else "primary"),
+                btn("Custom", callback_data="admin:rl:custom:social_bind_ttl_seconds", style="primary"),
+            ],
+            [
+                btn("Bind CD: 60s", callback_data="admin:rl:set:social_bind_verify_cooldown_seconds:60", style="success" if bind_cd == 60 else "primary"),
+                btn("120s", callback_data="admin:rl:set:social_bind_verify_cooldown_seconds:120", style="success" if bind_cd == 120 else "primary"),
+                btn("Custom", callback_data="admin:rl:custom:social_bind_verify_cooldown_seconds", style="primary"),
+            ],
+            [
+                btn("Start Timer: 30s", callback_data="admin:rl:set:task_submit_countdown_seconds:30", style="success" if task_cd == 30 else "primary"),
+                btn("60s", callback_data="admin:rl:set:task_submit_countdown_seconds:60", style="success" if task_cd == 60 else "primary"),
+                btn("120s", callback_data="admin:rl:set:task_submit_countdown_seconds:120", style="success" if task_cd == 120 else "primary"),
+            ],
+            [
+                btn("Fail CD: 2m", callback_data="admin:rl:set:task_fail_cooldown_seconds:120", style="success" if fail_cd == 120 else "primary"),
+                btn("5m (300s)", callback_data="admin:rl:set:task_fail_cooldown_seconds:300", style="success" if fail_cd == 300 else "primary"),
+                btn("Custom", callback_data="admin:rl:custom:task_fail_cooldown_seconds", style="primary"),
+            ],
+            [
+                btn("Back to Admin", callback_data="menu:admin", style="danger", emoji_key="back"),
+            ],
+        ]
+    )
+    return text, markup
+
+
+@admin_router.callback_query(StateFilter("*"), F.data == "admin:ratelimits")
+async def cb_admin_ratelimits(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    await state.set_state(None)
+    if callback.message:
+        text, kb = await _build_ratelimits_hub(db)
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer()
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:rl:set:"))
+async def cb_admin_rl_preset(callback: CallbackQuery, db: Database) -> None:
+    parts = callback.data.split(":")
+    if len(parts) < 5:
+        return
+    key, val = parts[3], parts[4]
+    await db.set_setting(key, val)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "tasks"})
+    if callback.message:
+        text, kb = await _build_ratelimits_hub(db, extra_banner=f"{e('success')} Updated <code>{key}</code> to <code>{val}s</code>.")
+        await _safe_edit(callback.message, text, kb)
+    await callback.answer("Updated!")
+
+
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:rl:custom:"))
+async def cb_admin_rl_custom(callback: CallbackQuery, state: FSMContext) -> None:
+    key = callback.data.split(":")[-1]
+    await state.set_state(AdminStates.rl_custom_value)
+    await state.update_data(rl_key=key)
+    if callback.message:
+        await _safe_edit(callback.message, f"⏱ <b>Set Custom Seconds for</b> <code>{escape(key)}</code>\n\n<blockquote>Enter integer seconds (e.g. <code>45</code>):</blockquote>", _cancel_kb("admin:ratelimits"))
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.rl_custom_value)
+async def msg_admin_rl_custom(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    data = await state.get_data()
+    key = data.get("rl_key")
+    if not raw.isdigit() or not key:
+        await message.answer("Enter a valid positive integer.", reply_markup=_cancel_kb("admin:ratelimits"))
+        return
+    await db.set_setting(key, raw)
+    await db.invalidate_settings_cache()
+    await publish_global_event("settings_updated", {"section": "tasks"})
+    await state.set_state(None)
+    text, kb = await _build_ratelimits_hub(db, extra_banner=f"{e('success')} Updated <code>{key}</code> to <code>{raw}s</code>.")
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+# --- C. Instagram Follow / Comment Task Creation ---
+@admin_router.callback_query(StateFilter("*"), F.data.startswith("admin:igtask:new:"))
+async def cb_admin_igtask_new(callback: CallbackQuery, state: FSMContext) -> None:
+    ttype = callback.data.split(":")[-1]
+    await state.set_state(AdminStates.ig_task_target)
+    await state.update_data(ig_task_type=ttype)
+    prompt = (
+        "📸 <b>New Instagram Follow Task</b>\n\n<blockquote>Send the target Instagram <code>@username</code> or profile URL:</blockquote>"
+        if ttype == "ig_follow"
+        else "💬 <b>New Instagram Comment Task</b>\n\n<blockquote>Send the target Instagram Post/Reel URL:</blockquote>"
+    )
+    if callback.message:
+        await _safe_edit(callback.message, prompt, _cancel_kb("admin:ig"))
+    await callback.answer()
+
+
+@admin_router.message(AdminStates.ig_task_target)
+async def msg_admin_igtask_target(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw:
+        await message.answer("Please send a valid target.", reply_markup=_cancel_kb("admin:ig"))
+        return
+    data = await state.get_data()
+    ttype = data.get("ig_task_type", "ig_follow")
+    media_pk = None
+    if ttype == "ig_comment":
+        from instagram_service import resolve_ig_media_pk
+        api_key = (await db.get_setting("hikerapi_api_key", "") or "").strip()
+        if api_key:
+            media_pk = await resolve_ig_media_pk(api_key, raw)
+    await state.update_data(ig_target=raw, ig_media_pk=media_pk)
+    await state.set_state(AdminStates.ig_task_title)
+    await message.answer("📝 Send the <b>Task Title</b> (e.g. <code>Follow @taskmine on Instagram</code>):", reply_markup=_cancel_kb("admin:ig"))
+
+
+@admin_router.message(AdminStates.ig_task_title)
+async def msg_admin_igtask_title(message: Message, state: FSMContext) -> None:
+    title = (message.text or "").strip()
+    if not title:
+        await message.answer("Please send a valid title.", reply_markup=_cancel_kb("admin:ig"))
+        return
+    await state.update_data(ig_title=title)
+    await state.set_state(AdminStates.ig_task_reward)
+    await message.answer("💰 Send the <b>Reward in USDT</b> (e.g. <code>0.02</code>):", reply_markup=_cancel_kb("admin:ig"))
+
+
+@admin_router.message(AdminStates.ig_task_reward)
+async def msg_admin_igtask_reward(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").replace("$", "").strip()
+    try:
+        reward = Decimal(raw)
+        if not reward.is_finite() or reward <= 0:
+            raise ValueError()
+    except Exception:
+        await message.answer("Enter a valid positive USDT amount.", reply_markup=_cancel_kb("admin:ig"))
+        return
+    await state.update_data(ig_reward=str(reward))
+    await state.set_state(AdminStates.ig_task_max_users)
+    await message.answer("👥 Send <b>Max Users</b> (<code>0</code> for unlimited):", reply_markup=_cancel_kb("admin:ig"))
+
+
+@admin_router.message(AdminStates.ig_task_max_users)
+async def msg_admin_igtask_max_users(message: Message, db: Database, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("Enter a valid integer (0 for unlimited).", reply_markup=_cancel_kb("admin:ig"))
+        return
+    data = await state.get_data()
+    ttype = data.get("ig_task_type", "ig_follow")
+    target = str(data.get("ig_target") or "")
+    invite_link = target if target.startswith("http") else f"https://instagram.com/{target.lstrip('@')}"
+    assert db.pool is not None
+    row = await db.pool.fetchrow(
+        """
+        INSERT INTO tasks (
+            chat_id, title, invite_link, reward, stay_hours, max_users,
+            platform, task_type, ig_media_pk, is_active
+        )
+        VALUES ($1, $2, $3, $4, 0, $5, 'instagram', $6, $7, TRUE)
+        RETURNING id
+        """,
+        target.lstrip("@"),
+        str(data.get("ig_title") or "Instagram Task"),
+        invite_link,
+        Decimal(str(data.get("ig_reward") or "0.01")),
+        int(raw),
+        ttype,
+        data.get("ig_media_pk"),
+    )
+    await state.set_state(None)
+    text, kb = await _build_ig_hub(
+        db, extra_banner=f"{e('success')} Created Instagram task <b>#{row['id']}</b>!"
+    )
+    await message.answer(text, reply_markup=kb, disable_web_page_preview=True)
 
 
 

@@ -886,6 +886,45 @@ INSERT INTO settings (key, value) VALUES
     ('payout_stats_timezone', 'UTC')
 ON CONFLICT (key) DO NOTHING;
 
+-- ------------------------------------------------------------------
+-- Phase G-1 Migration: Instagram (HikerAPI), Rate Limits & Task Detail Modal
+-- ------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_instagram_accounts (
+    user_id         BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    ig_user_id      TEXT UNIQUE NOT NULL,
+    username        TEXT NOT NULL,
+    full_name       TEXT,
+    follower_count  INT DEFAULT 0,
+    following_count INT DEFAULT 0,
+    media_count     INT DEFAULT 0,
+    is_private      BOOLEAN DEFAULT FALSE,
+    is_verified     BOOLEAN DEFAULT FALSE,
+    profile_pic_url TEXT,
+    verified_at     TIMESTAMPTZ DEFAULT NOW(),
+    last_synced_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_instagram_username
+    ON user_instagram_accounts (LOWER(username));
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS instruction_text TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS instruction_image_url TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requires_screenshot BOOLEAN DEFAULT FALSE;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS countdown_seconds INT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ig_media_pk TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ig_required_keyword TEXT;
+
+INSERT INTO settings (key, value) VALUES
+    ('instagram_enabled', 'false'),
+    ('hikerapi_api_key', ''),
+    ('instagram_min_followers', '0'),
+    ('instagram_min_posts', '0'),
+    ('social_bind_ttl_seconds', '900'),
+    ('social_bind_verify_cooldown_seconds', '60'),
+    ('task_submit_countdown_seconds', '30'),
+    ('task_fail_cooldown_seconds', '120')
+ON CONFLICT (key) DO NOTHING;
+
 
 
 

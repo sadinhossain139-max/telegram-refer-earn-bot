@@ -122,6 +122,15 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "xrocket_fee_fixed": "0",
     "xrocket_require_organic": "true",
     "payout_stats_timezone": "UTC",
+    # Phase G-1: Instagram (HikerAPI), Rate Limits & Task Timers
+    "instagram_enabled": "false",
+    "hikerapi_api_key": "",
+    "instagram_min_followers": "0",
+    "instagram_min_posts": "0",
+    "social_bind_ttl_seconds": "900",
+    "social_bind_verify_cooldown_seconds": "60",
+    "task_submit_countdown_seconds": "30",
+    "task_fail_cooldown_seconds": "120",
     # Phase F-2: Client Order xRocket Deposit & Balance Checkout
     "order_xrocket_deposit_enabled": "true",
     "order_min_deposit_usdt": "2.00",
@@ -206,6 +215,7 @@ class Database:
         await self.run_phase_f2_migration()
         await self.run_phase_f3_migration()
         await self.run_phase_pc1_migration()
+        await self.run_phase_ig1_migration()
 
     async def run_phase_r1_migration(self) -> None:
         """Safely apply Phase R-1 schema tables, columns, indexes, and starter seeds."""
@@ -1095,6 +1105,136 @@ class Database:
             logger.info("Phase PC-1 database migration verified.")
         except Exception as exc:
             logger.warning("Phase PC-1 auto-migration skipped/failed: %s", exc)
+
+    async def run_phase_ig1_migration(self) -> None:
+        """Safely apply Phase G-1 Instagram (HikerAPI), Rate Limits & Task Detail Modal schema."""
+        assert self.pool is not None
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS user_instagram_accounts (
+                user_id         BIGINT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                ig_user_id      TEXT UNIQUE NOT NULL,
+                username        TEXT NOT NULL,
+                full_name       TEXT,
+                follower_count  INT DEFAULT 0,
+                following_count INT DEFAULT 0,
+                media_count     INT DEFAULT 0,
+                is_private      BOOLEAN DEFAULT FALSE,
+                is_verified     BOOLEAN DEFAULT FALSE,
+                profile_pic_url TEXT,
+                verified_at     TIMESTAMPTZ DEFAULT NOW(),
+                last_synced_at  TIMESTAMPTZ DEFAULT NOW()
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_user_instagram_username ON user_instagram_accounts (LOWER(username))",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS instruction_text TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS instruction_image_url TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS requires_screenshot BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS countdown_seconds INT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ig_media_pk TEXT",
+            "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ig_required_keyword TEXT",
+            """
+            INSERT INTO settings (key, value) VALUES
+                ('instagram_enabled', 'false'),
+                ('hikerapi_api_key', ''),
+                ('instagram_min_followers', '0'),
+                ('instagram_min_posts', '0'),
+                ('social_bind_ttl_seconds', '900'),
+                ('social_bind_verify_cooldown_seconds', '60'),
+                ('task_submit_countdown_seconds', '30'),
+                ('task_fail_cooldown_seconds', '120')
+            ON CONFLICT (key) DO NOTHING
+            """,
+        ]
+        try:
+            async with self.pool.acquire() as conn:
+                for sql in statements:
+                    await conn.execute(sql)
+            await self.invalidate_settings_cache()
+            logger.info("Phase G-1 database migration verified.")
+        except Exception as exc:
+            logger.warning("Phase G-1 auto-migration skipped/failed: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Phase G-1: Instagram Accounts Helpers
+    # ------------------------------------------------------------------
+    async def get_user_instagram_account(self, user_id: int) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM user_instagram_accounts WHERE user_id = $1",
+            int(user_id),
+        )
+        return dict(row) if row else None
+
+    async def get_instagram_account_by_ig_id(self, ig_user_id: str) -> Optional[dict[str, Any]]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            "SELECT * FROM user_instagram_accounts WHERE ig_user_id = $1",
+            str(ig_user_id),
+        )
+        return dict(row) if row else None
+
+    async def upsert_user_instagram_account(
+        self,
+        user_id: int,
+        ig_user_id: str,
+        username: str,
+        full_name: Optional[str] = None,
+        follower_count: int = 0,
+        following_count: int = 0,
+        media_count: int = 0,
+        is_private: bool = False,
+        is_verified: bool = False,
+        profile_pic_url: Optional[str] = None,
+    ) -> dict[str, Any]:
+        assert self.pool is not None
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO user_instagram_accounts (
+                user_id, ig_user_id, username, full_name,
+                follower_count, following_count, media_count,
+                is_private, is_verified, profile_pic_url,
+                verified_at, last_synced_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                ig_user_id = EXCLUDED.ig_user_id,
+                username = EXCLUDED.username,
+                full_name = EXCLUDED.full_name,
+                follower_count = EXCLUDED.follower_count,
+                following_count = EXCLUDED.following_count,
+                media_count = EXCLUDED.media_count,
+                is_private = EXCLUDED.is_private,
+                is_verified = EXCLUDED.is_verified,
+                profile_pic_url = EXCLUDED.profile_pic_url,
+                last_synced_at = NOW()
+            RETURNING *
+            """,
+            int(user_id),
+            str(ig_user_id),
+            username.strip().lstrip("@").lower(),
+            full_name,
+            int(follower_count or 0),
+            int(following_count or 0),
+            int(media_count or 0),
+            bool(is_private),
+            bool(is_verified),
+            profile_pic_url,
+        )
+        return dict(row)
+
+    async def count_instagram_accounts(self) -> int:
+        assert self.pool is not None
+        val = await self.pool.fetchval("SELECT COUNT(*)::INT FROM user_instagram_accounts")
+        return int(val or 0)
+
+    async def set_task_ig_media_pk(self, task_id: int, media_pk: str) -> None:
+        assert self.pool is not None
+        await self.pool.execute(
+            "UPDATE tasks SET ig_media_pk = $2 WHERE id = $1",
+            int(task_id),
+            str(media_pk),
+        )
 
     async def close(self) -> None:
         set_realtime_redis(None)

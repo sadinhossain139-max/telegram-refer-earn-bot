@@ -898,26 +898,26 @@ async def create_xrocket_deposit_invoice(
 
     asset = xr_cfg["asset"] or "USDT"
     api_base_url = _normalize_base_url(xr_cfg["api_base_url"])
-    expiry_minutes = int(dep_cfg["expiry_minutes"])
-    expires_in_ms = expiry_minutes * 60 * 1000
+    expiry_minutes = max(5, min(int(dep_cfg["expiry_minutes"]), 1440))
+    expires_in_ms = max(300_000, min(expiry_minutes * 60 * 1000, 86_400_000))
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=expiry_minutes)
 
     client_invoice_id = f"tm_dep_{int(client_user_id)}_{secrets.token_hex(5)}"
     price_amount_str = _format_decimal_str(amount)
+    desc_clean = f"Task Mine Top-Up {price_amount_str} {asset}"[:120]
 
     payload: dict[str, Any] = {
-        "clientInvoiceId": client_invoice_id,
-        "asset": asset,
         "priceAmount": price_amount_str,
-        "description": f"Task Mine Balance Top-Up (${amount:.2f} {asset})",
-        "numPayments": 1,
+        "priceCurrency": asset,
+        "payCurrencies": [asset],
+        "clientInvoiceId": client_invoice_id,
+        "description": desc_clean,
         "expiresIn": expires_in_ms,
     }
     clean_base = (base_url or "").strip().rstrip("/")
     if clean_base.startswith("https://"):
         payload["callback"] = {
             "callbackUrl": f"{clean_base}/webhook/xrocket",
-            "events": ["paid", "expired"],
         }
 
     endpoint = f"{api_base_url}/api/v1/invoices"
@@ -937,6 +937,13 @@ async def create_xrocket_deposit_invoice(
         body = {}
 
     if resp.status_code not in (200, 201):
+        if 400 <= resp.status_code < 500:
+            logger.error(
+                "xRocket create invoice HTTP %s for client %s | raw_body=%s",
+                resp.status_code,
+                client_user_id,
+                _sanitize_error(resp.text or "", api_key)[:2000],
+            )
         err_detail = _extract_error_message(body, resp.text)
         err = _sanitize_error(f"xRocket HTTP {resp.status_code}: {err_detail}", api_key)
         logger.warning("xRocket create invoice failed for client %s: %s", client_user_id, err)

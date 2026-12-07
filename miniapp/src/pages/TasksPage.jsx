@@ -23,6 +23,7 @@ import { haptic, openExternalLink, openTelegramLink } from "../lib/tg";
 import { formatShortDate, formatUsdt, getCountdownState } from "../lib/time";
 import { TelegramLogo, TikTokLogo } from "../components/BrandIcons";
 import { AdsgramTaskCard } from "../components/AdsgramTaskCard";
+import { TaskDetailModal } from "../components/TaskDetailModal";
 import { Icon3D } from "../components/Icon3D";
 import { XBrandIcon } from "../components/XConnectModal";
 
@@ -71,6 +72,7 @@ export function TasksPage({
   history = [],
   xAccount = null,
   tiktokAccount = null,
+  instagramAccount = null,
   adsStatus = null,
   serverOffsetMs = 0,
   deepLinkTaskId = null,
@@ -86,7 +88,8 @@ export function TasksPage({
   onToast,
   animationsEnabled = true,
 }) {
-  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter | tiktok | sponsored
+  const [platformFilter, setPlatformFilter] = useState(initialPlatformFilter || "all"); // all | telegram | twitter | tiktok | instagram | sponsored
+  const [selectedTask, setSelectedTask] = useState(null);
 
   useEffect(() => {
     if (
@@ -856,16 +859,10 @@ export function TasksPage({
                         <div className="mt-4 grid grid-cols-2 gap-2.5">
                           <button
                             type="button"
-                            onClick={() => handleOpenTaskLink(task)}
+                            onClick={() => setSelectedTask(task)}
                             className="py-2.5 px-3 rounded-full bg-[#0B1215]/90 border border-emerald-400/25 hover:border-emerald-400/50 text-xs font-bold text-slate-100 flex items-center justify-center gap-1.5 active:scale-95 transition-all"
                           >
-                            <span>
-                              {isTikTok
-                                ? "Open on TikTok"
-                                : isX
-                                ? "Open on X"
-                                : "Join Channel"}
-                            </span>
+                            <span>View &amp; Start</span>
                             <ExternalLink className="w-3.5 h-3.5 text-mint" />
                           </button>
 
@@ -1105,6 +1102,24 @@ export function TasksPage({
           )}
         </AnimatePresence>
       )}
+
+      <TaskDetailModal
+        task={selectedTask}
+        open={Boolean(selectedTask)}
+        onClose={() => setSelectedTask(null)}
+        onVerified={(t, res) => {
+          onTaskClaimed?.(t, res);
+          maybeShowInterstitialAfterTask?.();
+        }}
+        onOpenConnect={(plat) => {
+          if (plat === "twitter") onOpenXConnect?.();
+          else if (plat === "tiktok") onOpenTikTokConnect?.();
+        }}
+        onToast={onToast}
+        xAccount={xAccount}
+        tiktokAccount={tiktokAccount}
+        instagramAccount={instagramAccount}
+      />
     </div>
   );
 }

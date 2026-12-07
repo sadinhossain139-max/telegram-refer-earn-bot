@@ -41,6 +41,13 @@ from payments_service import (
     normalize_payment_method,
     validate_destination,
 )
+import rate_limit_service as rls
+from instagram_service import (
+    resolve_ig_media_pk,
+    verify_ig_bind,
+    verify_ig_comment_task,
+    verify_ig_follow_task,
+)
 from realtime import (
     GLOBAL_CHANNEL,
     get_realtime_redis,
@@ -241,8 +248,13 @@ def _serialize_channel(ch: dict[str, Any]) -> dict[str, Any]:
 
 
 def _serialize_available_task(
-    t: dict[str, Any], eligibility: Optional[dict[str, Any]] = None
+    t: dict[str, Any],
+    eligibility: Optional[dict[str, Any]] = None,
+    default_countdown: int = 30,
+    timer_state: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
+    cd_sec = int(t["countdown_seconds"]) if t.get("countdown_seconds") is not None else int(default_countdown)
+    ts = timer_state or {}
     return {
         "id": int(t["id"]),
         "chat_id": t["chat_id"],
@@ -264,6 +276,14 @@ def _serialize_available_task(
         "min_account_age_days": int(t.get("min_account_age_days") or 0),
         "min_likes": int(t.get("min_likes") or 0),
         "min_videos": int(t.get("min_videos") or 0),
+        "instruction_text": t.get("instruction_text"),
+        "instruction_image_url": t.get("instruction_image_url"),
+        "requires_screenshot": bool(t.get("requires_screenshot", False)),
+        "countdown_seconds": cd_sec,
+        "ig_required_keyword": t.get("ig_required_keyword"),
+        "started": bool(ts.get("started", False)),
+        "start_remaining_seconds": int(ts.get("start_remaining_seconds", cd_sec)),
+        "fail_cooldown_seconds": int(ts.get("fail_cooldown_seconds", 0)),
         "eligibility": eligibility if eligibility is not None else {"eligible": True, "reasons": []},
     }
 
@@ -457,6 +477,11 @@ def create_miniapp_router(
             "xrocket_payout_mode": str(xr_cfg.get("payout_mode") or "auto_guarded"),
             "tm_shop_enabled": settings.get("tm_shop_enabled", "true").lower() == "true",
             "miniapp_force_join_enabled": settings.get("miniapp_force_join_enabled", "true").lower() == "true",
+            "instagram_enabled": settings.get("instagram_enabled", "false").lower() == "true",
+            "task_submit_countdown_seconds": int(settings.get("task_submit_countdown_seconds", "30") or 30),
+            "task_fail_cooldown_seconds": int(settings.get("task_fail_cooldown_seconds", "120") or 120),
+            "social_bind_ttl_seconds": int(settings.get("social_bind_ttl_seconds", "900") or 900),
+            "social_bind_verify_cooldown_seconds": int(settings.get("social_bind_verify_cooldown_seconds", "60") or 60),
         }
 
     async def _check_user_official_channels(bot_instance: Bot, user_id: int) -> dict[str, Any]:
@@ -971,6 +996,39 @@ def create_miniapp_router(
 
         warn_cnt = int(user.get("warning_count") or user.get("warnings_count") or 0)
 
+        try:
+            ig_account_row = await db.get_user_instagram_account(user_id)
+        except Exception:
+            ig_account_row = None
+
+        instagram_account = (
+            {
+                "ig_user_id": str(ig_account_row["ig_user_id"]),
+                "username": ig_account_row["username"],
+                "full_name": ig_account_row.get("full_name"),
+                "follower_count": int(ig_account_row.get("follower_count") or 0),
+                "following_count": int(ig_account_row.get("following_count") or 0),
+                "media_count": int(ig_account_row.get("media_count") or 0),
+                "is_private": bool(ig_account_row.get("is_private", False)),
+                "is_verified": bool(ig_account_row.get("is_verified", False)),
+                "profile_pic_url": ig_account_row.get("profile_pic_url"),
+                "verified_at": _iso_utc(ig_account_row.get("verified_at")),
+                "last_synced_at": _iso_utc(ig_account_row.get("last_synced_at")),
+            }
+            if ig_account_row
+            else None
+        )
+
+        bind_sessions: dict[str, Any] = {}
+        for prov in ("x", "tiktok", "instagram"):
+            s = await rls.get_bind_session(db, prov, user_id)
+            cd = await rls.get_bind_verify_cooldown(db, prov, user_id)
+            bind_sessions[prov] = {
+                **(s or {}),
+                "active": bool(s and s.get("code")),
+                "verify_cooldown_seconds": cd,
+            }
+
         return {
             "device_id": device_id,
             "user": _serialize_user(user),
@@ -985,6 +1043,8 @@ def create_miniapp_router(
             "community_links": public_settings.get("community_links", {}),
             "official_channel_url": public_settings.get("official_channel_url", ""),
             "social_providers_config": public_settings.get("social_providers_config", {}),
+            "instagram_account": instagram_account,
+            "bind_sessions": bind_sessions,
             "wallet_bep20": user.get("wallet_bep20"),
             "binance_uid": user.get("binance_uid"),
             "payment_methods": public_settings.get("payment_methods"),
@@ -1085,23 +1145,101 @@ def create_miniapp_router(
             _safe_get_tt_account(),
         )
 
+        default_countdown = int(await db.get_setting("task_submit_countdown_seconds", "30") or 30)
+
+        async def _safe_get_ig_account() -> Optional[dict[str, Any]]:
+            try:
+                return await db.get_user_instagram_account(user_id)
+            except Exception:
+                return None
+
+        ig_account = await _safe_get_ig_account()
+
         def _compute_elig(t: dict[str, Any]) -> dict[str, Any]:
             plat = (t.get("platform") or "telegram").lower()
             if plat == "twitter":
                 return check_x_task_eligibility(x_account, t)
             if plat == "tiktok":
                 return check_tiktok_task_eligibility(tt_account, t)
+            if plat == "instagram":
+                if not ig_account:
+                    return {"eligible": False, "reasons": ["Connect your Instagram account first."]}
+                return {"eligible": True, "reasons": []}
             return {"eligible": True, "reasons": []}
+
+        async def _timer_for(t: dict[str, Any]) -> dict[str, Any]:
+            tid = int(t["id"])
+            req_sec = int(t["countdown_seconds"]) if t.get("countdown_seconds") is not None else default_countdown
+            start_info, fail_cd = await asyncio.gather(
+                rls.check_task_start_ready(db, user_id, tid, req_sec),
+                rls.get_task_fail_cooldown(db, user_id, tid),
+            )
+            return {
+                "started": bool(start_info.get("started", False)),
+                "start_remaining_seconds": int(start_info.get("remaining_seconds", req_sec)),
+                "fail_cooldown_seconds": int(fail_cd or 0),
+            }
+
+        timer_states = await asyncio.gather(*[_timer_for(t) for t in available]) if available else []
 
         return {
             "available": [
-                _serialize_available_task(t, eligibility=_compute_elig(t))
-                for t in available
+                _serialize_available_task(
+                    t,
+                    eligibility=_compute_elig(t),
+                    default_countdown=default_countdown,
+                    timer_state=ts,
+                )
+                for t, ts in zip(available, timer_states)
             ],
             "monitoring": [_serialize_monitored_task(m) for m in monitoring],
             "history": [_serialize_monitored_task(h) for h in history],
             "server_now": _server_now_iso(),
         }
+
+    # --------------------------------------------------------------
+    # POST /api/app/tasks/{task_id}/start
+    # --------------------------------------------------------------
+    @api_router.post("/tasks/{task_id}/start")
+    async def api_start_task(
+        task_id: int,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        task = await db.get_task_by_id(task_id)
+        if not task or not task["is_active"]:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "message": "This task is no longer active."},
+            )
+        if task["max_users"] > 0 and task["current_users"] >= task["max_users"]:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "message": "This task has reached its maximum participants."},
+            )
+
+        platform = (task.get("platform") or "telegram").lower()
+        if platform == "twitter":
+            if not await db.get_user_x_account(user_id):
+                return JSONResponse(status_code=400, content={"ok": False, "message": "Connect your X (Twitter) account first."})
+        elif platform == "tiktok":
+            if not await db.get_user_tiktok_account(user_id):
+                return JSONResponse(status_code=400, content={"ok": False, "message": "Connect your TikTok account first."})
+        elif platform == "instagram":
+            if not await db.get_user_instagram_account(user_id):
+                return JSONResponse(status_code=400, content={"ok": False, "message": "Connect your Instagram account first."})
+
+        default_cd = int(await db.get_setting("task_submit_countdown_seconds", "30") or 30)
+        req_sec = int(task["countdown_seconds"]) if task.get("countdown_seconds") is not None else default_cd
+        start_res = await rls.record_task_start(db, user_id, task_id, req_sec)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "task_url": task.get("invite_link"),
+                **start_res,
+            },
+        )
 
     # --------------------------------------------------------------
     # POST /api/app/tasks/{task_id}/verify
@@ -1118,6 +1256,11 @@ def create_miniapp_router(
         lock_key = f"lock:task:{user_id}:{task_id}"
         rl_key = f"rl:task:{user_id}"
 
+        if not await rls.acquire_verify_burst_lock(db, user_id, ttl_seconds=5):
+            return JSONResponse(
+                status_code=429,
+                content={"joined": False, "message": "Please wait a few seconds between task verifications."},
+            )
         if not await db.acquire_lock(rl_key, ttl=2):
             return JSONResponse(
                 status_code=429,
@@ -1130,6 +1273,19 @@ def create_miniapp_router(
             )
 
         try:
+            fail_cd = await rls.get_task_fail_cooldown(db, user_id, task_id)
+            if fail_cd > 0:
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "joined": False,
+                        "retry_after_seconds": fail_cd,
+                        "cooldown_seconds": fail_cd,
+                        "message": f"Please wait {fail_cd}s before retrying verification.",
+                        "detail": "Please wait before retrying verification.",
+                    },
+                )
+
             # 1. Verify force-join compliance
             force_join = await _check_force_join(user_id)
             if not force_join["passed"]:
@@ -1156,6 +1312,23 @@ def create_miniapp_router(
                     status_code=400,
                     content={"joined": False, "message": "This task has reached its maximum participants."},
                 )
+
+            default_cd = int(await db.get_setting("task_submit_countdown_seconds", "30") or 30)
+            req_sec = int(task["countdown_seconds"]) if task.get("countdown_seconds") is not None else default_cd
+            start_check = await rls.check_task_start_ready(db, user_id, task_id, req_sec)
+            if not start_check["can_submit"]:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "joined": False,
+                        "needs_start": bool(start_check.get("needs_start", False)),
+                        "remaining_seconds": int(start_check.get("remaining_seconds", req_sec)),
+                        "message": "Please start the task and wait for the countdown to finish.",
+                        "detail": "Please complete the task and wait for the countdown.",
+                    },
+                )
+
+            fail_cooldown_sec = int(await db.get_setting("task_fail_cooldown_seconds", "120") or 120)
 
             # 2b. Multi-Layer Anti-Fraud organic filter & 1-claim-per-device guard
             af_ok, af_err = await check_task_antifraud_eligibility(db, user, task, device_id)
@@ -1215,9 +1388,15 @@ def create_miniapp_router(
                     )
 
                 if not verified:
+                    await rls.set_task_fail_cooldown(db, user_id, task_id, fail_cooldown_sec)
                     return JSONResponse(
                         status_code=400,
-                        content={"joined": False, "message": fail_msg},
+                        content={
+                            "joined": False,
+                            "retry_after_seconds": fail_cooldown_sec,
+                            "message": fail_msg,
+                            "detail": fail_msg,
+                        },
                     )
             elif platform == "tiktok":
                 if (await db.get_setting("tt_tasks_enabled", "true")).lower() != "true":
@@ -1236,6 +1415,7 @@ def create_miniapp_router(
                         content={
                             "joined": False,
                             "cooldown_seconds": cd_remaining,
+                            "retry_after_seconds": cd_remaining,
                             "message": f"Please wait {cd_remaining}s before retrying verification.",
                         },
                     )
@@ -1263,9 +1443,80 @@ def create_miniapp_router(
                     )
 
                 if not verified:
+                    await rls.set_task_fail_cooldown(db, user_id, task_id, fail_cooldown_sec)
                     return JSONResponse(
                         status_code=400,
-                        content={"joined": False, "message": fail_msg},
+                        content={
+                            "joined": False,
+                            "retry_after_seconds": fail_cooldown_sec,
+                            "message": fail_msg,
+                            "detail": fail_msg,
+                        },
+                    )
+            elif platform == "instagram":
+                if (await db.get_setting("instagram_enabled", "false")).lower() != "true":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"joined": False, "message": "Instagram tasks are currently paused."},
+                    )
+                hiker_key = (await db.get_setting("hikerapi_api_key", "") or "").strip()
+                if not hiker_key:
+                    return JSONResponse(
+                        status_code=503,
+                        content={"joined": False, "message": "Instagram verification is not configured yet."},
+                    )
+                ig_account = await db.get_user_instagram_account(user_id)
+                if not ig_account:
+                    return JSONResponse(
+                        status_code=403,
+                        content={
+                            "joined": False,
+                            "eligible": False,
+                            "reasons": ["Connect your Instagram account first."],
+                            "message": "Connect your Instagram account first.",
+                        },
+                    )
+                ttype = str(task.get("task_type") or "ig_follow").lower()
+                if ttype == "ig_comment":
+                    media_pk = (task.get("ig_media_pk") or "").strip()
+                    if not media_pk:
+                        media_pk = await resolve_ig_media_pk(hiker_key, str(task.get("invite_link") or "")) or ""
+                        if media_pk:
+                            await db.set_task_ig_media_pk(task_id, media_pk)
+                    ok_ig = bool(
+                        media_pk
+                        and await verify_ig_comment_task(
+                            api_key=hiker_key,
+                            media_pk=media_pk,
+                            worker_ig_user_id=str(ig_account["ig_user_id"]),
+                            worker_username=str(ig_account["username"]),
+                            required_keyword=task.get("ig_required_keyword"),
+                        )
+                    )
+                    fail_msg = (
+                        f"Could not find your comment"
+                        + (f" containing '{task['ig_required_keyword']}'" if task.get("ig_required_keyword") else "")
+                        + " on this Instagram post."
+                    )
+                else:
+                    target_ig = str(task.get("chat_id") or task.get("invite_link") or "")
+                    ok_ig = await verify_ig_follow_task(
+                        api_key=hiker_key,
+                        worker_ig_user_id=str(ig_account["ig_user_id"]),
+                        target_username=target_ig,
+                    )
+                    fail_msg = "We couldn't verify that you followed the target Instagram account."
+
+                if not ok_ig:
+                    await rls.set_task_fail_cooldown(db, user_id, task_id, fail_cooldown_sec)
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "joined": False,
+                            "retry_after_seconds": fail_cooldown_sec,
+                            "message": fail_msg,
+                            "detail": fail_msg,
+                        },
                     )
             else:
                 chat_id = parse_chat_id(task["chat_id"])
@@ -1285,9 +1536,15 @@ def create_miniapp_router(
                     is_joined = False
 
                 if not is_joined:
+                    await rls.set_task_fail_cooldown(db, user_id, task_id, fail_cooldown_sec)
                     return JSONResponse(
                         status_code=400,
-                        content={"joined": False, "message": "Please join the channel first!"},
+                        content={
+                            "joined": False,
+                            "retry_after_seconds": fail_cooldown_sec,
+                            "message": "Please join the channel first!",
+                            "detail": "Please join the channel first!",
+                        },
                     )
 
             # 4. Atomic claim & reward credit
@@ -1297,6 +1554,8 @@ def create_miniapp_router(
                     status_code=409,
                     content={"joined": True, "message": "Task already completed or no longer available."},
                 )
+            await rls.clear_task_start(db, user_id, task_id)
+            await rls.clear_task_fail_cooldown(db, user_id, task_id)
 
             # 4a. Register Telegram Anti-Leave retention watch
             if str(result.get("platform") or "telegram").lower() == "telegram" and int(result.get("stay_hours") or 0) > 0:
@@ -1624,6 +1883,94 @@ def create_miniapp_router(
         return await db.set_user_preferences(int(user["user_id"]), updates)
 
     # --------------------------------------------------------------
+    # Unified 15-Min Social Bind Sessions (X, TikTok, Instagram)
+    # --------------------------------------------------------------
+    @api_router.get("/social/bind-sessions")
+    async def api_get_social_bind_sessions(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        user_id = int(user["user_id"])
+        sessions: dict[str, Any] = {}
+        for prov in ("x", "tiktok", "instagram"):
+            s = await rls.get_bind_session(db, prov, user_id)
+            cd = await rls.get_bind_verify_cooldown(db, prov, user_id)
+            sessions[prov] = {
+                **(s or {}),
+                "active": bool(s and s.get("code")),
+                "verify_cooldown_seconds": cd,
+            }
+        return {"ok": True, "sessions": sessions}
+
+    @api_router.post("/social/instagram/start-bind")
+    async def api_ig_start_bind(
+        body: TikTokConnectStartRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        if (await db.get_setting("instagram_enabled", "false")).lower() != "true":
+            return JSONResponse(status_code=403, content={"ok": False, "message": "Instagram linking is currently disabled."})
+        ttl_sec = int(await db.get_setting("social_bind_ttl_seconds", "900") or 900)
+        sess = await rls.get_or_create_bind_session(db, "instagram", user_id, body.username, ttl_seconds=ttl_sec)
+        cd = await rls.get_bind_verify_cooldown(db, "instagram", user_id)
+        return JSONResponse(status_code=200, content={"ok": True, **sess, "verify_cooldown_seconds": cd})
+
+    @api_router.post("/social/instagram/verify-bind")
+    async def api_ig_verify_bind(
+        body: TikTokConnectStartRequest,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        res = await verify_ig_bind(db, user_id, body.username)
+        if not res.get("ok"):
+            status_code = 429 if res.get("rate_limited") else 400
+            return JSONResponse(
+                status_code=status_code,
+                content={
+                    "ok": False,
+                    "error": "rate_limited" if res.get("rate_limited") else "verify_failed",
+                    "message": res.get("error", "Verification failed."),
+                    "retry_after_seconds": int(res.get("retry_after_seconds") or 0),
+                },
+            )
+        await evaluate_adv_referral_qualification(db, user_id, bot)
+        return JSONResponse(status_code=200, content={"ok": True, "instagram_account": res["account"]})
+
+    @api_router.post("/social/instagram/sync")
+    async def api_ig_sync(
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        cd_rem = await db.check_and_set_cooldown(f"ig:sync:{user_id}", ttl=300)
+        if cd_rem > 0:
+            return JSONResponse(
+                status_code=429,
+                content={"ok": False, "message": f"Please wait {cd_rem}s before syncing again.", "retry_after_seconds": cd_rem},
+            )
+        existing = await db.get_user_instagram_account(user_id)
+        if not existing:
+            return JSONResponse(status_code=404, content={"ok": False, "message": "No Instagram account linked."})
+        api_key = (await db.get_setting("hikerapi_api_key", "") or "").strip()
+        if not api_key:
+            return JSONResponse(status_code=503, content={"ok": False, "message": "HikerAPI is not configured."})
+        from instagram_service import fetch_ig_user_by_username
+        fresh = await fetch_ig_user_by_username(api_key, existing["username"])
+        if not fresh:
+            return JSONResponse(status_code=400, content={"ok": False, "message": "Could not fetch Instagram profile."})
+        saved = await db.upsert_user_instagram_account(
+            user_id=user_id,
+            ig_user_id=fresh["ig_user_id"],
+            username=fresh["username"],
+            full_name=fresh["full_name"],
+            follower_count=fresh["follower_count"],
+            following_count=fresh["following_count"],
+            media_count=fresh["media_count"],
+            is_private=fresh["is_private"],
+            is_verified=fresh["is_verified"],
+            profile_pic_url=fresh["profile_pic_url"],
+        )
+        return JSONResponse(status_code=200, content={"ok": True, "instagram_account": saved})
+
+    # --------------------------------------------------------------
     # X (Twitter) Bio-Code Linking & 7-Day Profile Sync (Phase X-1)
     # --------------------------------------------------------------
     @api_router.post("/x/connect/start")
@@ -1631,8 +1978,14 @@ def create_miniapp_router(
         body: XConnectStartRequest,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
+        user_id = int(user["user_id"])
         try:
-            res = await start_x_connect(db, int(user["user_id"]), body.username)
+            ttl_sec = int(await db.get_setting("social_bind_ttl_seconds", "900") or 900)
+            sess = await rls.get_or_create_bind_session(db, "x", user_id, body.username, ttl_seconds=ttl_sec)
+            res = await start_x_connect(db, user_id, body.username)
+            res["code"] = sess["code"]
+            res["expires_in_seconds"] = sess["expires_in_seconds"]
+            res["verify_cooldown_seconds"] = await rls.get_bind_verify_cooldown(db, "x", user_id)
             return JSONResponse(status_code=200, content=res)
         except XServiceError as exc:
             return JSONResponse(
@@ -1644,18 +1997,32 @@ def create_miniapp_router(
     async def api_x_connect_verify(
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        cd_rem = await rls.get_bind_verify_cooldown(db, "x", user_id)
+        if cd_rem > 0:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "ok": False,
+                    "error": "rate_limited",
+                    "retry_after_seconds": cd_rem,
+                    "message": f"Please wait {cd_rem}s before retrying X verification.",
+                },
+            )
         try:
-            user_id = int(user["user_id"])
             account = await verify_x_connect(db, user_id)
+            await rls.clear_bind_session(db, "x", user_id)
             await evaluate_adv_referral_qualification(db, user_id, bot)
             return JSONResponse(
                 status_code=200,
                 content={"ok": True, "x_account": account},
             )
         except XServiceError as exc:
+            cd_sec = int(await db.get_setting("social_bind_verify_cooldown_seconds", "60") or 60)
+            fail_info = await rls.record_bind_verify_failure(db, "x", user_id, cd_sec)
             return JSONResponse(
                 status_code=exc.status_code,
-                content={"ok": False, "message": exc.message, **exc.extra},
+                content={"ok": False, "message": exc.message, "retry_after_seconds": fail_info["retry_after_seconds"], **exc.extra},
             )
 
     @api_router.post("/x/sync")
@@ -1684,8 +2051,14 @@ def create_miniapp_router(
         body: TikTokConnectStartRequest,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
+        user_id = int(user["user_id"])
         try:
-            res = await start_tiktok_connect(db, int(user["user_id"]), body.username)
+            ttl_sec = int(await db.get_setting("social_bind_ttl_seconds", "900") or 900)
+            sess = await rls.get_or_create_bind_session(db, "tiktok", user_id, body.username, ttl_seconds=ttl_sec)
+            res = await start_tiktok_connect(db, user_id, body.username)
+            res["code"] = sess["code"]
+            res["expires_in_seconds"] = sess["expires_in_seconds"]
+            res["verify_cooldown_seconds"] = await rls.get_bind_verify_cooldown(db, "tiktok", user_id)
             return JSONResponse(status_code=200, content=res)
         except TikTokServiceError as exc:
             return JSONResponse(
@@ -1697,18 +2070,32 @@ def create_miniapp_router(
     async def api_tiktok_connect_verify(
         user: dict[str, Any] = Depends(get_current_user),
     ) -> JSONResponse:
+        user_id = int(user["user_id"])
+        cd_rem = await rls.get_bind_verify_cooldown(db, "tiktok", user_id)
+        if cd_rem > 0:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "ok": False,
+                    "error": "rate_limited",
+                    "retry_after_seconds": cd_rem,
+                    "message": f"Please wait {cd_rem}s before retrying TikTok verification.",
+                },
+            )
         try:
-            user_id = int(user["user_id"])
             account = await verify_tiktok_connect(db, user_id)
+            await rls.clear_bind_session(db, "tiktok", user_id)
             await evaluate_adv_referral_qualification(db, user_id, bot)
             return JSONResponse(
                 status_code=200,
                 content={"ok": True, "tiktok_account": account},
             )
         except TikTokServiceError as exc:
+            cd_sec = int(await db.get_setting("social_bind_verify_cooldown_seconds", "60") or 60)
+            fail_info = await rls.record_bind_verify_failure(db, "tiktok", user_id, cd_sec)
             return JSONResponse(
                 status_code=exc.status_code,
-                content={"ok": False, "message": exc.message, **exc.extra},
+                content={"ok": False, "message": exc.message, "retry_after_seconds": fail_info["retry_after_seconds"], **exc.extra},
             )
 
     @api_router.post("/tiktok/sync")

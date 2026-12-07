@@ -116,6 +116,13 @@ export const api = {
     });
   },
 
+  startTask(taskId) {
+    return request(`/tasks/${taskId}/start`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
+
   verifyTask(taskId) {
     return request(`/tasks/${taskId}/verify`, {
       method: "POST",
@@ -197,6 +204,30 @@ export const api = {
 
   syncTikTokAccount() {
     return request("/tiktok/sync", {
+      method: "POST",
+    });
+  },
+
+  getSocialBindSessions() {
+    return request("/social/bind-sessions", { method: "GET" });
+  },
+
+  startInstagramBind(username) {
+    return request("/social/instagram/start-bind", {
+      method: "POST",
+      body: JSON.stringify({ username }),
+    });
+  },
+
+  verifyInstagramBind(username) {
+    return request("/social/instagram/verify-bind", {
+      method: "POST",
+      body: JSON.stringify({ username }),
+    });
+  },
+
+  syncInstagramAccount() {
+    return request("/social/instagram/sync", {
       method: "POST",
     });
   },
